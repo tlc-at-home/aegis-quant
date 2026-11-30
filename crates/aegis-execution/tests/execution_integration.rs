@@ -8108,3 +8108,145 @@ fn test_v2_1_spawn_background_runtime_standby_zero_polling_and_1s_failsafe() {
     let _ = shutdown_tx.send(true);
     std::thread::sleep(Duration::from_millis(350));
 }
+
+#[test]
+fn test_v2_1_adverse_funding_carry_gate_and_configurable_early_loser_min_hold() {
+    let db = fresh_isolated_db();
+    let engine = ExecutionEngine::new(db.clone());
+    db.set_config_value("execution_mode", "PAPER", None)
+        .unwrap();
+    seed_test_assets(&db);
+
+    db.set_config_value("min_entry_interval_sec", "0", None)
+        .unwrap();
+    db.set_config_value("funding_entry_timing_enabled", "false", None)
+        .unwrap();
+    db.set_config_value("max_adverse_entry_funding_rate_hourly", "0.0003", None)
+        .unwrap();
+
+    let sol = db.get_asset_by_symbol("SOL-USDC").unwrap().unwrap();
+    db.upsert_exchange_asset(&AssetUpsertInput {
+        raw_symbol_or_coin: sol.coin.clone(),
+        asset_index: sol.asset_index,
+        sz_decimals: sol.sz_decimals,
+        tick_size: sol.tick_size,
+        lot_step_size: sol.lot_step_size,
+        max_leverage: sol.max_leverage,
+        mark_price: 100.0,
+        mid_price: 100.0,
+        oracle_price: 100.0,
+        funding_rate_hourly: 0.0005, // +5 bps/hr adverse for LONG
+        day_volume_usdc: 25_000_000.0,
+        open_interest_usdc: 8_000_000.0,
+        prev_day_price: 100.0,
+        is_core_eligible: true,
+        is_event_eligible: true,
+        is_priority_watched: true,
+    })
+    .unwrap();
+    let sol_adverse = db.get_asset_by_id(sol.id).unwrap().unwrap();
+    let base_hour_ms: i64 = 1_760_000_000_000 - (1_760_000_000_000 % 3_600_000) + 10 * 60_000;
+
+    // 1a. S1/S2 OPEN_LONG into +0.0005 hourly funding (>= 0.0003 cap) is BLOCKED regardless of minute-of-hour
+    let sig_s1_s2_long = make_signal_input(&sol_adverse, 0.12, 0.0, ACTION_OPEN_LONG);
+    let rep_blocked = engine
+        .execute_signal_rebalance_at(
+            &make_signal_output(vec![sig_s1_s2_long]),
+            10_000.0,
+            Some(base_hour_ms),
+        )
+        .unwrap();
+    assert_eq!(
+        rep_blocked.working_orders_placed, 0,
+        "S1/S2 entry into +0.0005 adverse hourly funding must be blocked by max_adverse_entry_funding_rate_hourly=0.0003"
+    );
+
+    // 1b. S3 event-reversion entry on the exact same asset/funding IS ALLOWED
+    let mut sig_s3_long = make_signal_input(&sol_adverse, 0.12, 0.0, ACTION_OPEN_LONG);
+    sig_s3_long.w_s1_carry_mom = 0.0;
+    sig_s3_long.w_s2_trend_breakout = 0.0;
+    sig_s3_long.w_s3_event_reversion = 0.12;
+    sig_s3_long.event_trigger = Some("CAPITULATION_FLUSH".to_string());
+    let rep_s3 = engine
+        .execute_signal_rebalance_at(
+            &make_signal_output(vec![sig_s3_long]),
+            10_000.0,
+            Some(base_hour_ms),
+        )
+        .unwrap();
+    assert_eq!(
+        rep_s3.working_orders_placed, 1,
+        "S3 event-reversion entry must bypass max_adverse_entry_funding_rate_hourly"
+    );
+    engine
+        .close_or_cancel_position(rep_s3.placed_position_ids[0], "TEST_CLEANUP", Some(0))
+        .unwrap();
+
+    // 2. Configurable early_loser_min_hold_sec = 900 blocks early-loser close at 200s and allows it past 900s
+    db.set_config_value("min_position_hold_sec", "1800", None)
+        .unwrap();
+    db.set_config_value("early_loser_min_hold_sec", "900", None)
+        .unwrap();
+    db.set_config_value("early_loser_invalidation_enabled", "true", None)
+        .unwrap();
+    db.set_config_value("early_loser_max_loss_pct", "0.009", None)
+        .unwrap();
+    db.set_config_value("profit_gate_signal_exits", "false", None)
+        .unwrap();
+
+    let eth = db.get_asset_by_symbol("ETH-USDC").unwrap().unwrap();
+    update_test_asset_px(&db, &eth, 98.0);
+    let eth_underwater = db.get_asset_by_id(eth.id).unwrap().unwrap();
+    let now = now_ms();
+    let (eth_pid, _) = db
+        .sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+            asset_id: eth.id,
+            coin: &eth.coin,
+            side: OrderSide::Long,
+            entry_price: 100.0,
+            mark_price: 98.0, // -2.0% loss (clears -0.9% early-loser loss threshold)
+            quantity: 5.0,
+            committed_notional_usdc: 490.0,
+            unrealized_pnl_usdc: -10.0,
+            portfolio_weight: 0.05,
+            protective_stop_px: 92.0,
+            take_profit_px: 112.0,
+            funding_accrued_usdc: 0.0,
+            opened_at_ms: Some(now - 200_000), // held 200s (< 900s early_loser_min_hold_sec)
+        })
+        .unwrap();
+
+    let sig_eth_close = make_signal_input(&eth_underwater, 0.0, 0.05, ACTION_CLOSE);
+    let rep_200s = engine
+        .execute_signal_rebalance_at(
+            &make_signal_output(vec![sig_eth_close.clone()]),
+            10_000.0,
+            Some(now),
+        )
+        .unwrap();
+    assert_eq!(
+        rep_200s.positions_closed, 0,
+        "early_loser_min_hold_sec=900 must block early-loser close at 200s"
+    );
+    assert_eq!(
+        db.get_position_by_id(eth_pid).unwrap().unwrap().status,
+        "OPEN"
+    );
+
+    // Past 900s (held 950s >= 900s, still < 1800s min_position_hold_sec) -> early-loser close is ALLOWED
+    let rep_950s = engine
+        .execute_signal_rebalance_at(
+            &make_signal_output(vec![sig_eth_close]),
+            10_000.0,
+            Some(now + 750_000),
+        )
+        .unwrap();
+    assert_eq!(
+        rep_950s.positions_closed, 1,
+        "early_loser_min_hold_sec=900 must allow early-loser close once held >= 900s"
+    );
+    assert_eq!(
+        db.get_position_by_id(eth_pid).unwrap().unwrap().status,
+        "CLOSED"
+    );
+}
