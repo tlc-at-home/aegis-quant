@@ -699,6 +699,7 @@ impl OrderChaser {
         symbol: &str,
         reason: &str,
         ccfg: &ChaserConfig,
+        is_maker_only: bool,
     ) {
         let now = now_ms();
         let count = {
@@ -714,6 +715,9 @@ impl OrderChaser {
             entry.expiry_timestamps_ms.push_back(now);
             entry.expiry_timestamps_ms.len()
         };
+        if is_maker_only && count < ccfg.alo_expiry_backoff_threshold {
+            return;
+        }
         let cd_sec = if count >= ccfg.alo_expiry_backoff_threshold {
             ccfg.chase_reject_cooldown_sec
         } else {
@@ -1370,6 +1374,13 @@ impl OrderChaser {
             self.working_entry_urgencies
                 .lock()
                 .remove(&ordered.position_id);
+            self.record_alo_expiry_and_maybe_cooldown(
+                ordered.asset_id,
+                &ordered.symbol,
+                "HL_ALO_EXPIRED_CANCELLED",
+                &ccfg,
+                true,
+            );
             return Ok(ChaseStepOutcome::Cancelled {
                 position_id: ordered.position_id,
                 symbol: ordered.symbol.clone(),
@@ -1979,6 +1990,7 @@ impl OrderChaser {
                     &ordered.symbol,
                     "HL_IOC_UNFILLED_CANCELLED",
                     ccfg,
+                    false,
                 );
             }
             return Ok(ChaseStepOutcome::Cancelled {
@@ -2839,14 +2851,13 @@ impl OrderChaser {
             self.working_entry_urgencies
                 .lock()
                 .remove(&ordered.position_id);
-            if !is_maker_only {
-                self.record_alo_expiry_and_maybe_cooldown(
-                    ordered.asset_id,
-                    &ordered.symbol,
-                    "HL_ALO_EXPIRED_CANCELLED",
-                    ccfg,
-                );
-            }
+            self.record_alo_expiry_and_maybe_cooldown(
+                ordered.asset_id,
+                &ordered.symbol,
+                "HL_ALO_EXPIRED_CANCELLED",
+                ccfg,
+                is_maker_only,
+            );
         }
         Ok(ChaseStepOutcome::Cancelled {
             position_id: ordered.position_id,
@@ -2943,6 +2954,121 @@ impl OrderChaser {
             reason,
             cfg,
         )?;
+
+        let min_notional = cfg.get_f64("min_order_notional_usdc", 12.0).max(1.0);
+        let fill_notional = fill_px * fill_qty;
+        if matches!(
+            reason,
+            "HL_ALO_PARTIAL_FILL_EXPIRED_OPEN" | "HL_ALO_ABORT_RESCUED_FILL_OPEN"
+        ) && crate::engine::is_live_exchange_active(&self.db, cfg)
+            && fill_notional.is_finite()
+            && fill_notional < min_notional
+        {
+            let dust_pos_opt = {
+                let _guard = acquire_execution_lock();
+                let promoted_opt = self
+                    .db
+                    .get_position_by_id(ordered.position_id)?
+                    .filter(|p| PositionStatus::parse(&p.status) == PositionStatus::Open);
+                let total_open_notional: f64 = self
+                    .db
+                    .list_active_positions_for_asset(asset.id)?
+                    .into_iter()
+                    .filter(|p| PositionStatus::parse(&p.status) == PositionStatus::Open)
+                    .map(|p| (p.entry_price * p.filled_quantity).max(p.committed_notional_usdc))
+                    .sum();
+                if total_open_notional < min_notional {
+                    promoted_opt
+                } else {
+                    None
+                }
+            };
+
+            let pk = cfg.get_str("private_key", "");
+            if let Some(pos) = dust_pos_opt.filter(|_| !pk.trim().is_empty()) {
+                let l2_bbo = self
+                    .ws_cache
+                    .as_ref()
+                    .and_then(|c| c.get_fresh_l2_bbo(&asset.coin))
+                    .or_else(|| self.http.fetch_l2_book(&asset.coin, cfg).ok().flatten());
+                let ladder_req = crate::close_ladder::ReduceOnlyCloseLadderRequest {
+                    asset,
+                    position_id: Some(pos.id),
+                    live_szi: side.sign() * pos.filled_quantity,
+                    pre_close_position_abs_qty: None,
+                    reference_mark_px: if asset.mark_price > 0.0 {
+                        asset.mark_price
+                    } else {
+                        fill_px
+                    },
+                    l2_bbo,
+                    taker_fee_bps: cfg.get_f64("taker_fee_bps", 4.5).max(0.0),
+                    cloid_prefix: "dust-flat",
+                    max_slippage_pct: None,
+                    allow_passive_fallback: false,
+                    existing_open_orders: None,
+                };
+                if let Ok(res) = crate::close_ladder::submit_reduce_only_close_ladder(
+                    &self.http,
+                    Some(&self.db),
+                    &pk,
+                    cfg,
+                    &ladder_req,
+                ) {
+                    if res.fully_closed || res.remaining_qty.max(0.0) <= asset.lot_step_size * 0.5 {
+                        for oid_opt in [
+                            pos.protective_stop_oid.as_deref(),
+                            pos.take_profit_oid.as_deref(),
+                        ] {
+                            if let Some(oid_num) = parse_hl_oid(oid_opt) {
+                                let _ = self.http.cancel_order_wire(
+                                    asset.asset_index,
+                                    oid_num,
+                                    &pk,
+                                    Some(&self.db),
+                                    cfg,
+                                );
+                            }
+                        }
+                        let exit_px = round_dp(res.vwap_fill_price.unwrap_or(fill_px), 6);
+                        let close_fee = round_dp(res.total_fee_usdc, 4);
+                        {
+                            let _guard = acquire_execution_lock();
+                            if let Some(ref eoid) = res.last_fill_eoid {
+                                let oid_num = eoid.strip_prefix("hl-").unwrap_or(eoid.as_str());
+                                let coid = format!(
+                                    "hl-closed-{}-{oid_num}",
+                                    asset.coin.to_ascii_lowercase()
+                                );
+                                let _ = self
+                                    .db
+                                    .set_position_closed_exchange_ids(pos.id, &coid, eoid);
+                            }
+                            self.db.close_position(
+                                pos.id,
+                                exit_px,
+                                close_fee,
+                                "DUST_PARTIAL_FILL_FLATTENED",
+                            )?;
+                        }
+                        tracing::info!(
+                            position_id = pos.id,
+                            symbol = %asset.symbol,
+                            fill_notional_usdc = fill_notional,
+                            min_order_notional_usdc = min_notional,
+                            exit_px = exit_px,
+                            "Auto-flattened sub-minimum partial ALO fill dust"
+                        );
+                        return Ok(ChaseStepOutcome::Cancelled {
+                            position_id: pos.id,
+                            symbol: ordered.symbol.clone(),
+                            reason: "DUST_PARTIAL_FILL_FLATTENED".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(ChaseStepOutcome::FilledOpen {
             position_id: ordered.position_id,
             asset_id: ordered.asset_id,
@@ -3849,6 +3975,7 @@ mod tests {
             &doge.symbol,
             "HL_ALO_EXPIRED_CANCELLED",
             &ccfg,
+            false,
         );
         assert!(db.is_asset_in_cooldown(doge.id).unwrap());
     }
@@ -4310,5 +4437,451 @@ mod tests {
             .unwrap();
         let fill_outcome = chaser.advance_working_order(&ord2).unwrap();
         assert!(matches!(fill_outcome, ChaseStepOutcome::FilledOpen { .. }));
+    }
+
+    #[test]
+    fn test_maker_only_second_expiry_inserts_300s_churn_guard_cooldown() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let act_type = req
+                    .json_body
+                    .pointer("/action/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if act_type == "cancel" {
+                    return MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": { "type": "cancel", "data": { "statuses": ["success"] } }
+                    }));
+                }
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "order", "data": { "statuses": [{ "resting": { "oid": 77101u64 } }] } }
+                }));
+            }
+            let info_type = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match info_type {
+                "l2Book" => MockHttpResponse::ok_json(&json!({
+                    "levels": [
+                        [{ "px": "99.98", "sz": "50.0" }],
+                        [{ "px": "100.02", "sz": "50.0" }]
+                    ]
+                })),
+                "clearinghouseState" => MockHttpResponse::ok_json(&json!({
+                    "marginSummary": { "accountValue": "5000.0" },
+                    "assetPositions": []
+                })),
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &srv.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value(
+            "wallet_address",
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+            None,
+        )
+        .unwrap();
+        db.set_config_value(
+            "private_key",
+            "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+            None,
+        )
+        .unwrap();
+        db.set_config_value("maker_only_rest_ttl_ms", "30000", None)
+            .unwrap();
+        db.set_config_value("alo_expiry_backoff_threshold", "2", None)
+            .unwrap();
+        db.set_config_value("chase_reject_cooldown_sec", "300", None)
+            .unwrap();
+
+        let sol = seed_test_asset(&db, "SOL", 3, 100.0, 0.01);
+        let chaser = OrderChaser::new(
+            db.clone(),
+            HyperliquidHttpClient::new(5),
+            AlertEngine::new(db.clone()),
+        );
+
+        // 1st MakerOnly expiry within 30m -> 0s cooldown (not in cooldown)
+        let pid1 = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: sol.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 1.0,
+                reserved_margin_usdc: 100.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.10,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 95.0,
+                reason: "OPEN_LONG".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: false,
+            })
+            .unwrap();
+        let mut ord1 = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == pid1)
+            .unwrap();
+        ord1.created_at_ms -= 35_000;
+        let out1 = chaser.advance_working_order(&ord1).unwrap();
+        assert!(matches!(
+            out1,
+            ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "HL_ALO_EXPIRED_CANCELLED"
+        ));
+        assert!(
+            !db.is_asset_in_cooldown(sol.id).unwrap(),
+            "1st MakerOnly expiry must insert 0s cooldown"
+        );
+
+        // 2nd MakerOnly expiry within 30m -> 300s CHURN_GUARD cooldown
+        let pid2 = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: sol.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 1.0,
+                reserved_margin_usdc: 100.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.10,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 95.0,
+                reason: "OPEN_LONG".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: false,
+            })
+            .unwrap();
+        let mut ord2 = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == pid2)
+            .unwrap();
+        ord2.created_at_ms -= 35_000;
+        let out2 = chaser.advance_working_order(&ord2).unwrap();
+        assert!(matches!(
+            out2,
+            ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "HL_ALO_EXPIRED_CANCELLED"
+        ));
+        assert!(
+            db.is_asset_in_cooldown(sol.id).unwrap(),
+            "2nd MakerOnly expiry within 30m must insert CHURN_GUARD cooldown"
+        );
+        let cds = db.get_assets_in_cooldown().unwrap();
+        let cd = cds.iter().find(|c| c.asset_id == sol.id).unwrap();
+        assert_eq!(cd.cooldown_type, "CHURN_GUARD");
+        let dur_ms = cd.expires_at_ms - cd.updated_at_ms;
+        assert!(
+            (295_000..=305_000).contains(&dur_ms),
+            "Expected ~300s cooldown duration, got {}ms",
+            dur_ms
+        );
+    }
+
+    #[test]
+    fn test_sub_minimum_partial_fill_dust_auto_flattens_on_live_expiry_and_abort() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        let ch_positions: Arc<Mutex<HashMap<String, (f64, f64)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let l2_books: Arc<Mutex<HashMap<String, (f64, f64)>>> =
+            Arc::new(Mutex::new(HashMap::from([
+                ("NEAR".to_string(), (4.388, 4.392)),
+                ("SUI".to_string(), (3.418, 3.422)),
+                ("AVAX".to_string(), (34.99, 35.01)),
+            ])));
+        let dust_close_cloids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let ch_srv = Arc::clone(&ch_positions);
+        let l2_srv = Arc::clone(&l2_books);
+        let cloid_srv = Arc::clone(&dust_close_cloids);
+
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let act_type = req
+                    .json_body
+                    .pointer("/action/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if act_type == "cancel" {
+                    return MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": { "type": "cancel", "data": { "statuses": ["success"] } }
+                    }));
+                }
+                let orders = req
+                    .json_body
+                    .pointer("/action/orders")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut statuses = Vec::new();
+                for (idx, ord) in orders.iter().enumerate() {
+                    let is_reduce = ord.get("r").and_then(Value::as_bool).unwrap_or(false);
+                    let is_ioc = ord.pointer("/t/limit/tif").and_then(Value::as_str) == Some("Ioc");
+                    if is_reduce && is_ioc {
+                        if let Some(c) = ord.get("c").and_then(Value::as_str) {
+                            cloid_srv.lock().push(c.to_string());
+                        }
+                        let sz = ord.get("s").and_then(Value::as_str).unwrap_or("1");
+                        let px = ord.get("p").and_then(Value::as_str).unwrap_or("4.39");
+                        statuses.push(json!({
+                            "filled": { "totalSz": sz, "avgPx": px, "oid": 88500 + idx }
+                        }));
+                    } else {
+                        statuses.push(json!({ "resting": { "oid": 88100 + idx } }));
+                    }
+                }
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "order", "data": { "statuses": statuses } }
+                }));
+            }
+            let info_type = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match info_type {
+                "l2Book" => {
+                    let coin = req
+                        .json_body
+                        .get("coin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("NEAR");
+                    let (b, a) = l2_srv.lock().get(coin).copied().unwrap_or((4.388, 4.392));
+                    MockHttpResponse::ok_json(&json!({
+                        "levels": [
+                            [{ "px": format!("{b:.4}"), "sz": "500.0" }],
+                            [{ "px": format!("{a:.4}"), "sz": "500.0" }]
+                        ]
+                    }))
+                }
+                "clearinghouseState" => {
+                    let positions: Vec<Value> = ch_srv
+                        .lock()
+                        .iter()
+                        .map(|(coin, (szi, px))| {
+                            json!({
+                                "position": {
+                                    "coin": coin,
+                                    "szi": format!("{szi}"),
+                                    "entryPx": format!("{px}"),
+                                    "positionValue": format!("{:.4}", szi.abs() * px)
+                                }
+                            })
+                        })
+                        .collect();
+                    MockHttpResponse::ok_json(&json!({
+                        "marginSummary": { "accountValue": "5000.0" },
+                        "assetPositions": positions
+                    }))
+                }
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &srv.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value(
+            "wallet_address",
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+            None,
+        )
+        .unwrap();
+        db.set_config_value(
+            "private_key",
+            "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+            None,
+        )
+        .unwrap();
+        db.set_config_value("min_order_notional_usdc", "12.0", None)
+            .unwrap();
+        db.set_config_value("max_entry_spread_bps", "15.0", None)
+            .unwrap();
+        db.set_config_value("maker_only_rest_ttl_ms", "30000", None)
+            .unwrap();
+
+        let near = seed_test_asset(&db, "NEAR", 10, 4.39, 0.001);
+        let sui = seed_test_asset(&db, "SUI", 11, 3.42, 0.001);
+        let avax = seed_test_asset(&db, "AVAX", 12, 35.0, 0.01);
+
+        let chaser = OrderChaser::new(
+            db.clone(),
+            HyperliquidHttpClient::new(5),
+            AlertEngine::new(db.clone()),
+        );
+
+        // 1. Sub-$12 partial ALO fill on expiry (NEAR: 1.0 @ $4.39 = $4.39 < $12.0) -> auto-flattens!
+        let near_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: near.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 10.0,
+                reserved_margin_usdc: 43.9,
+                portfolio_weight: 0.05,
+                s1_weight_contrib: 0.05,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 4.10,
+                reason: "OPEN_LONG".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: false,
+            })
+            .unwrap();
+        ch_positions.lock().insert("NEAR".to_string(), (1.0, 4.39));
+        let mut ord_near = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == near_pid)
+            .unwrap();
+        ord_near.created_at_ms -= 35_000;
+        let near_out = chaser.advance_working_order(&ord_near).unwrap();
+        assert!(matches!(
+            near_out,
+            ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "DUST_PARTIAL_FILL_FLATTENED"
+        ));
+        let near_row = db.get_position_by_id(near_pid).unwrap().unwrap();
+        assert_eq!(near_row.status, "CLOSED");
+        assert_eq!(
+            near_row.exit_reason.as_deref(),
+            Some("DUST_PARTIAL_FILL_FLATTENED")
+        );
+        assert!(!dust_close_cloids.lock().is_empty());
+        ch_positions.lock().remove("NEAR");
+
+        // 2. Sub-$12 partial ALO fill rescued on spread abort (SUI: 1.0 @ $3.42 = $3.42 < $12.0) -> auto-flattens!
+        let sui_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: sui.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 10.0,
+                reserved_margin_usdc: 34.2,
+                portfolio_weight: 0.05,
+                s1_weight_contrib: 0.05,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 3.15,
+                reason: "OPEN_LONG".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::ChaseToIoc,
+                is_scale_in: false,
+            })
+            .unwrap();
+        // Widen SUI spread beyond 15 bps (3.44 / 3.46 -> ~58 bps) and drift mid to 3.45 (> 8 bps chase threshold)
+        l2_books.lock().insert("SUI".to_string(), (3.44, 3.46));
+        db.update_asset_live_quote(sui.id, 3.45, 3.45).unwrap();
+        ch_positions.lock().insert("SUI".to_string(), (1.0, 3.42));
+        let ord_sui = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == sui_pid)
+            .unwrap();
+        let sui_out = chaser.advance_working_order(&ord_sui).unwrap();
+        assert!(matches!(
+            sui_out,
+            ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "DUST_PARTIAL_FILL_FLATTENED"
+        ));
+        let sui_row = db.get_position_by_id(sui_pid).unwrap().unwrap();
+        assert_eq!(sui_row.status, "CLOSED");
+        assert_eq!(
+            sui_row.exit_reason.as_deref(),
+            Some("DUST_PARTIAL_FILL_FLATTENED")
+        );
+        ch_positions.lock().remove("SUI");
+
+        // 3. >= $12 partial ALO fill on expiry (AVAX: 1.0 @ $35.0 = $35.0 >= $12.0) -> stays OPEN!
+        let avax_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: avax.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 5.0,
+                reserved_margin_usdc: 175.0,
+                portfolio_weight: 0.05,
+                s1_weight_contrib: 0.05,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 33.0,
+                reason: "OPEN_LONG".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: false,
+            })
+            .unwrap();
+        ch_positions.lock().insert("AVAX".to_string(), (1.0, 35.0));
+        let mut ord_avax = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == avax_pid)
+            .unwrap();
+        ord_avax.created_at_ms -= 35_000;
+        let avax_out = chaser.advance_working_order(&ord_avax).unwrap();
+        assert!(matches!(avax_out, ChaseStepOutcome::FilledOpen { .. }));
+        let avax_row = db.get_position_by_id(avax_pid).unwrap().unwrap();
+        assert_eq!(avax_row.status, "OPEN");
+        assert!((avax_row.filled_quantity - 1.0).abs() < 1e-6);
+
+        // 4. Sub-$12 scale-in partial fill merging into existing $35 OPEN parent -> stays OPEN (not flattened)!
+        db.set_config_value("scale_in_min_spacing_bps", "0.0", None)
+            .unwrap();
+        db.set_config_value("scale_in_min_atr_mult", "0.0", None)
+            .unwrap();
+        db.set_config_value("scale_in_reduce_cooldown_sec", "0", None)
+            .unwrap();
+        l2_books.lock().insert("AVAX".to_string(), (35.99, 36.01));
+        db.update_asset_live_quote(avax.id, 36.0, 36.0).unwrap();
+        let avax = db.get_asset_by_id(avax.id).unwrap().unwrap();
+        let avax_scale_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: avax.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 1.0,
+                reserved_margin_usdc: 35.0,
+                portfolio_weight: 0.07,
+                s1_weight_contrib: 0.07,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 33.0,
+                reason: "INCREASE".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: true,
+            })
+            .unwrap();
+        // Total exchange qty becomes 1.2 (+0.2 incremental fill = $7.0 < $12.0, but total OPEN is $42.0 >= $12.0)
+        ch_positions.lock().insert("AVAX".to_string(), (1.2, 35.0));
+        let mut ord_avax_scale = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == avax_scale_pid)
+            .unwrap();
+        ord_avax_scale.created_at_ms -= 35_000;
+        let scale_out = chaser.advance_working_order(&ord_avax_scale).unwrap();
+        assert!(matches!(scale_out, ChaseStepOutcome::FilledOpen { .. }));
+        let parent_after = db.get_position_by_id(avax_pid).unwrap().unwrap();
+        assert_eq!(parent_after.status, "OPEN");
+        assert!((parent_after.filled_quantity - 1.2).abs() < 1e-6);
     }
 }

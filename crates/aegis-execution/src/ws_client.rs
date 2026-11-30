@@ -1838,7 +1838,7 @@ async fn run_market_ws_loop(
             timing.backoff_min.as_millis() as u64,
             timing.backoff_max.as_millis() as u64,
             true,
-        );
+        ) + Duration::from_millis(150);
         attempt = attempt.saturating_add(1);
         if wait_for_shutdown_or_duration(backoff, &mut shutdown_rx).await {
             break;
@@ -2009,7 +2009,24 @@ async fn drive_market_session(
                             return false;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                    Some(Ok(Message::Close(frame))) => {
+                        tracing::debug!(
+                            stream = "market",
+                            close_frame = ?frame,
+                            "WS server closed session"
+                        );
+                        return false;
+                    }
+                    Some(Err(err)) => {
+                        tracing::debug!(
+                            stream = "market",
+                            error = %err,
+                            "WS stream read error"
+                        );
+                        return false;
+                    }
+                    None => {
+                        tracing::debug!(stream = "market", "WS stream ended cleanly (EOF)");
                         return false;
                     }
                     Some(Ok(_)) => {
@@ -2131,7 +2148,7 @@ async fn run_user_ws_loop(
             timing.backoff_min.as_millis() as u64,
             timing.backoff_max.as_millis() as u64,
             true,
-        );
+        ) + Duration::from_millis(650);
         attempt = attempt.saturating_add(1);
         tokio::select! {
             biased;
@@ -2271,7 +2288,24 @@ async fn drive_user_session(
                             return (false, false);
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                    Some(Ok(Message::Close(frame))) => {
+                        tracing::debug!(
+                            stream = "user",
+                            close_frame = ?frame,
+                            "WS server closed session"
+                        );
+                        return (false, false);
+                    }
+                    Some(Err(err)) => {
+                        tracing::debug!(
+                            stream = "user",
+                            error = %err,
+                            "WS stream read error"
+                        );
+                        return (false, false);
+                    }
+                    None => {
+                        tracing::debug!(stream = "user", "WS stream ended cleanly (EOF)");
                         return (false, false);
                     }
                     Some(Ok(_)) => {

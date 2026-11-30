@@ -209,8 +209,12 @@ pub const MAX_L2_DEPTH_CHECKS_PER_REBALANCE: usize = 6;
 pub const CAP_ENFORCEMENT_TOLERANCE_MULT: f64 = 1.03;
 const AUTO_DELEVERAGE_CONFIRM_WINDOW_MS: i64 = 30_000;
 const AUTO_DELEVERAGE_EQUITY_FRESH_MS: i64 = 20_000;
-const EARLY_LOSER_MIN_HOLD_MS: i64 = 120_000;
 const DEFAULT_MIN_L2_DEPTH_MULT: f64 = 1.5;
+
+fn is_benign_closed_or_cancelled_race(err: &AegisError) -> bool {
+    let s = err.to_string();
+    s.contains("status is 'CLOSED'") || s.contains("status is 'CANCELLED'")
+}
 const DEFAULT_MIN_L2_DEPTH_USDC: f64 = 150.0;
 
 struct EntryGateThresholds {
@@ -2405,6 +2409,10 @@ impl ExecutionEngine {
         }
         let is_drain_mode = !run_mode.allows_new_entries();
         let min_hold_ms = cfg.get_i64("min_position_hold_sec", 300).max(0) * 1000;
+        let early_loser_min_hold_ms = cfg
+            .get_i64("early_loser_min_hold_sec", 120)
+            .clamp(60, 14_400)
+            * 1000;
         let early_loser_enabled = cfg.get_bool("early_loser_invalidation_enabled", true);
         let early_loser_r0_mult = cfg.get_f64("early_loser_r0_mult", 0.25).clamp(0.05, 1.0);
         let early_loser_max_loss_pct = cfg
@@ -2456,7 +2464,7 @@ impl ExecutionEngine {
             );
             let bypass_for_loser = early_loser_enabled
                 && frac_upnl <= loser_thresh
-                && held_ms >= EARLY_LOSER_MIN_HOLD_MS;
+                && held_ms >= early_loser_min_hold_ms;
             if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_for_loser {
                 continue;
             }
@@ -2539,17 +2547,29 @@ impl ExecutionEngine {
                     }
                 }
 
-                if let Some(full_rep) = self.reduce_open_position_partial(
+                match self.reduce_open_position_partial(
                     h.position_id,
                     sig,
                     base_equity_usdc,
                     is_urgent_exit,
                     &anchors,
-                )? {
-                    if full_rep.final_status != "OPEN" {
-                        report.positions_closed += 1;
-                        report.closed_position_ids.push(full_rep.position_id);
+                ) {
+                    Ok(Some(full_rep)) => {
+                        if full_rep.final_status != "OPEN" {
+                            report.positions_closed += 1;
+                            report.closed_position_ids.push(full_rep.position_id);
+                        }
                     }
+                    Ok(None) => {}
+                    Err(e) if is_benign_closed_or_cancelled_race(&e) => {
+                        tracing::debug!(
+                            position_id = h.position_id,
+                            symbol = %h.symbol,
+                            error = %e,
+                            "Skipping benign already-closed/cancelled race during ACTION_REDUCE"
+                        );
+                    }
+                    Err(e) => return Err(e),
                 }
                 continue;
             }
@@ -2580,21 +2600,46 @@ impl ExecutionEngine {
                 Some(300)
             };
             if sig.rebalance_action == ACTION_CLOSE && !is_urgent_exit && passive_rest_sec > 0 {
-                if let Some(close_res) = self.close_open_position_passive_first(
+                match self.close_open_position_passive_first(
                     h.position_id,
                     &sig.rebalance_action,
                     close_cd,
                     None,
-                )? {
-                    if close_res.final_status != "OPEN" {
-                        report.positions_closed += 1;
-                        report.closed_position_ids.push(close_res.position_id);
+                ) {
+                    Ok(Some(close_res)) => {
+                        if close_res.final_status != "OPEN" {
+                            report.positions_closed += 1;
+                            report.closed_position_ids.push(close_res.position_id);
+                        }
                     }
+                    Ok(None) => {}
+                    Err(e) if is_benign_closed_or_cancelled_race(&e) => {
+                        tracing::debug!(
+                            position_id = h.position_id,
+                            symbol = %h.symbol,
+                            error = %e,
+                            "Skipping benign already-closed/cancelled race during passive signal CLOSE"
+                        );
+                    }
+                    Err(e) => return Err(e),
                 }
                 continue;
             }
             let close_res =
-                self.close_or_cancel_position(h.position_id, &sig.rebalance_action, close_cd)?;
+                match self.close_or_cancel_position(h.position_id, &sig.rebalance_action, close_cd)
+                {
+                    Ok(res) => res,
+                    Err(e) if is_benign_closed_or_cancelled_race(&e) => {
+                        tracing::debug!(
+                            position_id = h.position_id,
+                            symbol = %h.symbol,
+                            error = %e,
+                            "Skipping benign already-closed/cancelled race during signal close"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
             if close_res.final_status != "OPEN" {
                 report.positions_closed += 1;
                 report.closed_position_ids.push(close_res.position_id);
@@ -2992,6 +3037,9 @@ impl ExecutionEngine {
         let funding_entry_defer_window_sec = cfg
             .get_i64("funding_entry_defer_window_sec", 900)
             .clamp(0, 3600);
+        let max_adverse_funding = cfg
+            .get_f64("max_adverse_entry_funding_rate_hourly", 0.0)
+            .clamp(0.0, 0.05);
         let mut l2_depth_checks: usize = 0;
 
         // 3. Place at most 1 new WORKING order per cycle under per-asset in-flight guard (`R14-H2`, `R14-L12`, `R14-W2`)
@@ -3213,6 +3261,23 @@ impl ExecutionEngine {
                 .is_err()
             {
                 continue;
+            }
+
+            if max_adverse_funding > 0.0
+                && !is_confirmed_flip
+                && sig.w_s3_event_reversion.abs() < 1e-6
+            {
+                let signed_funding = plan.side.sign() * asset.funding_rate_hourly;
+                if signed_funding.is_finite() && signed_funding >= max_adverse_funding {
+                    tracing::info!(
+                        symbol = %asset.symbol,
+                        side = plan.side.as_str(),
+                        funding_rate_hourly = asset.funding_rate_hourly,
+                        max_adverse_funding = max_adverse_funding,
+                        "W4: Blocking S1/S2 entry into severe adverse hourly funding carry"
+                    );
+                    continue;
+                }
             }
 
             if funding_entry_timing_enabled && !is_confirmed_flip {
@@ -3901,7 +3966,34 @@ impl ExecutionEngine {
             let _exec_guard = acquire_execution_lock();
             match status {
                 PositionStatus::Working if !exchange_close_unfilled => {
-                    self.db.cancel_working_order(position_id, reason)?;
+                    if let Err(e) = self.db.cancel_working_order(position_id, reason) {
+                        if is_benign_closed_or_cancelled_race(&e) {
+                            let final_st = if e.to_string().contains("status is 'CLOSED'") {
+                                "CLOSED".to_string()
+                            } else {
+                                "CANCELLED".to_string()
+                            };
+                            tracing::debug!(
+                                position_id,
+                                symbol = %asset.symbol,
+                                error = %e,
+                                "Position already concurrently transitioned before Phase 3 WORKING cancel"
+                            );
+                            return Ok(ManualCloseReport {
+                                position_id,
+                                asset_id: asset.id,
+                                symbol: asset.symbol,
+                                previous_status: pos.status,
+                                final_status: final_st,
+                                exit_price: None,
+                                realized_pnl_usdc: 0.0,
+                                released_reserved_usdc: 0.0,
+                                cooldown_inserted_sec: 0,
+                                reason: reason.to_string(),
+                            });
+                        }
+                        return Err(e);
+                    }
                 }
                 PositionStatus::Open if !exchange_close_unfilled => {
                     if let Some(ref eoid) = close_eoid_opt {
@@ -3912,9 +4004,40 @@ impl ExecutionEngine {
                             .db
                             .set_position_closed_exchange_ids(position_id, &coid, eoid);
                     }
-                    realized_pnl =
-                        self.db
-                            .close_position(position_id, exit_px_to_commit, fee_usdc, reason)?;
+                    realized_pnl = match self.db.close_position(
+                        position_id,
+                        exit_px_to_commit,
+                        fee_usdc,
+                        reason,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) if is_benign_closed_or_cancelled_race(&e) => {
+                            let final_st = if e.to_string().contains("status is 'CLOSED'") {
+                                "CLOSED".to_string()
+                            } else {
+                                "CANCELLED".to_string()
+                            };
+                            tracing::debug!(
+                                position_id,
+                                symbol = %asset.symbol,
+                                error = %e,
+                                "Position already concurrently closed/cancelled before Phase 3 OPEN commit"
+                            );
+                            return Ok(ManualCloseReport {
+                                position_id,
+                                asset_id: asset.id,
+                                symbol: asset.symbol,
+                                previous_status: pos.status,
+                                final_status: final_st,
+                                exit_price: None,
+                                realized_pnl_usdc: 0.0,
+                                released_reserved_usdc: 0.0,
+                                cooldown_inserted_sec: 0,
+                                reason: reason.to_string(),
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if let Some(side) = side_opt {
                         pending_close_alert = Some(PositionClosedAlert {
                             symbol: asset.symbol.clone(),
@@ -4410,7 +4533,14 @@ impl ExecutionEngine {
                                 Ok(RebalanceExecutionReport::default())
                             };
                             if let Err(e) = reb_res {
-                                tracing::warn!(error = %e, "3s signal rebalance error");
+                                if is_benign_closed_or_cancelled_race(&e) {
+                                    tracing::debug!(
+                                        error = %e,
+                                        "3s signal rebalance skipped benign already-closed/cancelled race"
+                                    );
+                                } else {
+                                    tracing::warn!(error = %e, "3s signal rebalance error");
+                                }
                             }
                             if let Err(e) =
                                 scan_engine.record_portfolio_snapshot(None, Some(&signal_out))

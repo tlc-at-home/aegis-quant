@@ -482,20 +482,33 @@ impl PriorityMonitor {
                 }
                 Ok(ChaseStepOutcome::Resting { .. } | ChaseStepOutcome::Cancelled { .. }) => {}
                 Err(e) => {
-                    report.working_order_errors += 1;
-                    tracing::warn!(
-                        position_id = ord.position_id,
-                        symbol = %ord.symbol,
-                        error = %e,
-                        "PriorityMonitor working order step failed (isolated)"
-                    );
-                    Self::push_tick_error(
-                        &mut report,
-                        "working_order",
-                        Some(ord.position_id),
-                        Some(ord.symbol.clone()),
-                        &e.to_string(),
-                    );
+                    let err_str = e.to_string();
+                    if err_str.contains("status is 'OPEN'")
+                        || err_str.contains("status is 'CLOSED'")
+                        || err_str.contains("status is 'CANCELLED'")
+                    {
+                        tracing::debug!(
+                            position_id = ord.position_id,
+                            symbol = %ord.symbol,
+                            error = %e,
+                            "PriorityMonitor working order step skipped benign concurrent transition"
+                        );
+                    } else {
+                        report.working_order_errors += 1;
+                        tracing::warn!(
+                            position_id = ord.position_id,
+                            symbol = %ord.symbol,
+                            error = %e,
+                            "PriorityMonitor working order step failed (isolated)"
+                        );
+                        Self::push_tick_error(
+                            &mut report,
+                            "working_order",
+                            Some(ord.position_id),
+                            Some(ord.symbol.clone()),
+                            &err_str,
+                        );
+                    }
                 }
             }
         }
