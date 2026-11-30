@@ -687,24 +687,54 @@ pub(crate) fn compute_fifo_closed_orders_and_funding(
 pub(crate) fn derive_open_position_opened_at_ms(
     fills: &[ParsedHlFill],
     current_szi: f64,
+    min_valid_open_ms: Option<i64>,
 ) -> Option<i64> {
     if fills.is_empty() || current_szi.abs() <= 1e-9 {
         return None;
     }
+    let floor_ms = min_valid_open_ms.unwrap_or(0);
     let mut pos_after = current_szi;
     let mut oldest_open_ts: Option<i64> = None;
+    let mut reached_flat_origin = false;
+    let mut require_exact_end_pos = false;
+
     for f in fills.iter().rev() {
+        if f.time_ms <= floor_ms {
+            break;
+        }
         let fill_signed = if f.side_str == "B" { f.sz } else { -f.sz };
+        if let Some(sp) = f.start_position {
+            let end_pos = sp + fill_signed;
+            if end_pos.abs() <= 1e-7 || (end_pos * current_szi) <= 0.0 {
+                // Fill closed the position to flat or opposite side; active open epoch
+                // must have originated strictly after this fill.
+                break;
+            }
+            let disc_tol = 1e-5_f64.max(pos_after.abs() * 1e-6);
+            if require_exact_end_pos && (end_pos - pos_after).abs() > disc_tol {
+                // Missing fill(s) between cached fills -> gapped fill window.
+                break;
+            }
+            pos_after = end_pos;
+            require_exact_end_pos = true;
+        }
         if fill_signed * current_szi > 0.0 {
             oldest_open_ts = Some(f.time_ms);
+            if let Some(sp) = f.start_position {
+                if sp.abs() <= 1e-7 || (sp * current_szi) <= 0.0 {
+                    reached_flat_origin = true;
+                    break;
+                }
+            }
         }
         let pos_before = pos_after - fill_signed;
         if pos_before.abs() <= 1e-7 || (pos_before * current_szi) <= 0.0 {
+            reached_flat_origin = true;
             break;
         }
         pos_after = pos_before;
     }
-    oldest_open_ts
+    reached_flat_origin.then_some(oldest_open_ts).flatten()
 }
 
 pub(crate) fn funding_dedup_key(
@@ -1392,5 +1422,322 @@ mod tests {
             .funding_events_with_remaining
             .iter()
             .all(|(_, rem)| rem.abs() < 1e-12));
+    }
+
+    #[test]
+    fn test_derive_open_position_opened_at_ms_gapped_window_returns_none() {
+        let seven_days_ms = 7 * 86_400_000_i64;
+        let t_now = 1_795_800_000_000_i64;
+        let t_stale = t_now - seven_days_ms;
+
+        // (a1) 7-day-old flat round-trip with startPosition populated + gapped partial-close/open window today
+        // (reproducing #174926 -> #174930 PUMP and #174935 -> #174939 AVAX) -> must return None, never t_stale!
+        let fills_with_sp = vec![
+            make_fill(
+                "PUMP",
+                "B",
+                0.0050,
+                1_000.0,
+                0.05,
+                0.0,
+                "Open Long",
+                t_stale,
+                1001,
+                1,
+                Some(0.0),
+            ),
+            make_fill(
+                "PUMP",
+                "A",
+                0.0052,
+                1_000.0,
+                0.05,
+                0.20,
+                "Close Long",
+                t_stale + 120_000,
+                1002,
+                2,
+                Some(1_000.0),
+            ),
+            // Partial close fill arrived today, while today's opening B 1000 fill is missing from window
+            make_fill(
+                "PUMP",
+                "A",
+                0.0049,
+                600.0,
+                0.03,
+                -0.06,
+                "Close Long",
+                t_now - 2_000,
+                2002,
+                3,
+                Some(1_000.0),
+            ),
+        ];
+        assert_eq!(
+            derive_open_position_opened_at_ms(&fills_with_sp, 400.0, None),
+            None
+        );
+
+        // (a2) Same gapped window without startPosition populated -> pos_before never reaches flat, returns None
+        let fills_no_sp = vec![
+            make_fill(
+                "AVAX",
+                "B",
+                25.0,
+                10.0,
+                0.08,
+                0.0,
+                "Open Long",
+                t_stale,
+                3001,
+                10,
+                None,
+            ),
+            make_fill(
+                "AVAX",
+                "A",
+                25.5,
+                10.0,
+                0.08,
+                5.0,
+                "Close Long",
+                t_stale + 300_000,
+                3002,
+                11,
+                None,
+            ),
+            make_fill(
+                "AVAX",
+                "A",
+                24.8,
+                6.0,
+                0.05,
+                -1.2,
+                "Close Long",
+                t_now - 1_000,
+                4002,
+                12,
+                None,
+            ),
+        ];
+        assert_eq!(
+            derive_open_position_opened_at_ms(&fills_no_sp, 4.0, None),
+            None
+        );
+    }
+
+    #[test]
+    fn test_derive_open_position_opened_at_ms_min_valid_open_floor_stops_at_prior_close() {
+        let t_prior_open = 1_795_700_000_000_i64;
+        let t_prior_close = t_prior_open + 600_000;
+        let t_new_open = t_prior_close + 30_000;
+
+        // (b1) Only prior epoch's opening fill is in cache while close + new open lag in userFills:
+        // floor at t_prior_close prevents inheriting t_prior_open!
+        let lagging_fills = vec![make_fill(
+            "PUMP",
+            "B",
+            0.0050,
+            500.0,
+            0.03,
+            0.0,
+            "Open Long",
+            t_prior_open,
+            5001,
+            21,
+            Some(0.0),
+        )];
+        assert_eq!(
+            derive_open_position_opened_at_ms(&lagging_fills, 500.0, Some(t_prior_close)),
+            None
+        );
+
+        // (b2) Partial scale-in after t_prior_close without flat origin before floor -> returns None
+        let partial_post_close = vec![
+            make_fill(
+                "PUMP",
+                "B",
+                0.0050,
+                500.0,
+                0.03,
+                0.0,
+                "Open Long",
+                t_prior_open,
+                5001,
+                21,
+                None,
+            ),
+            make_fill(
+                "PUMP",
+                "B",
+                0.0051,
+                200.0,
+                0.01,
+                0.0,
+                "Open Long",
+                t_new_open + 5_000,
+                5003,
+                23,
+                None,
+            ),
+        ];
+        assert_eq!(
+            derive_open_position_opened_at_ms(&partial_post_close, 500.0, Some(t_prior_close)),
+            None
+        );
+
+        // (b3) Complete flat-origin open strictly after t_prior_close -> returns exact t_new_open
+        let valid_post_close = vec![
+            make_fill(
+                "PUMP",
+                "B",
+                0.0050,
+                500.0,
+                0.03,
+                0.0,
+                "Open Long",
+                t_prior_open,
+                5001,
+                21,
+                Some(0.0),
+            ),
+            make_fill(
+                "PUMP",
+                "A",
+                0.0051,
+                500.0,
+                0.03,
+                0.05,
+                "Close Long",
+                t_prior_close,
+                5002,
+                22,
+                Some(500.0),
+            ),
+            make_fill(
+                "PUMP",
+                "B",
+                0.0052,
+                300.0,
+                0.02,
+                0.0,
+                "Open Long",
+                t_new_open,
+                5003,
+                23,
+                None,
+            ),
+            make_fill(
+                "PUMP",
+                "B",
+                0.0053,
+                200.0,
+                0.01,
+                0.0,
+                "Open Long",
+                t_new_open + 10_000,
+                5004,
+                24,
+                None,
+            ),
+        ];
+        assert_eq!(
+            derive_open_position_opened_at_ms(&valid_post_close, 500.0, Some(t_prior_close)),
+            Some(t_new_open)
+        );
+    }
+
+    #[test]
+    fn test_derive_open_position_opened_at_ms_start_position_zero_anchors_exact_open() {
+        let t_epoch1 = 1_795_600_000_000_i64;
+        let t_epoch2 = 1_795_800_000_000_i64;
+
+        // (c1) Multi-fill open anchored at start_position == Some(0.0) even when a 1s partial close
+        // on exchange (10.0 -> 4.0) hasn't arrived in userFills yet!
+        let fills = vec![
+            make_fill(
+                "SOL",
+                "B",
+                150.0,
+                10.0,
+                0.05,
+                0.0,
+                "Open Long",
+                t_epoch1,
+                6001,
+                31,
+                Some(0.0),
+            ),
+            make_fill(
+                "SOL",
+                "A",
+                152.0,
+                10.0,
+                0.05,
+                20.0,
+                "Close Long",
+                t_epoch1 + 60_000,
+                6002,
+                32,
+                Some(10.0),
+            ),
+            make_fill(
+                "SOL",
+                "B",
+                155.0,
+                6.0,
+                0.03,
+                0.0,
+                "Open Long",
+                t_epoch2,
+                6003,
+                33,
+                Some(0.0),
+            ),
+            make_fill(
+                "SOL",
+                "B",
+                156.0,
+                4.0,
+                0.02,
+                0.0,
+                "Open Long",
+                t_epoch2 + 5_000,
+                6004,
+                34,
+                Some(6.0),
+            ),
+        ];
+        // Both full 10.0 szi and partially-closed 4.0 szi (before Close Long fill arrives) anchor to t_epoch2
+        assert_eq!(
+            derive_open_position_opened_at_ms(&fills, 10.0, None),
+            Some(t_epoch2)
+        );
+        assert_eq!(
+            derive_open_position_opened_at_ms(&fills, 4.0, None),
+            Some(t_epoch2)
+        );
+
+        // (c2) Position flip (Long 4.0 -> Short -6.0 via A 10.0 with start_position == Some(4.0)) anchors at flip timestamp
+        let t_flip = t_epoch2 + 30_000;
+        let mut flip_fills = fills;
+        flip_fills.push(make_fill(
+            "SOL",
+            "A",
+            154.0,
+            16.0,
+            0.08,
+            -14.0,
+            "Long > Short",
+            t_flip,
+            6005,
+            35,
+            Some(10.0),
+        ));
+        assert_eq!(
+            derive_open_position_opened_at_ms(&flip_fills, -6.0, None),
+            Some(t_flip)
+        );
     }
 }

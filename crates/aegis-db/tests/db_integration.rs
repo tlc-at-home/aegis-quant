@@ -4807,3 +4807,215 @@ fn test_pnl_summary_flat_account_zero_unrealized_and_unified_vault_exclusion() {
         assert!((h.net_pnl_usdc - 7.50).abs() < 1e-6);
     }
 }
+
+#[test]
+fn test_v21_sync_open_position_clamps_stale_opened_at_ms_and_closed_dedup_preserves_audit_fk() {
+    let db = DatabaseManager::new_isolated_test(None).expect("isolated test DB");
+    let pump_id = seed_test_asset(&db, "PUMP", 42, 0.0050);
+    let now = now_ms();
+    let seven_days_ms = 7 * 86_400_000_i64;
+    let t_stale_7d = now - seven_days_ms;
+    let t_prior_open = now - 600_000;
+    let t_prior_close = now - 120_000;
+
+    assert_eq!(db.latest_closed_timestamp_for_asset(pump_id).unwrap(), None);
+
+    // 1. Seed a closed flat trade (#174926) at t_prior_close + a newer SCALE_IN_MERGED child row.
+    //    latest_closed_timestamp_for_asset MUST return t_prior_close (ignoring SCALE_IN_MERGED).
+    let closed_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: pump_id,
+            client_order_id: "v2-pump-long-174926".to_string(),
+            side: OrderSide::Long,
+            limit_price: 0.0050,
+            requested_quantity: 10_000.0,
+            reserved_margin_usdc: 25.0,
+            portfolio_weight: 0.05,
+            s1_weight_contrib: 0.05,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            protective_stop_px: 0.0047,
+            take_profit_px: Some(0.0056),
+            exchange_order_id: Some("hl-88001".to_string()),
+            reason: "OPEN_LONG".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(
+        closed_pid,
+        0.0050,
+        10_000.0,
+        0.02,
+        0.0047,
+        Some(0.0056),
+        Some("hl-88001"),
+        "FILLED",
+    )
+    .unwrap();
+    db.close_position(closed_pid, 0.0051, 0.02, "ACTION_CLOSE")
+        .unwrap();
+    {
+        let mut conn = db.get_conn().unwrap();
+        conn.exec_drop(
+            "UPDATE positions SET created_at_ms = :to, opened_at_ms = :to, closed_at_ms = :tc, updated_at_ms = :tc WHERE id = :pid",
+            params! { "to" => t_prior_open, "tc" => t_prior_close, "pid" => closed_pid },
+        )
+        .unwrap();
+        conn.exec_drop(
+            r#"INSERT INTO positions (
+                   asset_id, client_order_id, side, status, fsm_state, entry_price, current_price, exit_price,
+                   requested_quantity, filled_quantity, protective_stop_px, entry_r0,
+                   created_at_ms, opened_at_ms, closed_at_ms, updated_at_ms, exit_reason
+               ) VALUES (
+                   :aid, 'v2-pump-scalein-child', 'LONG', 'CLOSED', 'CLOSED', 0.0050, 0.0050, 0.0050,
+                   2000.0, 2000.0, 0.0, 0.0,
+                   :ts_scale, :ts_scale, :ts_scale, :ts_scale, 'SCALE_IN_MERGED'
+               )"#,
+            params! { "aid" => pump_id, "ts_scale" => now - 30_000 },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.latest_closed_timestamp_for_asset(pump_id).unwrap(),
+        Some(t_prior_close)
+    );
+
+    // 2. Adopt new OPEN row (#174930) passing stale 7-day-old opened_at_ms (<= t_prior_close):
+    //    MUST clamp opened_at_ms to `ts` (>= before_sync), never inheriting t_stale_7d!
+    let before_sync = now_ms();
+    let (adopted_pid, newly_adopted) = db
+        .sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+            asset_id: pump_id,
+            coin: "PUMP",
+            side: OrderSide::Long,
+            entry_price: 0.0051,
+            mark_price: 0.0051,
+            quantity: 4_000.0,
+            committed_notional_usdc: 20.4,
+            unrealized_pnl_usdc: 0.0,
+            portfolio_weight: 0.04,
+            protective_stop_px: 0.0048,
+            take_profit_px: 0.0057,
+            funding_accrued_usdc: 0.0,
+            opened_at_ms: Some(t_stale_7d),
+        })
+        .unwrap();
+    assert!(newly_adopted);
+    let adopted_row = db.get_position_by_id(adopted_pid).unwrap().unwrap();
+    assert!(
+        adopted_row.opened_at_ms.unwrap() >= before_sync,
+        "Stale opened_at_ms <= last_closed_ms must be clamped to sync ts, got {:?}",
+        adopted_row.opened_at_ms
+    );
+
+    // 3. Updating existing OPEN row with a valid post-close opened_at_ms (> t_prior_close) applies it,
+    //    and a subsequent sync with stale opened_at_ms <= t_prior_close preserves the valid post-close timestamp!
+    let t_valid_open = t_prior_close + 45_000;
+    db.sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+        asset_id: pump_id,
+        coin: "PUMP",
+        side: OrderSide::Long,
+        entry_price: 0.0051,
+        mark_price: 0.0052,
+        quantity: 4_000.0,
+        committed_notional_usdc: 20.8,
+        unrealized_pnl_usdc: 0.4,
+        portfolio_weight: 0.04,
+        protective_stop_px: 0.0048,
+        take_profit_px: 0.0057,
+        funding_accrued_usdc: 0.0,
+        opened_at_ms: Some(t_valid_open),
+    })
+    .unwrap();
+    assert_eq!(
+        db.get_position_by_id(adopted_pid)
+            .unwrap()
+            .unwrap()
+            .opened_at_ms,
+        Some(t_valid_open)
+    );
+
+    db.sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+        asset_id: pump_id,
+        coin: "PUMP",
+        side: OrderSide::Long,
+        entry_price: 0.0051,
+        mark_price: 0.0052,
+        quantity: 4_000.0,
+        committed_notional_usdc: 20.8,
+        unrealized_pnl_usdc: 0.4,
+        portfolio_weight: 0.04,
+        protective_stop_px: 0.0048,
+        take_profit_px: 0.0057,
+        funding_accrued_usdc: 0.0,
+        opened_at_ms: Some(t_prior_close),
+    })
+    .unwrap();
+    assert_eq!(
+        db.get_position_by_id(adopted_pid)
+            .unwrap()
+            .unwrap()
+            .opened_at_ms,
+        Some(t_valid_open)
+    );
+
+    // 4. Close adopted_pid, seed a duplicate CLOSED row already holding `hl-closed-pump-88099` + audit rows,
+    //    and verify `set_position_closed_exchange_ids` reassigns order_audit FKs to adopted_pid (zero NULL FKs).
+    db.close_position(adopted_pid, 0.0053, 0.02, "TAKE_PROFIT")
+        .unwrap();
+    let dup_closed_pid: i64 = {
+        let mut conn = db.get_conn().unwrap();
+        conn.exec_drop(
+            r#"INSERT INTO positions (
+                   asset_id, client_order_id, side, status, fsm_state, entry_price, current_price, exit_price,
+                   requested_quantity, filled_quantity, protective_stop_px, entry_r0,
+                   exchange_order_id, created_at_ms, opened_at_ms, closed_at_ms, updated_at_ms, exit_reason
+               ) VALUES (
+                   :aid, 'hl-closed-pump-88099', 'LONG', 'CLOSED', 'CLOSED', 0.0051, 0.0053, 0.0053,
+                   4000.0, 4000.0, 0.0, 0.0,
+                   'hl-88099', :to, :to, :tc, :tc, 'HL_USER_FILL_RECONCILED'
+               )"#,
+            params! { "aid" => pump_id, "to" => t_valid_open, "tc" => now },
+        )
+        .unwrap();
+        let dpid = conn.last_insert_id() as i64;
+        conn.exec_drop(
+            r#"INSERT INTO order_audit (
+                   position_id, asset_id, client_order_id, side, from_state, to_state,
+                   requested_qty, filled_qty, limit_price, avg_fill_price,
+                   reserved_usdc, committed_usdc, fees_usdc, reason, created_at_ms, updated_at_ms
+               ) VALUES (
+                   :pid, :aid, 'hl-closed-pump-88099', 'LONG', 'OPEN', 'CLOSED',
+                   4000.0, 4000.0, 0.0053, 0.0053, 0, 0, 0.02, 'DUP_CLOSED_AUDIT_TRAIL', :ts, :ts
+               )"#,
+            params! { "pid" => dpid, "aid" => pump_id, "ts" => now },
+        )
+        .unwrap();
+        dpid
+    };
+
+    db.set_position_closed_exchange_ids(adopted_pid, "hl-closed-pump-88099", "hl-88099")
+        .unwrap();
+
+    assert!(db.get_position_by_id(dup_closed_pid).unwrap().is_none());
+    let survivor = db.get_position_by_id(adopted_pid).unwrap().unwrap();
+    assert_eq!(survivor.client_order_id, "hl-closed-pump-88099");
+    assert_eq!(survivor.exchange_order_id.as_deref(), Some("hl-88099"));
+
+    let null_fk_count: Option<i64> = {
+        let mut conn = db.get_conn().unwrap();
+        conn.exec_first(
+            "SELECT COUNT(*) FROM order_audit WHERE asset_id = :aid AND position_id IS NULL",
+            params! { "aid" => pump_id },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        null_fk_count.unwrap_or(0),
+        0,
+        "set_position_closed_exchange_ids must never orphan order_audit.position_id to NULL"
+    );
+    let audits = db.list_recent_order_audits(30).unwrap();
+    assert!(audits
+        .iter()
+        .any(|a| a.position_id == adopted_pid && a.reason == "DUP_CLOSED_AUDIT_TRAIL"));
+}

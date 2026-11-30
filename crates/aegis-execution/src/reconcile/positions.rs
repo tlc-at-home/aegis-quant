@@ -662,9 +662,24 @@ pub(crate) fn commit_positions_and_ledger_locked(
             (committed_usdc / eff_basis_eq.max(1.0)) * prep.side.sign(),
             4,
         );
+        if let Some(existing_open) = existing_open_by_coin.get(&prep.coin_upper) {
+            if existing_open.side.eq_ignore_ascii_case(prep.side.as_str()) {
+                let _ = db.heal_open_epoch_phantom_closed_rows(
+                    asset.id,
+                    existing_open.position_id,
+                    prep.side,
+                );
+            }
+        }
+        let min_valid_open_ms = db
+            .latest_closed_timestamp_for_asset(asset.id)
+            .ok()
+            .flatten();
         let opened_at_ms_opt = parsed_fills_by_coin
             .get(&prep.coin_upper)
-            .and_then(|fills| derive_open_position_opened_at_ms(fills, prep.szi));
+            .and_then(|fills| {
+                derive_open_position_opened_at_ms(fills, prep.szi, min_valid_open_ms)
+            });
 
         let (pid, _newly_adopted) =
             db.sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
