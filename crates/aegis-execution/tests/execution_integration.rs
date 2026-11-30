@@ -558,6 +558,7 @@ fn test_symbol_scoped_action_flip_cooldown_bypass() {
         .unwrap();
 
     let sol = db.get_asset_by_symbol("SOL-USDC").unwrap().unwrap();
+    let eth = db.get_asset_by_symbol("ETH-USDC").unwrap().unwrap();
     let arb = db.get_asset_by_symbol("ARB-USDC").unwrap().unwrap();
 
     // Case A: Non-held / unflipped ACTION_FLIP signal does NOT allow ARB-USDC to bypass 150s entry cooldown
@@ -591,25 +592,25 @@ fn test_symbol_scoped_action_flip_cooldown_bypass() {
         .unwrap_err();
     assert!(err.to_string().contains("MIN_ENTRY_INTERVAL_COOLDOWN"));
 
-    // Case B: Confirmed ACTION_FLIP on held SOL-USDC with target_weight=0.0 still does NOT let ARB-USDC bypass cooldown
+    // Case B: Confirmed ACTION_FLIP on held ETH-USDC with target_weight=0.0 still does NOT let ARB-USDC bypass cooldown
     db.sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
-        asset_id: sol.id,
-        coin: &sol.coin,
+        asset_id: eth.id,
+        coin: &eth.coin,
         side: OrderSide::Long,
-        entry_price: sol.mark_price,
-        mark_price: sol.mark_price,
-        quantity: 5.0,
-        committed_notional_usdc: 5.0 * sol.mark_price,
+        entry_price: eth.mark_price,
+        mark_price: eth.mark_price,
+        quantity: 0.3,
+        committed_notional_usdc: 0.3 * eth.mark_price,
         unrealized_pnl_usdc: 0.0,
         portfolio_weight: 0.10,
-        protective_stop_px: sol.mark_price * 0.95,
-        take_profit_px: sol.mark_price * 1.10,
+        protective_stop_px: eth.mark_price * 0.95,
+        take_profit_px: eth.mark_price * 1.10,
         funding_accrued_usdc: 0.0,
         opened_at_ms: Some(now_ms() - 600_000),
     })
     .unwrap();
     let sig_flip_zero = make_signal_output(vec![
-        make_signal_input(&sol, 0.0, 0.10, ACTION_FLIP),
+        make_signal_input(&eth, 0.0, 0.10, ACTION_FLIP),
         make_signal_input(&arb, 0.28, 0.0, ACTION_OPEN_LONG),
     ]);
     let reb_zero = engine
@@ -618,7 +619,7 @@ fn test_symbol_scoped_action_flip_cooldown_bypass() {
     assert_eq!(reb_zero.positions_closed, 1);
     assert_eq!(
         reb_zero.working_orders_placed, 0,
-        "Unrelated ARB-USDC must stay blocked by min_entry_interval_sec even when SOL flipped"
+        "Unrelated ARB-USDC must stay blocked by min_entry_interval_sec even when ETH flipped"
     );
 
     // Case C: Confirmed ACTION_FLIP on held SOL-USDC bypasses cooldown strictly for SOL-USDC
