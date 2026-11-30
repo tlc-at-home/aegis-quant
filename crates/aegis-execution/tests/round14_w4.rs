@@ -826,3 +826,140 @@ fn test_w4_cliff_clear_emits_suppressed_repeats_count_when_condition_resolves() 
         .collect();
     assert_eq!(info_clear_logs.len(), 1);
 }
+
+struct LevelCaptureSubscriber {
+    events: Arc<parking_lot::Mutex<Vec<tracing::Level>>>,
+}
+
+impl tracing::Subscriber for LevelCaptureSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event
+            .metadata()
+            .target()
+            .contains("aegis_execution::reconcile::equity")
+        {
+            self.events.lock().push(*event.metadata().level());
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn test_v21_benign_unified_perp_to_perp_sweep_preserves_r14_w4_fields_without_warn_or_info() {
+    let db = fresh_isolated_db();
+    seed_open_sol_position(&db);
+
+    let spot_total_usdc = Arc::new(parking_lot::Mutex::new("1871.00".to_string()));
+    let spot_srv_val = spot_total_usdc.clone();
+    let spot_calls = Arc::new(AtomicUsize::new(0));
+    let spot_srv = spot_calls.clone();
+
+    let server = MockHttpServer::start(move |req| {
+        let typ = req
+            .json_body
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match typ {
+            "userAbstraction" => MockHttpResponse::ok_json(&json!("unifiedAccount")),
+            "spotClearinghouseState" => {
+                spot_srv.fetch_add(1, Ordering::SeqCst);
+                let total = spot_srv_val.lock().clone();
+                MockHttpResponse::ok_json(&json!({
+                    "balances": [
+                        { "coin": "USDC", "token": 0, "total": total, "hold": "20.00" }
+                    ]
+                }))
+            }
+            _ => MockHttpResponse::ok_json(&json!([])),
+        }
+    });
+
+    let t0 = 1_798_000_000_000_i64;
+    let wallet = "0x7777777777777777777777777777777777777777";
+    db.set_config_value("execution_mode", "LIVE", None).unwrap();
+    db.set_config_value("hyperliquid_mainnet_url", &server.base_url(), None)
+        .unwrap();
+    db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+        .unwrap();
+    db.set_config_value("wallet_address", wallet, None).unwrap();
+    db.set_config_value("live_exchange_account_mode", "unifiedAccount", None)
+        .unwrap();
+    db.set_config_value("live_exchange_equity_usdc", "1871.00", None)
+        .unwrap();
+    db.set_config_value("live_exchange_perp_margin_equity_usdc", "180.00", None)
+        .unwrap();
+    db.set_config_value("live_exchange_spot_usdc", "1871.00", None)
+        .unwrap();
+    db.set_config_value("live_exchange_spot_synced_at_ms", &t0.to_string(), None)
+        .unwrap();
+
+    let http = HyperliquidHttpClient::new(2);
+    let ch_sweep = json!({
+        "marginSummary": { "accountValue": "65.00", "totalMarginUsed": "20.00" },
+        "withdrawable": "45.00",
+        "assetPositions": [{ "position": { "coin": "SOL", "szi": "1.50", "entryPx": "162.00" } }]
+    });
+    let (open_coins, _) = extract_open_coins_and_szi(&ch_sweep);
+    let cfg = db.load_config_or_default();
+
+    let captured_levels = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let subscriber = LevelCaptureSubscriber {
+        events: captured_levels.clone(),
+    };
+
+    let (eval, eq_saved) = tracing::subscriber::with_default(subscriber, || {
+        let ev = evaluate_equity_snapshot_unlocked(
+            &http,
+            db.db_name(),
+            &cfg,
+            &ch_sweep,
+            &open_coins,
+            true,
+            t0 + 5_000,
+        );
+        let (eq, _) = commit_equity_snapshot_locked(&db, &cfg, &ev, t0 + 5_000, 10_000.0);
+        (ev, eq)
+    });
+
+    // All R14-W4 EquitySnapshotEvaluation invariants remain 100% preserved
+    assert!(eval.equity_cliff_detected);
+    assert_eq!(eval.cliff_kind, Some(EquityCliffKind::PerpToPerp));
+    assert!(eval.forced_refresh_bypass);
+    assert_eq!(eval.warn_decision, Some(WarnDedupDecision::EmitFirst));
+    assert!(!eval.refuse_equity_overwrite);
+    assert!((eval.effective_wallet_eq - 1871.00).abs() < 1e-6);
+    assert!((eq_saved - 1871.00).abs() < 1e-6);
+    assert_eq!(spot_calls.load(Ordering::SeqCst), 1);
+
+    // Benign unifiedAccount PerpToPerp sweep emits DEBUG only (zero WARN / INFO spam)
+    let levels = captured_levels.lock().clone();
+    assert!(
+        levels.contains(&tracing::Level::DEBUG),
+        "Expected DEBUG telemetry on benign unified PerpToPerp sweep, got: {levels:?}"
+    );
+    assert!(
+        !levels.contains(&tracing::Level::WARN) && !levels.contains(&tracing::Level::INFO),
+        "Benign unified PerpToPerp sweep must not emit WARN or INFO, got: {levels:?}"
+    );
+    assert!(db
+        .list_recent_telemetry(20)
+        .unwrap()
+        .into_iter()
+        .all(|r| r.level != "WARN"));
+}

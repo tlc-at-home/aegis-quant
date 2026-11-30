@@ -1853,6 +1853,13 @@ impl DatabaseManager {
             })?;
 
         let active_rows = lock_active_rows_for_asset(&mut tx, input.asset_id)?;
+        let last_closed_ms = query_latest_closed_timestamp_in_tx(
+            &mut tx,
+            input.asset_id,
+            input.side,
+            input.opened_at_ms.unwrap_or(0),
+        )?
+        .unwrap_or(0);
 
         let result = if let Some(open_row) = active_rows
             .iter()
@@ -1890,7 +1897,15 @@ impl DatabaseManager {
                     ts,
                 )?;
             }
-            let pid = update_existing_open_row_on_sync(&mut tx, open_row, input, high, low, ts)?;
+            let pid = update_existing_open_row_on_sync(
+                &mut tx,
+                open_row,
+                input,
+                high,
+                low,
+                last_closed_ms,
+                ts,
+            )?;
             (pid, false)
         } else if let Some(working_row) = active_rows
             .iter()
@@ -1914,8 +1929,15 @@ impl DatabaseManager {
                 "DEDUP_EXCHANGE_RECONCILE",
                 ts,
             )?;
-            let pid =
-                promote_same_side_working_row_on_sync(&mut tx, working_row, input, high, low, ts)?;
+            let pid = promote_same_side_working_row_on_sync(
+                &mut tx,
+                working_row,
+                input,
+                high,
+                low,
+                last_closed_ms,
+                ts,
+            )?;
             (pid, true)
         } else {
             // Adopt new OPEN row while preserving any same-side WORKING scale-in rows (only cancel opposite-side WORKING rows)
@@ -1937,7 +1959,7 @@ impl DatabaseManager {
                     ts,
                 )?;
             }
-            let pid = adopt_new_open_row_on_sync(&mut tx, input, high, low, ts)?;
+            let pid = adopt_new_open_row_on_sync(&mut tx, input, high, low, last_closed_ms, ts)?;
             (pid, true)
         };
 
@@ -2323,15 +2345,46 @@ impl DatabaseManager {
             )));
         }
 
-        tx.exec_drop(
-            "DELETE FROM positions WHERE client_order_id = :coid AND id != :pid AND status IN ('CLOSED', 'CANCELLED')",
-            params! { "coid" => client_order_id, "pid" => position_id },
-        )
-        .map_err(|e| {
-            AegisError::Database(format!(
-                "set_position_closed_exchange_ids dedup delete failed: {e}"
-            ))
-        })?;
+        let dup_rows: Vec<mysql::Row> = tx
+            .exec(
+                r#"SELECT id
+                   FROM positions
+                   WHERE client_order_id = :coid
+                     AND id != :pid
+                     AND status IN ('CLOSED', 'CANCELLED')
+                   FOR UPDATE"#,
+                params! { "coid" => client_order_id, "pid" => position_id },
+            )
+            .map_err(|e| {
+                AegisError::Database(format!(
+                    "set_position_closed_exchange_ids dedup select failed: {e}"
+                ))
+            })?;
+
+        for r in &dup_rows {
+            let dup_id = row_get_i64(r, 0, 0);
+            if dup_id <= 0 || dup_id == position_id {
+                continue;
+            }
+            tx.exec_drop(
+                "UPDATE order_audit SET position_id = :pid WHERE position_id = :dup",
+                params! { "pid" => position_id, "dup" => dup_id },
+            )
+            .map_err(|e| {
+                AegisError::Database(format!(
+                    "set_position_closed_exchange_ids audit reassign {dup_id} -> {position_id} failed: {e}"
+                ))
+            })?;
+            tx.exec_drop(
+                "DELETE FROM positions WHERE id = :dup AND status IN ('CLOSED', 'CANCELLED')",
+                params! { "dup" => dup_id },
+            )
+            .map_err(|e| {
+                AegisError::Database(format!(
+                    "set_position_closed_exchange_ids dedup delete {dup_id} failed: {e}"
+                ))
+            })?;
+        }
 
         tx.exec_drop(
             r#"UPDATE positions
@@ -2361,6 +2414,39 @@ impl DatabaseManager {
             ))
         })?;
         Ok(())
+    }
+
+    /// Returns `MAX(closed_at_ms)` across flat `CLOSED` (non-`SCALE_IN_MERGED`, excluding unhealed W3
+    /// phantom `hl-closed-%` fragments inside an active `OPEN` epoch) rows for `asset_id`.
+    pub fn latest_closed_timestamp_for_asset(&self, asset_id: i64) -> Result<Option<i64>> {
+        let mut conn = self.get_conn()?;
+        let row: Option<mysql::Row> = conn
+            .exec_first(
+                r#"SELECT MAX(p.closed_at_ms)
+                   FROM positions p
+                   WHERE p.asset_id = :aid
+                     AND p.status = 'CLOSED'
+                     AND COALESCE(p.exit_reason, '') != 'SCALE_IN_MERGED'
+                     AND NOT (
+                         p.client_order_id LIKE 'hl-closed-%'
+                         AND COALESCE(p.exit_reason, '') = 'HL_USER_FILL_RECONCILED'
+                         AND EXISTS (
+                             SELECT 1
+                             FROM positions op
+                             WHERE op.asset_id = :aid
+                               AND op.status = 'OPEN'
+                               AND op.side = p.side
+                               AND COALESCE(p.closed_at_ms, p.updated_at_ms) >= COALESCE(op.opened_at_ms, op.created_at_ms) - 1000
+                         )
+                     )"#,
+                params! { "aid" => asset_id },
+            )
+            .map_err(|e| {
+                AegisError::Database(format!("latest_closed_timestamp_for_asset failed: {e}"))
+            })?;
+        Ok(row
+            .and_then(|r| row_get_opt_i64(&r, 0))
+            .filter(|&ts| ts > 0))
     }
 
     /// Returns the millisecond timestamp of the most recent v2 position entry (`client_order_id LIKE 'v2-%'`)
@@ -3811,12 +3897,58 @@ fn cancel_duplicate_active_rows(
     Ok(())
 }
 
+fn query_latest_closed_timestamp_in_tx(
+    tx: &mut Transaction<'_>,
+    asset_id: i64,
+    side: OrderSide,
+    candidate_open_ms: i64,
+) -> Result<Option<i64>> {
+    let row: Option<mysql::Row> = tx
+        .exec_first(
+            r#"SELECT MAX(p.closed_at_ms)
+               FROM positions p
+               WHERE p.asset_id = :aid
+                 AND p.status = 'CLOSED'
+                 AND COALESCE(p.exit_reason, '') != 'SCALE_IN_MERGED'
+                 AND NOT (
+                     p.client_order_id LIKE 'hl-closed-%'
+                     AND COALESCE(p.exit_reason, '') = 'HL_USER_FILL_RECONCILED'
+                     AND p.side = :side
+                     AND (
+                         (:cand_open_ms > 0 AND ABS(COALESCE(p.opened_at_ms, p.created_at_ms) - :cand_open_ms) <= 5000)
+                         OR EXISTS (
+                             SELECT 1
+                             FROM positions op
+                             WHERE op.asset_id = :aid
+                               AND op.status = 'OPEN'
+                               AND op.side = p.side
+                               AND COALESCE(p.closed_at_ms, p.updated_at_ms) >= COALESCE(op.opened_at_ms, op.created_at_ms) - 1000
+                         )
+                     )
+                 )"#,
+            params! {
+                "aid" => asset_id,
+                "side" => side.as_str(),
+                "cand_open_ms" => candidate_open_ms.max(0),
+            },
+        )
+        .map_err(|e| {
+            AegisError::Database(format!(
+                "sync_open_position_from_exchange_v2 latest closed query failed: {e}"
+            ))
+        })?;
+    Ok(row
+        .and_then(|r| row_get_opt_i64(&r, 0))
+        .filter(|&ts| ts > 0))
+}
+
 fn update_existing_open_row_on_sync(
     tx: &mut Transaction<'_>,
     open_row: &ActiveSyncRow,
     input: &ExchangeOpenPositionSyncInput<'_>,
     high: f64,
     low: f64,
+    last_closed_ms: i64,
     ts: i64,
 ) -> Result<i64> {
     let (eff_stop, eff_sl_oid, eff_tp, eff_tp_oid) = resolve_synced_tpsl_targets(
@@ -3836,7 +3968,7 @@ fn update_existing_open_row_on_sync(
     } else {
         derive_entry_r0_for_sync(input.side, input.entry_price, eff_stop)
     };
-    let opened_at_param = input.opened_at_ms.filter(|&t| t > 0);
+    let opened_at_param = input.opened_at_ms.filter(|&t| t > 0 && t > last_closed_ms);
     tx.exec_drop(
         r#"UPDATE positions
            SET side = :side,
@@ -3864,7 +3996,15 @@ fn update_existing_open_row_on_sync(
                    WHEN lowest_price_seen > 0 THEN LEAST(lowest_price_seen, CAST(:low AS DECIMAL(20,8)))
                    ELSE CAST(:low AS DECIMAL(20,8))
                END,
-               opened_at_ms = COALESCE(:opened_at_opt, opened_at_ms, :ts),
+               opened_at_ms = COALESCE(
+                   :opened_at_opt,
+                   CASE
+                       WHEN opened_at_ms IS NOT NULL AND opened_at_ms > :last_closed_ms
+                       THEN opened_at_ms
+                       ELSE NULL
+                   END,
+                   :ts
+               ),
                updated_at_ms = :ts
            WHERE id = :pid AND status = 'OPEN'"#,
         params! {
@@ -3884,6 +4024,7 @@ fn update_existing_open_row_on_sync(
             "high" => decimal_param(high, 8, DEC_20_8_MAX_ABS)?,
             "low" => decimal_param(low, 8, DEC_20_8_MAX_ABS)?,
             "opened_at_opt" => opened_at_param,
+            "last_closed_ms" => last_closed_ms,
             "ts" => ts,
             "pid" => open_row.id,
         },
@@ -3902,6 +4043,7 @@ fn promote_same_side_working_row_on_sync(
     input: &ExchangeOpenPositionSyncInput<'_>,
     high: f64,
     low: f64,
+    last_closed_ms: i64,
     ts: i64,
 ) -> Result<i64> {
     let (eff_stop, _, eff_tp, _) = resolve_synced_tpsl_targets(
@@ -3928,7 +4070,7 @@ fn promote_same_side_working_row_on_sync(
     )?;
     let entry_dec = decimal_param(input.entry_price, 8, DEC_20_8_MAX_ABS)?;
     let qty_dec = decimal_param(input.quantity, 8, DEC_20_8_MAX_ABS)?;
-    let opened_at_param = input.opened_at_ms.filter(|&t| t > 0);
+    let opened_at_param = input.opened_at_ms.filter(|&t| t > 0 && t > last_closed_ms);
 
     tx.exec_drop(
         r#"UPDATE positions
@@ -3954,7 +4096,15 @@ fn promote_same_side_working_row_on_sync(
                    WHEN lowest_price_seen > 0 THEN LEAST(lowest_price_seen, CAST(:low AS DECIMAL(20,8)))
                    ELSE CAST(:low AS DECIMAL(20,8))
                END,
-               opened_at_ms = COALESCE(:opened_at_opt, opened_at_ms, :ts),
+               opened_at_ms = COALESCE(
+                   :opened_at_opt,
+                   CASE
+                       WHEN opened_at_ms IS NOT NULL AND opened_at_ms > :last_closed_ms
+                       THEN opened_at_ms
+                       ELSE NULL
+                   END,
+                   :ts
+               ),
                updated_at_ms = :ts
            WHERE id = :pid AND status = 'WORKING'"#,
         params! {
@@ -3971,6 +4121,7 @@ fn promote_same_side_working_row_on_sync(
             "high" => decimal_param(high, 8, DEC_20_8_MAX_ABS)?,
             "low" => decimal_param(low, 8, DEC_20_8_MAX_ABS)?,
             "opened_at_opt" => opened_at_param,
+            "last_closed_ms" => last_closed_ms,
             "ts" => ts,
             "pid" => w.id,
         },
@@ -4018,6 +4169,7 @@ fn adopt_new_open_row_on_sync(
     input: &ExchangeOpenPositionSyncInput<'_>,
     high: f64,
     low: f64,
+    last_closed_ms: i64,
     ts: i64,
 ) -> Result<i64> {
     let (eff_stop, _, eff_tp, _) = resolve_synced_tpsl_targets(
@@ -4041,7 +4193,10 @@ fn adopt_new_open_row_on_sync(
         .take(24)
         .collect();
     let coid = format!("hl-sync-{coin_slug}-{ts}-{seq}");
-    let eff_opened_at = input.opened_at_ms.filter(|&t| t > 0).unwrap_or(ts);
+    let eff_opened_at = input
+        .opened_at_ms
+        .filter(|&t| t > 0 && t > last_closed_ms)
+        .unwrap_or(ts);
     let eff_created_at = eff_opened_at.min(ts);
 
     let eff_r0 = derive_entry_r0_for_sync(input.side, input.entry_price, eff_stop);

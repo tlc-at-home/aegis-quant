@@ -890,6 +890,10 @@ pub fn evaluate_equity_snapshot_unlocked(
     let mut cleared_suppressed_repeats = None;
 
     if let Some(kind) = cliff_kind {
+        let is_benign_unified_perp_sweep = kind == EquityCliffKind::PerpToPerp
+            && is_unified
+            && !unified_cliff
+            && !refuse_equity_overwrite;
         let (decision, prior_flushed) = if has_live_wallet {
             record_cliff_warn_occurrence(&throttle_key, kind, refuse_equity_overwrite, ts)
         } else {
@@ -905,41 +909,80 @@ pub fn evaluate_equity_snapshot_unlocked(
         }
         match decision {
             WarnDedupDecision::EmitFirst => {
-                tracing::warn!(
-                    cliff_kind = kind.as_str(),
-                    baseline_eq,
-                    perp_eq,
-                    effective_wallet_eq,
-                    drop_pct,
-                    perp_drop_pct,
-                    account_mode = %account_mode,
-                    forced_refresh_bypass,
-                    mode_failed = mode_outcome.failed,
-                    spot_failed = spot_outcome.failed,
-                    refuse_equity_overwrite,
-                    suppressed_repeats = 0_u64,
-                    "04:13 equity-cliff protection triggered ({})",
-                    kind.as_str()
-                );
+                if is_benign_unified_perp_sweep {
+                    tracing::debug!(
+                        cliff_kind = kind.as_str(),
+                        baseline_eq,
+                        perp_eq,
+                        effective_wallet_eq,
+                        drop_pct,
+                        perp_drop_pct,
+                        account_mode = %account_mode,
+                        forced_refresh_bypass,
+                        mode_failed = mode_outcome.failed,
+                        spot_failed = spot_outcome.failed,
+                        refuse_equity_overwrite,
+                        suppressed_repeats = 0_u64,
+                        "Verified benign unifiedAccount perp-to-spot margin sweep ({})",
+                        kind.as_str()
+                    );
+                } else {
+                    tracing::warn!(
+                        cliff_kind = kind.as_str(),
+                        baseline_eq,
+                        perp_eq,
+                        effective_wallet_eq,
+                        drop_pct,
+                        perp_drop_pct,
+                        account_mode = %account_mode,
+                        forced_refresh_bypass,
+                        mode_failed = mode_outcome.failed,
+                        spot_failed = spot_outcome.failed,
+                        refuse_equity_overwrite,
+                        suppressed_repeats = 0_u64,
+                        "04:13 equity-cliff protection triggered ({})",
+                        kind.as_str()
+                    );
+                }
             }
             WarnDedupDecision::EmitSummary { suppressed_repeats } => {
-                tracing::warn!(
-                    cliff_kind = kind.as_str(),
-                    baseline_eq,
-                    perp_eq,
-                    effective_wallet_eq,
-                    drop_pct,
-                    perp_drop_pct,
-                    account_mode = %account_mode,
-                    forced_refresh_bypass,
-                    mode_failed = mode_outcome.failed,
-                    spot_failed = spot_outcome.failed,
-                    refuse_equity_overwrite,
-                    suppressed_repeats,
-                    "04:13 equity-cliff protection still active ({}) (suppressed_repeats = {})",
-                    kind.as_str(),
-                    suppressed_repeats
-                );
+                if is_benign_unified_perp_sweep {
+                    tracing::debug!(
+                        cliff_kind = kind.as_str(),
+                        baseline_eq,
+                        perp_eq,
+                        effective_wallet_eq,
+                        drop_pct,
+                        perp_drop_pct,
+                        account_mode = %account_mode,
+                        forced_refresh_bypass,
+                        mode_failed = mode_outcome.failed,
+                        spot_failed = spot_outcome.failed,
+                        refuse_equity_overwrite,
+                        suppressed_repeats,
+                        "Verified benign unifiedAccount perp-to-spot margin sweep summary ({}) (suppressed_repeats = {})",
+                        kind.as_str(),
+                        suppressed_repeats
+                    );
+                } else {
+                    tracing::warn!(
+                        cliff_kind = kind.as_str(),
+                        baseline_eq,
+                        perp_eq,
+                        effective_wallet_eq,
+                        drop_pct,
+                        perp_drop_pct,
+                        account_mode = %account_mode,
+                        forced_refresh_bypass,
+                        mode_failed = mode_outcome.failed,
+                        spot_failed = spot_outcome.failed,
+                        refuse_equity_overwrite,
+                        suppressed_repeats,
+                        "04:13 equity-cliff protection still active ({}) (suppressed_repeats = {})",
+                        kind.as_str(),
+                        suppressed_repeats
+                    );
+                }
             }
             WarnDedupDecision::Suppress { suppressed_repeats } => {
                 tracing::debug!(
@@ -1097,18 +1140,42 @@ pub fn commit_equity_snapshot_locked(
     }
 
     if eval.equity_cliff_detected && !eval.refuse_equity_overwrite {
+        let wallet_drop_exceeds_cliff = configured_live_eq >= EQUITY_CLIFF_MIN_BASELINE_USDC
+            && ((configured_live_eq - eval.effective_wallet_eq) / configured_live_eq)
+                > EQUITY_CLIFF_DROP_PCT;
+        let is_benign_unified_perp_sweep = eval.cliff_kind == Some(EquityCliffKind::PerpToPerp)
+            && is_unified_account_mode(&eval.account_mode)
+            && !wallet_drop_exceeds_cliff
+            && !eval.refuse_equity_overwrite;
         if let Some(WarnDedupDecision::EmitSummary { suppressed_repeats }) = eval.warn_decision {
-            let _ = db.log_telemetry(
-                "WARN",
-                "execution.reconcile.equity",
-                &format!(
-                    "Equity cliff remained active during periodic summary (kind={}, baseline=${:.2}, effective=${:.2}) (suppressed_repeats = {})",
-                    eval.cliff_kind.map_or("unknown", EquityCliffKind::as_str),
-                    eval.baseline_eq,
-                    eval.effective_wallet_eq,
-                    suppressed_repeats
-                ),
-                None,
+            if is_benign_unified_perp_sweep {
+                tracing::debug!(
+                    baseline_eq = eval.baseline_eq,
+                    perp_eq = eval.perp_eq,
+                    effective_wallet_eq = eval.effective_wallet_eq,
+                    suppressed_repeats,
+                    "Benign unifiedAccount perp-to-spot margin sweep remained active during periodic summary"
+                );
+            } else {
+                let _ = db.log_telemetry(
+                    "WARN",
+                    "execution.reconcile.equity",
+                    &format!(
+                        "Equity cliff remained active during periodic summary (kind={}, baseline=${:.2}, effective=${:.2}) (suppressed_repeats = {})",
+                        eval.cliff_kind.map_or("unknown", EquityCliffKind::as_str),
+                        eval.baseline_eq,
+                        eval.effective_wallet_eq,
+                        suppressed_repeats
+                    ),
+                    None,
+                );
+            }
+        } else if is_benign_unified_perp_sweep {
+            tracing::debug!(
+                baseline_eq = eval.baseline_eq,
+                perp_eq = eval.perp_eq,
+                effective_wallet_eq = eval.effective_wallet_eq,
+                "Resolved benign unifiedAccount perp-to-spot margin sweep after forced spot verification"
             );
         } else {
             tracing::info!(
