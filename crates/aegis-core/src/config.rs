@@ -474,16 +474,21 @@ pub fn default_v2_system_config_seeds(
         ("early_loser_invalidation_enabled", "true", "bool", "Allow immediate exit of underwater losers on trend/momentum invalidation without holding full 900s floor"),
         ("early_loser_r0_mult", "0.25", "float", "Fraction of initial entry_r0 stop distance required before early_loser_invalidation bypasses min_position_hold_sec (0.05-1.0)"),
         ("early_loser_max_loss_pct", "0.009", "float", "Maximum fractional loss hurdle cap for early_loser_invalidation bypass (0.003-0.10)"),
+        ("early_loser_min_hold_sec", "120", "int", "Minimum hold duration in seconds before early_loser_invalidation may bypass min_position_hold_sec (60-14400)"),
         ("hysteresis_s1_reversal_mom_threshold", "0.08", "float", "Held-position S1 momentum reversal magnitude threshold"),
         ("hysteresis_s1_support_composite_threshold", "0.025", "float", "Held-position S1 composite support threshold"),
         ("protective_stop_atr_mult", "2.2", "float", "Protective trailing stop distance multiplier in ATR units"),
         ("protective_stop_default_pct", "0.04", "float", "Default protective stop distance fraction of entry price (4.0%)"),
+        ("max_protective_stop_pct", "0.0", "float", "Maximum protective 1R stop distance fraction of reference price (0.0 disables cap; 0.055 recommended)"),
         ("breakeven_trigger_r", "0.40", "float", "MFE excursion multiple in R-units activating the breakeven stop lock"),
+        ("breakeven_trigger_max_pct", "0.0", "float", "Maximum excursion fraction of entry price required to arm Tier-1 profit-lock (0.0 disables cap; 0.018 recommended)"),
         ("breakeven_lock_r", "0.05", "float", "Profit lock multiple in R-units applied when breakeven tier activates"),
+        ("breakeven_min_lock_pct", "0.0", "float", "Minimum fee-safe profit-lock distance fraction from entry price once excursion >= 2x floor (0.0-0.05)"),
         ("stagnation_time_stop_hours", "12.0", "float", "Hours open below stagnation_min_mfe_r before closing stagnant position (0 disables)"),
         ("stagnation_min_mfe_r", "0.35", "float", "Minimum MFE in R-units required to keep a trade exempt from stagnation time-stop"),
         ("take_profit_atr_mult", "2.8", "float", "Take-profit target distance multiplier in ATR units (~1.27x reward-to-risk vs 2.2x ATR stop)"),
         ("take_profit_default_pct", "0.055", "float", "Default take-profit target distance fraction of entry price (5.5%)"),
+        ("max_take_profit_pct", "0.0", "float", "Maximum take-profit target distance fraction of reference price (0.0 disables cap; 0.085 recommended)"),
         ("stop_out_cooldown_sec", "1800", "int", "Post-stop-out asset cooldown duration in seconds (30 minutes)"),
         ("max_alo_chase_ticks", "3", "int", "Maximum 1-second ALO maker limit chase attempts before IOC crossing or cancel"),
         ("alo_chase_threshold_bps", "8.0", "float", "Mid-price drift threshold in basis points triggering a 1s ALO limit price chase"),
@@ -523,8 +528,9 @@ pub fn default_v2_system_config_seeds(
         ("funding_entry_timing_enabled", "false", "bool", "Defer entries shortly before adverse hourly funding settlement when enabled"),
         ("funding_entry_defer_min_rate_hourly", "0.0001", "float", "Minimum adverse hourly funding rate threshold triggering entry deferral (0.0-0.05)"),
         ("funding_entry_defer_window_sec", "900", "int", "Seconds before hourly funding settlement within which adverse entries are deferred (0-3600)"),
+        ("max_adverse_entry_funding_rate_hourly", "0.0", "float", "Hard ceiling on adverse hourly funding rate blocking non-S3 entries (0.0 disables hard cap; 0.0003 recommended)"),
         ("hl_websocket_enabled", "true", "bool", "Enable 2-connection Hyperliquid WebSocket Market+User cache with REST fallback"),
-        ("retention_snapshots_days", "30", "int", "Days to retain intraday portfolio_snapshots (daily YTD anchors preserved 400d)"),
+        ("retention_snapshots_days", "7", "int", "Days to retain intraday portfolio_snapshots (daily YTD anchors preserved 400d)"),
         ("retention_telemetry_days", "14", "int", "Days to retain telemetry_logs rows"),
         ("retention_order_audit_days", "30", "int", "Days to retain order_audit rows for closed/cancelled positions"),
         ("retention_cooldowns_days", "14", "int", "Days to retain inactive asset_cooldowns rows"),
@@ -828,11 +834,17 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "protective_stop_default_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.002, 0.50)?;
         }
+        "max_protective_stop_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.25)?;
+        }
         "take_profit_atr_mult" => {
             parse_f64_bounded(clean_key, clean_val, 0.5, 30.0)?;
         }
         "take_profit_default_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.002, 2.00)?;
+        }
+        "max_take_profit_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.50)?;
         }
         "alo_chase_threshold_bps" => {
             parse_f64_bounded(clean_key, clean_val, 0.5, 500.0)?;
@@ -900,8 +912,14 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "breakeven_trigger_r" => {
             parse_f64_bounded(clean_key, clean_val, 0.15, 1.50)?;
         }
+        "breakeven_trigger_max_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.15)?;
+        }
         "breakeven_lock_r" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 0.50)?;
+        }
+        "breakeven_min_lock_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.05)?;
         }
         "stagnation_time_stop_hours" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 168.0)?;
@@ -920,6 +938,9 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         }
         "early_loser_max_loss_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.003, 0.10)?;
+        }
+        "early_loser_min_hold_sec" => {
+            parse_i64_bounded(clean_key, clean_val, 60, 14_400)?;
         }
         "risk_per_trade_equity_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 0.05)?;
@@ -942,7 +963,7 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "maker_only_rest_ttl_ms" => {
             parse_i64_bounded(clean_key, clean_val, 5_000, 600_000)?;
         }
-        "funding_entry_defer_min_rate_hourly" => {
+        "funding_entry_defer_min_rate_hourly" | "max_adverse_entry_funding_rate_hourly" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 0.05)?;
         }
         "funding_entry_defer_window_sec" => {
@@ -1146,12 +1167,17 @@ mod tests {
         assert_eq!(find("breadth_bull_block_shorts_threshold"), Some("0.68"));
         assert_eq!(find("breadth_bear_block_longs_threshold"), Some("0.32"));
         assert_eq!(find("breakeven_trigger_r"), Some("0.40"));
+        assert_eq!(find("breakeven_trigger_max_pct"), Some("0.0"));
         assert_eq!(find("breakeven_lock_r"), Some("0.05"));
+        assert_eq!(find("breakeven_min_lock_pct"), Some("0.0"));
         assert_eq!(find("stagnation_time_stop_hours"), Some("12.0"));
         assert_eq!(find("stagnation_min_mfe_r"), Some("0.35"));
         assert_eq!(find("early_loser_invalidation_enabled"), Some("true"));
         assert_eq!(find("early_loser_r0_mult"), Some("0.25"));
         assert_eq!(find("early_loser_max_loss_pct"), Some("0.009"));
+        assert_eq!(find("early_loser_min_hold_sec"), Some("120"));
+        assert_eq!(find("max_protective_stop_pct"), Some("0.0"));
+        assert_eq!(find("max_take_profit_pct"), Some("0.0"));
         assert_eq!(find("hysteresis_s1_reversal_mom_threshold"), Some("0.08"));
         assert_eq!(
             find("hysteresis_s1_support_composite_threshold"),
@@ -1177,8 +1203,9 @@ mod tests {
         assert_eq!(find("funding_entry_timing_enabled"), Some("false"));
         assert_eq!(find("funding_entry_defer_min_rate_hourly"), Some("0.0001"));
         assert_eq!(find("funding_entry_defer_window_sec"), Some("900"));
+        assert_eq!(find("max_adverse_entry_funding_rate_hourly"), Some("0.0"));
         assert_eq!(find("min_equity_halt_usdc"), Some("50.0"));
-        assert_eq!(find("retention_snapshots_days"), Some("30"));
+        assert_eq!(find("retention_snapshots_days"), Some("7"));
         assert_eq!(find("retention_telemetry_days"), Some("14"));
         assert_eq!(find("retention_order_audit_days"), Some("30"));
         assert_eq!(find("retention_cooldowns_days"), Some("14"));
@@ -1310,6 +1337,57 @@ mod tests {
         assert!(validate_core_config_key_value("reduce_min_net_edge_bps", "500.0").is_ok());
         assert!(validate_core_config_key_value("reduce_min_net_edge_bps", "-0.1").is_err());
         assert!(validate_core_config_key_value("reduce_min_net_edge_bps", "500.1").is_err());
+
+        // v2.1 Trading & VM Health Remediation config keys
+        assert!(validate_core_config_key_value("max_protective_stop_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_protective_stop_pct", "0.055").is_ok());
+        assert!(validate_core_config_key_value("max_protective_stop_pct", "0.25").is_ok());
+        assert!(validate_core_config_key_value("max_protective_stop_pct", "-0.001").is_err());
+        assert!(validate_core_config_key_value("max_protective_stop_pct", "0.251").is_err());
+
+        assert!(validate_core_config_key_value("max_take_profit_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_take_profit_pct", "0.085").is_ok());
+        assert!(validate_core_config_key_value("max_take_profit_pct", "0.50").is_ok());
+        assert!(validate_core_config_key_value("max_take_profit_pct", "-0.001").is_err());
+        assert!(validate_core_config_key_value("max_take_profit_pct", "0.501").is_err());
+
+        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.018").is_ok());
+        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.15").is_ok());
+        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "-0.001").is_err());
+        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.151").is_err());
+
+        assert!(validate_core_config_key_value("breakeven_min_lock_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("breakeven_min_lock_pct", "0.0035").is_ok());
+        assert!(validate_core_config_key_value("breakeven_min_lock_pct", "0.05").is_ok());
+        assert!(validate_core_config_key_value("breakeven_min_lock_pct", "-0.001").is_err());
+        assert!(validate_core_config_key_value("breakeven_min_lock_pct", "0.051").is_err());
+
+        assert!(validate_core_config_key_value("early_loser_min_hold_sec", "60").is_ok());
+        assert!(validate_core_config_key_value("early_loser_min_hold_sec", "120").is_ok());
+        assert!(validate_core_config_key_value("early_loser_min_hold_sec", "900").is_ok());
+        assert!(validate_core_config_key_value("early_loser_min_hold_sec", "14400").is_ok());
+        assert!(validate_core_config_key_value("early_loser_min_hold_sec", "59").is_err());
+        assert!(validate_core_config_key_value("early_loser_min_hold_sec", "14401").is_err());
+
+        assert!(
+            validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.0").is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.0003")
+                .is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.05").is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "-0.0001")
+                .is_err()
+        );
+        assert!(
+            validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.051")
+                .is_err()
+        );
     }
 
     #[test]

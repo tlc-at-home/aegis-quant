@@ -40,6 +40,14 @@ pub struct RiskLimitsConfig {
     pub max_portfolio_heat_pct: f64,
     #[serde(default = "default_min_equity_halt_usdc")]
     pub min_equity_halt_usdc: f64,
+    #[serde(default)]
+    pub max_protective_stop_pct: f64,
+    #[serde(default)]
+    pub max_take_profit_pct: f64,
+    #[serde(default)]
+    pub breakeven_trigger_max_pct: f64,
+    #[serde(default)]
+    pub breakeven_min_lock_pct: f64,
 }
 
 fn default_breakeven_trigger_r() -> f64 {
@@ -93,6 +101,10 @@ impl Default for RiskLimitsConfig {
             risk_per_trade_equity_pct: 0.02,
             max_portfolio_heat_pct: 0.12,
             min_equity_halt_usdc: 50.0,
+            max_protective_stop_pct: 0.0,
+            max_take_profit_pct: 0.0,
+            breakeven_trigger_max_pct: 0.0,
+            breakeven_min_lock_pct: 0.0,
         }
     }
 }
@@ -144,6 +156,12 @@ impl RiskLimitsConfig {
             min_equity_halt_usdc: cfg
                 .get_f64("min_equity_halt_usdc", 50.0)
                 .clamp(1.0, 100_000.0),
+            max_protective_stop_pct: cfg.get_f64("max_protective_stop_pct", 0.0).clamp(0.0, 0.25),
+            max_take_profit_pct: cfg.get_f64("max_take_profit_pct", 0.0).clamp(0.0, 0.50),
+            breakeven_trigger_max_pct: cfg
+                .get_f64("breakeven_trigger_max_pct", 0.0)
+                .clamp(0.0, 0.15),
+            breakeven_min_lock_pct: cfg.get_f64("breakeven_min_lock_pct", 0.0).clamp(0.0, 0.05),
         }
     }
 }
@@ -488,6 +506,10 @@ mod tests {
         assert!((defaults.risk_per_trade_equity_pct - 0.02).abs() < 1e-9);
         assert!((defaults.max_portfolio_heat_pct - 0.12).abs() < 1e-9);
         assert!((defaults.min_equity_halt_usdc - 50.0).abs() < 1e-9);
+        assert_eq!(defaults.max_protective_stop_pct, 0.0);
+        assert_eq!(defaults.max_take_profit_pct, 0.0);
+        assert_eq!(defaults.breakeven_trigger_max_pct, 0.0);
+        assert_eq!(defaults.breakeven_min_lock_pct, 0.0);
 
         let empty_cfg = ConfigMap::new();
         let from_empty = RiskLimitsConfig::from_config_map(&empty_cfg);
@@ -497,6 +519,10 @@ mod tests {
         assert!((from_empty.max_portfolio_heat_pct - 0.12).abs() < 1e-9);
         assert!((from_empty.take_profit_atr_mult - 2.8).abs() < 1e-9);
         assert!((from_empty.take_profit_default_pct - 0.055).abs() < 1e-9);
+        assert_eq!(from_empty.max_protective_stop_pct, 0.0);
+        assert_eq!(from_empty.max_take_profit_pct, 0.0);
+        assert_eq!(from_empty.breakeven_trigger_max_pct, 0.0);
+        assert_eq!(from_empty.breakeven_min_lock_pct, 0.0);
 
         // Tier-aware fallback when risk_per_trade_equity_pct / max_single_asset_weight absent
         for (tier_str, exp_risk, exp_weight) in [
@@ -538,8 +564,27 @@ mod tests {
 
         let mut over_max = ConfigMap::new();
         over_max.insert("stagnation_time_stop_hours", "200.0");
+        over_max.insert("max_protective_stop_pct", "0.99");
+        over_max.insert("max_take_profit_pct", "0.99");
+        over_max.insert("breakeven_trigger_max_pct", "0.99");
+        over_max.insert("breakeven_min_lock_pct", "0.99");
         let clamped_stagnation = RiskLimitsConfig::from_config_map(&over_max);
         assert!((clamped_stagnation.stagnation_time_stop_hours - 168.0).abs() < 1e-9);
+        assert!((clamped_stagnation.max_protective_stop_pct - 0.25).abs() < 1e-9);
+        assert!((clamped_stagnation.max_take_profit_pct - 0.50).abs() < 1e-9);
+        assert!((clamped_stagnation.breakeven_trigger_max_pct - 0.15).abs() < 1e-9);
+        assert!((clamped_stagnation.breakeven_min_lock_pct - 0.05).abs() < 1e-9);
+
+        let mut v21_prod = ConfigMap::new();
+        v21_prod.insert("max_protective_stop_pct", "0.055");
+        v21_prod.insert("max_take_profit_pct", "0.085");
+        v21_prod.insert("breakeven_trigger_max_pct", "0.018");
+        v21_prod.insert("breakeven_min_lock_pct", "0.0035");
+        let prod_lim = RiskLimitsConfig::from_config_map(&v21_prod);
+        assert!((prod_lim.max_protective_stop_pct - 0.055).abs() < 1e-9);
+        assert!((prod_lim.max_take_profit_pct - 0.085).abs() < 1e-9);
+        assert!((prod_lim.breakeven_trigger_max_pct - 0.018).abs() < 1e-9);
+        assert!((prod_lim.breakeven_min_lock_pct - 0.0035).abs() < 1e-9);
     }
 
     #[test]

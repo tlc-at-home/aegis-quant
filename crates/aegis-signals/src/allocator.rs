@@ -575,17 +575,20 @@ fn apply_held_exit_hysteresis(
 
     if input.cur_w > 0.0 {
         if is_loser {
-            let invalidated = (input.s2_trend_alignment <= 0 && input.s1_mom_score < 0.0)
+            let hard_invalidated = (input.s2_trend_alignment < 0
+                && input.s1_mom_score <= -rev_thresh)
+                || input.counter_regime_held
+                || input.unrealized_pnl_pct <= loser_thresh * 1.75;
+            let soft_invalidated = (input.s2_trend_alignment <= 0 && input.s1_mom_score < 0.0)
                 || input.s2_trend_alignment < 0
-                || input.s1_mom_score <= -loser_mom_thresh
-                || input.counter_regime_held;
-            if invalidated {
+                || input.s1_mom_score <= -loser_mom_thresh;
+            if hard_invalidated || soft_invalidated {
                 let exit_w = if input.unblocked_scaled_weight > 0.0 {
                     0.0
                 } else {
                     input.unblocked_scaled_weight
                 };
-                return (exit_w, false, true);
+                return (exit_w, false, hard_invalidated || base_emergency);
             }
         }
 
@@ -624,17 +627,20 @@ fn apply_held_exit_hysteresis(
         }
     } else {
         if is_loser {
-            let invalidated = (input.s2_trend_alignment >= 0 && input.s1_mom_score > 0.0)
+            let hard_invalidated = (input.s2_trend_alignment > 0
+                && input.s1_mom_score >= rev_thresh)
+                || input.counter_regime_held
+                || input.unrealized_pnl_pct <= loser_thresh * 1.75;
+            let soft_invalidated = (input.s2_trend_alignment >= 0 && input.s1_mom_score > 0.0)
                 || input.s2_trend_alignment > 0
-                || input.s1_mom_score >= loser_mom_thresh
-                || input.counter_regime_held;
-            if invalidated {
+                || input.s1_mom_score >= loser_mom_thresh;
+            if hard_invalidated || soft_invalidated {
                 let exit_w = if input.unblocked_scaled_weight < 0.0 {
                     0.0
                 } else {
                     input.unblocked_scaled_weight
                 };
-                return (exit_w, false, true);
+                return (exit_w, false, hard_invalidated || base_emergency);
             }
         }
 
@@ -893,9 +899,34 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
                 side_mult
             };
 
-        let w_s1 = w_s1 * eff_side_mult;
-        let w_s2 = w_s2 * eff_side_mult;
-        let w_s3 = w_s3 * eff_side_mult;
+        let is_chop_or_neutral_regime = if !regime_gate.regime_label.is_empty() {
+            matches!(
+                regime_gate.regime_label.as_str(),
+                "DEFENSIVE_CHOP" | "NEUTRAL_ROTATION"
+            )
+        } else {
+            matches!(
+                regime_gate.regime,
+                MarketRegime::DefensiveChop | MarketRegime::NeutralRotation
+            )
+        };
+        let solo_s1_chop_mult = if cfg.enable_regime_budget_multipliers
+            && ctx.current_weight.abs() < 1e-4
+            && is_chop_or_neutral_regime
+            && w_s1.abs() > 1e-6
+            && w_s2.abs() < 1e-6
+            && w_s3.abs() < 1e-6
+            && s2_trend_alignment == 0
+        {
+            0.65
+        } else {
+            1.0
+        };
+        let total_regime_mult = eff_side_mult * solo_s1_chop_mult;
+
+        let w_s1 = w_s1 * total_regime_mult;
+        let w_s2 = w_s2 * total_regime_mult;
+        let w_s3 = w_s3 * total_regime_mult;
 
         let raw_combined_weight = round_dp(w_s1 + w_s2 + w_s3, 4);
         let unblocked_scaled_weight = round_dp(raw_combined_weight * lev_mult, 4);
@@ -2292,10 +2323,26 @@ mod tests {
             },
         );
 
+        let mut s2 = HashMap::new();
+        for (id, align) in [(1, 1), (2, -1)] {
+            s2.insert(
+                id,
+                TrendBreakoutMetrics {
+                    asset_id: id,
+                    symbol: format!("A{id}-USDC"),
+                    s2_trend_alignment: align,
+                    s2_vol_surge_ratio: 1.0,
+                    w_s2_trend_breakout: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            );
+        }
+
         let out = allocate_multi_sleeve_weights_with_context(
             &assets,
             &s1,
-            &HashMap::new(),
+            &s2,
             &HashMap::new(),
             &held,
             &[],
@@ -2817,5 +2864,357 @@ mod tests {
             "Remaining gross headroom must deduct unlisted WORKING exposure (0.30 - 0.22 = 0.08), got {}",
             out_capped[0].target_weight
         );
+    }
+
+    #[test]
+    fn test_v21_loser_soft_vs_hard_invalidation_exit_confirm_bars() {
+        let mut cfg = AllocatorConfig {
+            signal_exit_confirm_bars: 2,
+            ..AllocatorConfig::default()
+        };
+        cfg.hysteresis.early_loser_max_loss_pct = 0.018;
+
+        let a_long = test_asset(1, 10_000_000.0);
+        let a_short = test_asset(2, 10_000_000.0);
+        let assets = vec![a_long.clone(), a_short.clone()];
+
+        // entry_r0_pct = 0.055 -> loser_thresh = -(0.055 * 0.25) = -0.01375; 1.75x = -0.0240625.
+        // At -0.015 (-1.5%), both LONG and SHORT are underwater losers (> -2.41% deep-loss bypass).
+        let mut held = HashMap::new();
+        held.insert(
+            1,
+            HeldPositionContext {
+                current_weight: 0.14,
+                unrealized_pnl_pct: -0.015,
+                entry_r0_pct: 0.055,
+            },
+        );
+        held.insert(
+            2,
+            HeldPositionContext {
+                current_weight: -0.14,
+                unrealized_pnl_pct: -0.015,
+                entry_r0_pct: 0.055,
+            },
+        );
+
+        // 1. Soft invalidation: single-indicator S1 dip (s2 == 0, |s1_mom| = 0.05 < rev_thresh 0.08)
+        //    must NOT set emergency_exit_bypass -> held on Bar 1, confirmed ACTION_CLOSE on Bar 2!
+        let mut s1 = HashMap::new();
+        s1.insert(
+            1,
+            CarryMomentumMetrics {
+                asset_id: 1,
+                symbol: a_long.symbol.clone(),
+                annualized_vol: 0.5,
+                market_beta: 1.0,
+                s1_mom_score: -0.05,
+                s1_carry_score: 0.05,
+                w_s1_carry_mom: 0.0,
+                passes_quality: true,
+            },
+        );
+        s1.insert(
+            2,
+            CarryMomentumMetrics {
+                asset_id: 2,
+                symbol: a_short.symbol.clone(),
+                annualized_vol: 0.5,
+                market_beta: 1.0,
+                s1_mom_score: 0.05,
+                s1_carry_score: -0.05,
+                w_s1_carry_mom: 0.0,
+                passes_quality: true,
+            },
+        );
+        let mut s2 = HashMap::new();
+        s2.insert(
+            1,
+            TrendBreakoutMetrics {
+                asset_id: 1,
+                symbol: a_long.symbol.clone(),
+                s2_trend_alignment: 0,
+                s2_vol_surge_ratio: 1.0,
+                w_s2_trend_breakout: 0.0,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        );
+        s2.insert(
+            2,
+            TrendBreakoutMetrics {
+                asset_id: 2,
+                symbol: a_short.symbol.clone(),
+                s2_trend_alignment: 0,
+                s2_vol_surge_ratio: 1.0,
+                w_s2_trend_breakout: 0.0,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        );
+
+        let mut confirm_map = HashMap::new();
+        let mut bar_ts = HashMap::from([(1, 1000), (2, 1000)]);
+        let soft_bar1 = allocate_multi_sleeve_weights_with_exit_confirm(
+            &assets,
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts,
+            &mut confirm_map,
+        );
+        assert_eq!(
+            soft_bar1
+                .iter()
+                .find(|s| s.asset_id == 1)
+                .unwrap()
+                .rebalance_action,
+            ACTION_HOLD,
+            "Soft-invalidated LONG must wait for signal_exit_confirm_bars = 2"
+        );
+        assert_eq!(
+            soft_bar1
+                .iter()
+                .find(|s| s.asset_id == 2)
+                .unwrap()
+                .rebalance_action,
+            ACTION_HOLD,
+            "Soft-invalidated SHORT must wait for signal_exit_confirm_bars = 2"
+        );
+
+        bar_ts.insert(1, 2000);
+        bar_ts.insert(2, 2000);
+        let soft_bar2 = allocate_multi_sleeve_weights_with_exit_confirm(
+            &assets,
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts,
+            &mut confirm_map,
+        );
+        assert_eq!(
+            soft_bar2
+                .iter()
+                .find(|s| s.asset_id == 1)
+                .unwrap()
+                .rebalance_action,
+            ACTION_CLOSE
+        );
+        assert_eq!(
+            soft_bar2
+                .iter()
+                .find(|s| s.asset_id == 2)
+                .unwrap()
+                .rebalance_action,
+            ACTION_CLOSE
+        );
+
+        // 2. Hard invalidation (dual-sleeve opposing S2 + S1 >= rev_thresh 0.08):
+        //    sets emergency_exit_bypass = true -> immediate ACTION_CLOSE on Bar 1!
+        s1.get_mut(&1).unwrap().s1_mom_score = -0.09;
+        s1.get_mut(&2).unwrap().s1_mom_score = 0.09;
+        s2.get_mut(&1).unwrap().s2_trend_alignment = -1;
+        s2.get_mut(&2).unwrap().s2_trend_alignment = 1;
+        let mut confirm_hard = HashMap::new();
+        let hard_bar1 = allocate_multi_sleeve_weights_with_exit_confirm(
+            &assets,
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts,
+            &mut confirm_hard,
+        );
+        assert_eq!(
+            hard_bar1
+                .iter()
+                .find(|s| s.asset_id == 1)
+                .unwrap()
+                .rebalance_action,
+            ACTION_CLOSE,
+            "Hard dual-sleeve invalidation on LONG must bypass confirm_bars on Bar 1"
+        );
+        assert_eq!(
+            hard_bar1
+                .iter()
+                .find(|s| s.asset_id == 2)
+                .unwrap()
+                .rebalance_action,
+            ACTION_CLOSE,
+            "Hard dual-sleeve invalidation on SHORT must bypass confirm_bars on Bar 1"
+        );
+
+        // 3. Hard invalidation via deep loss <= 1.75 * loser_thresh (-0.025 <= -0.0240625) even on soft S1 flicker:
+        s1.get_mut(&1).unwrap().s1_mom_score = -0.03;
+        s2.get_mut(&1).unwrap().s2_trend_alignment = 0;
+        held.get_mut(&1).unwrap().unrealized_pnl_pct = -0.025;
+        let mut confirm_deep = HashMap::new();
+        let deep_bar1 = allocate_multi_sleeve_weights_with_exit_confirm(
+            std::slice::from_ref(&a_long),
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts,
+            &mut confirm_deep,
+        );
+        assert_eq!(deep_bar1[0].rebalance_action, ACTION_CLOSE);
+    }
+
+    #[test]
+    fn test_v21_chop_and_neutral_solo_s1_damping_vs_blended_s1_s2() {
+        use crate::breadth::compute_regime_gate_state;
+
+        let cfg = AllocatorConfig {
+            enable_regime_budget_multipliers: true,
+            chop_long_weight_mult: 0.50,
+            chop_short_weight_mult: 0.65,
+            neutral_long_weight_mult: 0.65,
+            ..AllocatorConfig::default()
+        };
+        let chop_gate = compute_regime_gate_state(0.40, 10, 0.0, 0, &cfg.regime_gate_config());
+        let neutral_gate = compute_regime_gate_state(0.50, 10, 0.0, 0, &cfg.regime_gate_config());
+        let bull_gate = compute_regime_gate_state(0.60, 10, 0.0, 0, &cfg.regime_gate_config());
+
+        let a_solo_long = test_asset(1, 10_000_000.0);
+        let a_blended_long = test_asset(2, 10_000_000.0);
+        let a_solo_short = test_asset(3, 10_000_000.0);
+        let a_blended_short = test_asset(4, 10_000_000.0);
+        let a_held_solo = test_asset(5, 10_000_000.0);
+        let assets = vec![
+            a_solo_long,
+            a_blended_long,
+            a_solo_short,
+            a_blended_short,
+            a_held_solo,
+        ];
+
+        // All 4 flat candidates have identical 0.10 raw pre-regime magnitude:
+        // - id 1 & 3: solo S1 (0.10 / -0.10, w_s2 = 0, s2_trend_alignment = 0)
+        // - id 2 & 4: blended S1+S2 (0.06 + 0.04 = 0.10 / -0.06 - 0.04 = -0.10, s2_trend_alignment = +-1)
+        // - id 5: already held solo S1 (current_weight = 0.10) -> must NOT be damped by flat solo-S1 rule
+        let mut s1 = HashMap::new();
+        for (id, w) in [(1, 0.10), (2, 0.06), (3, -0.10), (4, -0.06), (5, 0.10)] {
+            s1.insert(
+                id,
+                CarryMomentumMetrics {
+                    asset_id: id,
+                    symbol: format!("A{id}-USDC"),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: if w > 0.0 { 0.4 } else { -0.4 },
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: w,
+                    passes_quality: true,
+                },
+            );
+        }
+        let mut s2 = HashMap::new();
+        s2.insert(
+            2,
+            TrendBreakoutMetrics {
+                asset_id: 2,
+                symbol: "A2-USDC".to_string(),
+                s2_trend_alignment: 1,
+                s2_vol_surge_ratio: 1.2,
+                w_s2_trend_breakout: 0.04,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        );
+        s2.insert(
+            4,
+            TrendBreakoutMetrics {
+                asset_id: 4,
+                symbol: "A4-USDC".to_string(),
+                s2_trend_alignment: -1,
+                s2_vol_surge_ratio: 1.2,
+                w_s2_trend_breakout: -0.04,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        );
+        let mut held = HashMap::new();
+        held.insert(
+            5,
+            HeldPositionContext {
+                current_weight: 0.0925,
+                unrealized_pnl_pct: 0.002,
+                entry_r0_pct: 0.05,
+            },
+        );
+
+        // DEFENSIVE_CHOP:
+        // - Blended LONG (id=2): 0.10 * 0.50 * 1.85 = 0.0925
+        // - Solo S1 LONG (id=1): 0.10 * 0.50 * 0.65 * 1.85 = 0.0601 (~0.65x of blended!)
+        // - Blended SHORT (id=4): -0.10 * 0.65 * 1.85 = -0.1202
+        // - Solo S1 SHORT (id=3): -0.10 * 0.65 * 0.65 * 1.85 = -0.0782 (~0.65x of blended!)
+        let chop_out = allocate_multi_sleeve_weights_with_context(
+            &assets,
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &chop_gate,
+            &cfg,
+        );
+        let c_solo_l = chop_out.iter().find(|s| s.asset_id == 1).unwrap();
+        let c_blend_l = chop_out.iter().find(|s| s.asset_id == 2).unwrap();
+        let c_solo_s = chop_out.iter().find(|s| s.asset_id == 3).unwrap();
+        let c_blend_s = chop_out.iter().find(|s| s.asset_id == 4).unwrap();
+        let c_held = chop_out.iter().find(|s| s.asset_id == 5).unwrap();
+        assert!((c_blend_l.target_weight - 0.0925).abs() < 2e-4);
+        assert!((c_solo_l.target_weight - 0.0601).abs() < 2e-4);
+        assert!((c_blend_s.target_weight + 0.1202).abs() < 2e-4);
+        assert!((c_solo_s.target_weight + 0.0782).abs() < 2e-4);
+        assert_eq!(c_held.rebalance_action, ACTION_HOLD);
+        assert!((c_held.target_weight - 0.0925).abs() < 2e-4);
+
+        // NEUTRAL_ROTATION: solo S1 damped by 0.65x vs blended S1+S2
+        let neut_out = allocate_multi_sleeve_weights_with_context(
+            &assets,
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &neutral_gate,
+            &cfg,
+        );
+        let n_solo_l = neut_out.iter().find(|s| s.asset_id == 1).unwrap();
+        let n_blend_l = neut_out.iter().find(|s| s.asset_id == 2).unwrap();
+        assert!((n_blend_l.target_weight - 0.1202).abs() < 2e-4);
+        assert!((n_solo_l.target_weight - 0.0782).abs() < 2e-4);
+
+        // BULL_TREND: solo S1 is NOT damped (matches blended S1+S2 at full 0.185)
+        let bull_out = allocate_multi_sleeve_weights_with_context(
+            &assets,
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &bull_gate,
+            &cfg,
+        );
+        let b_solo_l = bull_out.iter().find(|s| s.asset_id == 1).unwrap();
+        let b_blend_l = bull_out.iter().find(|s| s.asset_id == 2).unwrap();
+        assert!((b_solo_l.target_weight - 0.1850).abs() < 2e-4);
+        assert!((b_blend_l.target_weight - 0.1850).abs() < 2e-4);
     }
 }
