@@ -3269,7 +3269,7 @@ impl ExecutionEngine {
             {
                 let signed_funding = plan.side.sign() * asset.funding_rate_hourly;
                 if signed_funding.is_finite() && signed_funding >= max_adverse_funding {
-                    tracing::info!(
+                    tracing::debug!(
                         symbol = %asset.symbol,
                         side = plan.side.as_str(),
                         funding_rate_hourly = asset.funding_rate_hourly,
@@ -3287,7 +3287,7 @@ impl ExecutionEngine {
                     && signed_funding >= funding_entry_defer_min_rate
                     && ms_to_settlement <= funding_entry_defer_window_sec * 1000
                 {
-                    tracing::info!(
+                    tracing::debug!(
                         symbol = %asset.symbol,
                         side = plan.side.as_str(),
                         funding_rate_hourly = asset.funding_rate_hourly,
