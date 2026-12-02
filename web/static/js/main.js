@@ -5,6 +5,7 @@
 import {
   state,
   ROW_SORT_DATA,
+  PNL_BREAKDOWN_REGISTRY,
   SUPPORTS_INVOKER_COMMANDS,
   initDomRegistry,
   getEl,
@@ -25,6 +26,7 @@ import {
   getConfigFloatFromDash,
   createWalletStripItem,
   compareSortValues,
+  renderPnlBreakdownPopoverContent,
   h,
 } from '/js/format.js';
 import {
@@ -703,6 +705,7 @@ function applyDashboardPayload(dash, forceConfig = false) {
   if (vaultDialog && vaultDialog.open) {
     refreshOpenVaultModalFromDashboard(dash);
   }
+  refreshActivePnlPopover();
 }
 
 function rerenderTableById(tableId) {
@@ -732,6 +735,7 @@ function rerenderTableById(tableId) {
       renderExplorerTabs(dash, true);
       break;
   }
+  refreshActivePnlPopover();
 }
 
 function handleTableSortActivation(table, button) {
@@ -869,8 +873,213 @@ window.addEventListener('resize', () => {
   }
 });
 
+let pnlPopoverHideTimer = null;
+let pnlPopoverPinned = false;
+
+function isPnlPopoverOpen(popEl) {
+  if (!popEl) return false;
+  if (typeof popEl.showPopover === 'function') {
+    try {
+      return popEl.matches(':popover-open');
+    } catch (_) {
+      return !popEl.hidden && popEl.classList.contains('is-fallback-open');
+    }
+  }
+  return !popEl.hidden && popEl.classList.contains('is-fallback-open');
+}
+
+function syncPnlTriggerAnchorClasses(activeKey) {
+  document.querySelectorAll('.pnl-hover-trigger.is-pnl-anchor').forEach((btn) => {
+    if (!activeKey || btn.dataset.pnlKey !== activeKey) {
+      btn.classList.remove('is-pnl-anchor');
+      btn.setAttribute('aria-expanded', 'false');
+    }
+  });
+  if (activeKey) {
+    document.querySelectorAll('.pnl-hover-trigger').forEach((btn) => {
+      if (btn.dataset.pnlKey === activeKey) {
+        btn.classList.add('is-pnl-anchor');
+        btn.setAttribute('aria-expanded', 'true');
+      }
+    });
+  }
+}
+
+function showPnlPopoverForTrigger(triggerEl, pin = false) {
+  const key = triggerEl?.dataset?.pnlKey;
+  if (!key) return;
+  const spec = PNL_BREAKDOWN_REGISTRY.get(key);
+  const popEl = getEl('pnl-breakdown-popover');
+  if (!spec || !popEl) return;
+
+  if (pnlPopoverHideTimer) {
+    clearTimeout(pnlPopoverHideTimer);
+    pnlPopoverHideTimer = null;
+  }
+  if (pin) {
+    pnlPopoverPinned = true;
+  }
+  state.activePnlHoverKey = key;
+  syncPnlTriggerAnchorClasses(key);
+  renderPnlBreakdownPopoverContent(popEl, spec);
+  popEl.hidden = false;
+
+  if (typeof popEl.showPopover === 'function') {
+    if (!isPnlPopoverOpen(popEl)) {
+      try {
+        popEl.showPopover();
+      } catch (_) {
+        popEl.classList.add('is-fallback-open');
+      }
+    }
+  } else {
+    popEl.classList.add('is-fallback-open');
+  }
+}
+
+function hidePnlPopover() {
+  if (pnlPopoverHideTimer) {
+    clearTimeout(pnlPopoverHideTimer);
+    pnlPopoverHideTimer = null;
+  }
+  pnlPopoverPinned = false;
+  state.activePnlHoverKey = null;
+  syncPnlTriggerAnchorClasses(null);
+  const popEl = getEl('pnl-breakdown-popover');
+  if (!popEl) return;
+  if (typeof popEl.hidePopover === 'function') {
+    try {
+      if (popEl.matches(':popover-open')) {
+        popEl.hidePopover();
+      }
+    } catch (_) {}
+  }
+  popEl.classList.remove('is-fallback-open');
+  popEl.hidden = true;
+}
+
+function scheduleHidePnlPopover(delayMs = 140) {
+  if (pnlPopoverPinned) return;
+  if (pnlPopoverHideTimer) {
+    clearTimeout(pnlPopoverHideTimer);
+  }
+  pnlPopoverHideTimer = setTimeout(() => {
+    pnlPopoverHideTimer = null;
+    if (!pnlPopoverPinned) {
+      hidePnlPopover();
+    }
+  }, delayMs);
+}
+
+function refreshActivePnlPopover() {
+  const key = state.activePnlHoverKey;
+  if (!key) return;
+  const popEl = getEl('pnl-breakdown-popover');
+  const spec = PNL_BREAKDOWN_REGISTRY.get(key);
+  if (!popEl || !spec || !isPnlPopoverOpen(popEl)) {
+    hidePnlPopover();
+    return;
+  }
+  syncPnlTriggerAnchorClasses(key);
+  const anchorEl = document.querySelector('.pnl-hover-trigger.is-pnl-anchor');
+  if (!anchorEl) {
+    hidePnlPopover();
+    return;
+  }
+  renderPnlBreakdownPopoverContent(popEl, spec);
+}
+
+function initPnlBreakdownPopover() {
+  const popEl = getEl('pnl-breakdown-popover');
+  if (!popEl || popEl.dataset.wired === 'true') return;
+  popEl.dataset.wired = 'true';
+
+  popEl.addEventListener('toggle', (evt) => {
+    const opened = evt.newState === 'open';
+    syncPnlTriggerAnchorClasses(opened ? state.activePnlHoverKey : null);
+  });
+
+  document.addEventListener('pointerover', (evt) => {
+    if (evt.pointerType === 'touch') return;
+    const target = evt.target;
+    if (!target || !target.closest) return;
+    const trigger = target.closest('.pnl-hover-trigger');
+    if (trigger) {
+      if (pnlPopoverPinned && state.activePnlHoverKey !== trigger.dataset.pnlKey) {
+        pnlPopoverPinned = false;
+      }
+      showPnlPopoverForTrigger(trigger, false);
+      return;
+    }
+    if (target.closest('#pnl-breakdown-popover') && pnlPopoverHideTimer) {
+      clearTimeout(pnlPopoverHideTimer);
+      pnlPopoverHideTimer = null;
+    }
+  });
+
+  document.addEventListener('pointerout', (evt) => {
+    if (evt.pointerType === 'touch') return;
+    const target = evt.target;
+    if (!target || !target.closest || !document.contains(target)) return;
+    const fromTrigger = target.closest('.pnl-hover-trigger');
+    const fromPopover = target.closest('#pnl-breakdown-popover');
+    if (!fromTrigger && !fromPopover) return;
+    const next = evt.relatedTarget;
+    if (
+      next &&
+      next.closest &&
+      (next.closest('.pnl-hover-trigger') || next.closest('#pnl-breakdown-popover'))
+    ) {
+      return;
+    }
+    scheduleHidePnlPopover(150);
+  });
+
+  document.addEventListener('focusin', (evt) => {
+    const target = evt.target;
+    if (!target || !target.closest) return;
+    const trigger = target.closest('.pnl-hover-trigger');
+    if (trigger) {
+      showPnlPopoverForTrigger(trigger, false);
+    }
+  });
+
+  document.addEventListener('focusout', (evt) => {
+    const target = evt.target;
+    if (!target || !target.closest || !document.contains(target)) return;
+    if (!target.closest('.pnl-hover-trigger') && !target.closest('#pnl-breakdown-popover')) return;
+    const next = evt.relatedTarget;
+    if (
+      next &&
+      next.closest &&
+      (next.closest('.pnl-hover-trigger') || next.closest('#pnl-breakdown-popover'))
+    ) {
+      return;
+    }
+    if (!pnlPopoverPinned) {
+      scheduleHidePnlPopover(80);
+    }
+  });
+
+  document.addEventListener('pointerdown', (evt) => {
+    if (!state.activePnlHoverKey) return;
+    const target = evt.target;
+    if (
+      target &&
+      target.closest &&
+      (target.closest('.pnl-hover-trigger') || target.closest('#pnl-breakdown-popover'))
+    ) {
+      return;
+    }
+    hidePnlPopover();
+  });
+}
+
 document.addEventListener('keydown', (evt) => {
   if (evt.key === 'Escape') {
+    if (state.activePnlHoverKey) {
+      hidePnlPopover();
+    }
     closeConfigModal();
     return;
   }
@@ -897,6 +1106,27 @@ document.addEventListener('click', (evt) => {
 
   if (target.id === 'config-settings-modal') {
     closeConfigModal();
+    return;
+  }
+
+  const pnlTrigger = target.closest('.pnl-hover-trigger');
+  if (pnlTrigger) {
+    const key = pnlTrigger.dataset.pnlKey;
+    const isSameOpen =
+      pnlPopoverPinned &&
+      state.activePnlHoverKey === key &&
+      isPnlPopoverOpen(getEl('pnl-breakdown-popover'));
+    const isKeyboardActivate = evt.detail === 0;
+    if (
+      isSameOpen ||
+      (isKeyboardActivate &&
+        state.activePnlHoverKey === key &&
+        isPnlPopoverOpen(getEl('pnl-breakdown-popover')))
+    ) {
+      hidePnlPopover();
+    } else {
+      showPnlPopoverForTrigger(pnlTrigger, true);
+    }
     return;
   }
 
@@ -1062,6 +1292,7 @@ document.addEventListener('click', (evt) => {
 document.addEventListener('DOMContentLoaded', async () => {
   initDomRegistry();
   initSortableTables();
+  initPnlBreakdownPopover();
   initVaultModalDialogAndForm();
   initRunModeModal();
 

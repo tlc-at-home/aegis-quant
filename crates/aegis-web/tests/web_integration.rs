@@ -5174,3 +5174,91 @@ async fn test_priority_monitor_heartbeat_no_30s_boundary_false_unmonitored_flash
     assert_eq!(d3["priority_monitor_health"]["is_stale"], true);
     assert_eq!(d3["priority_monitor_health"]["status"], "UNMONITORED");
 }
+
+#[tokio::test]
+async fn test_closed_position_view_exposes_entry_and_exit_fee_split_in_dashboard_api() {
+    let db = tokio::task::spawn_blocking(|| {
+        let mgr = new_test_db_noauth();
+        mgr.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+        let pump_id = mgr
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "PUMP".to_string(),
+                asset_index: 12,
+                sz_decimals: 0,
+                tick_size: 0.000001,
+                lot_step_size: 1.0,
+                max_leverage: 10.0,
+                mark_price: 0.002934,
+                mid_price: 0.002934,
+                oracle_price: 0.002934,
+                funding_rate_hourly: 0.0,
+                day_volume_usdc: 10_000_000.0,
+                open_interest_usdc: 2_000_000.0,
+                prev_day_price: 0.00295,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+
+        let pid = mgr
+            .create_working_order(&WorkingOrderInput {
+                asset_id: pump_id,
+                client_order_id: "pump-fee-split-test".to_string(),
+                side: OrderSide::Short,
+                limit_price: 0.002953,
+                requested_quantity: 60148.0,
+                reserved_margin_usdc: 177.62,
+                portfolio_weight: -0.1,
+                s1_weight_contrib: -0.1,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 0.0031,
+                take_profit_px: Some(0.0029),
+                exchange_order_id: Some("hl-open-pump-1".to_string()),
+                reason: "TEST_FEE_SPLIT".to_string(),
+            })
+            .unwrap();
+        mgr.promote_working_to_open(
+            pid,
+            0.002953,
+            60148.0,
+            0.0266,
+            0.0031,
+            None,
+            None,
+            "MAKER_FILLED",
+        )
+        .unwrap();
+        mgr.close_position(pid, 0.002934, 0.0794, "TAKE_PROFIT_SHORT")
+            .unwrap();
+        mgr
+    })
+    .await
+    .unwrap();
+
+    let app = create_web_router(db, None);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/dashboard")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let dash: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let closed = dash["recent_closed_positions"].as_array().unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["symbol"], "PUMP-USDC");
+    assert!((closed[0]["fees_paid_usdc"].as_f64().unwrap() - 0.106).abs() < 1e-4);
+    assert!((closed[0]["entry_fees_usdc"].as_f64().unwrap() - 0.0266).abs() < 1e-4);
+    assert!((closed[0]["exit_fees_usdc"].as_f64().unwrap() - 0.0794).abs() < 1e-4);
+}

@@ -426,7 +426,7 @@
               </th>
               <th scope="col" data-sort-key="pnl_usdc" data-type="number">
                 <button type="button" class="sort-btn" commandfor="table-vaults" command="--sort">
-                  <span>PnL ($ / %)</span>
+                  <span>PnL (Net / Gross)</span>
                   <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                     <use class="sort-asc" href="#aegis-sort-up"></use>
                     <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -435,7 +435,7 @@
               </th>
               <th scope="col" data-sort-key="all_time_pnl_usdc" data-type="number">
                 <button type="button" class="sort-btn" commandfor="table-vaults" command="--sort">
-                  <span>All-Time PnL ($ / %)</span>
+                  <span>All-Time PnL (Net / Gross)</span>
                   <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                     <use class="sort-asc" href="#aegis-sort-up"></use>
                     <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -689,7 +689,7 @@
             </svg>
             <div>
               <div class="panel-title">Active Open Holdings (Committed Capital)</div>
-              <div class="panel-subtitle">Live Exchange Positions · 1s High-Water Trailing Stop Protection</div>
+              <div class="panel-subtitle">Live Exchange Positions · Net &amp; Gross uPnL (% of entry amount · Hover PnL for breakdown)</div>
             </div>
           </div>
           <div class="panel-actions">
@@ -759,7 +759,7 @@
                 </th>
                 <th scope="col" data-sort-key="unrealized_pnl_usdc" data-type="number">
                   <button type="button" class="sort-btn" commandfor="table-assets-held" command="--sort">
-                    <span>Unrealized PnL</span>
+                    <span>Unrealized PnL (Net / Gross)</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -801,7 +801,7 @@
           </svg>
           <div>
             <div class="panel-title">Trade History &amp; Closed Positions</div>
-            <div class="panel-subtitle">Reconciled closed trades · Realized PnL ($ and % of entry notional, Local Time)</div>
+            <div class="panel-subtitle">Reconciled closed trades · Net Return (after fees) &amp; Gross Diff vs Entry (% of entry amount · Hover PnL for breakdown)</div>
           </div>
         </div>
         <div class="panel-actions">
@@ -868,7 +868,7 @@
               </th>
               <th scope="col" data-sort-key="realized_pnl_usdc" data-type="number">
                 <button type="button" class="sort-btn" commandfor="table-closed-positions" command="--sort">
-                  <span>Realized PnL</span>
+                  <span>Realized PnL (Net / Gross)</span>
                   <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                     <use class="sort-asc" href="#aegis-sort-up"></use>
                     <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -2126,6 +2126,9 @@
       </form>
     </div>
   </dialog>
+
+  <!-- Persistent Top-Layer PnL Breakdown Popover (survives 1.5s SSE table re-renders) -->
+  <div id="pnl-breakdown-popover" class="pnl-breakdown-popover" popover="manual" role="tooltip" hidden></div>
 
   <!-- Toast Banner -->
   <div class="toast-banner" id="toast-banner"></div>

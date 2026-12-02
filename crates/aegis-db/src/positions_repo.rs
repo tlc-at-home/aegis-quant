@@ -16,7 +16,7 @@ use aegis_core::{
 };
 use mysql::prelude::*;
 use mysql::{params, PooledConn, Transaction, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SYNC_COID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1765,14 +1765,75 @@ impl DatabaseManager {
                 AegisError::Database(format!("list_recent_closed_positions_view failed: {e}"))
             })?;
 
+        let mut audit_fees_by_pid: HashMap<i64, (f64, f64)> = HashMap::new();
+        let pids: Vec<i64> = rows
+            .iter()
+            .map(|r| row_get_i64(r, 0, 0))
+            .filter(|&pid| pid > 0)
+            .collect();
+        if !pids.is_empty() {
+            let mut ph = Vec::with_capacity(pids.len());
+            let mut bind_params: Vec<(String, Value)> = Vec::with_capacity(pids.len());
+            for (i, &pid) in pids.iter().enumerate() {
+                let name = format!("p{i}");
+                ph.push(format!(":{name}"));
+                bind_params.push((name, Value::from(pid)));
+            }
+            let audit_sql = format!(
+                r#"SELECT position_id,
+                          COALESCE(SUM(CASE WHEN to_state IN ('CLOSED', 'PARTIAL_CLOSE') THEN fees_usdc ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN to_state NOT IN ('CLOSED', 'PARTIAL_CLOSE', 'CANCELLED', 'SCALE_IN_MERGED') THEN fees_usdc ELSE 0 END), 0)
+                   FROM order_audit
+                   WHERE position_id IN ({})
+                   GROUP BY position_id"#,
+                ph.join(", ")
+            );
+            let audit_rows: Vec<mysql::Row> = conn
+                .exec(audit_sql, mysql::Params::from(bind_params))
+                .map_err(|e| {
+                    AegisError::Database(format!(
+                        "list_recent_closed_positions_view order_audit fee lookup failed: {e}"
+                    ))
+                })?;
+            for r in &audit_rows {
+                let pid = row_get_i64(r, 0, 0);
+                let close_fee = row_get_f64(r, 1, 0.0).max(0.0);
+                let open_fee = row_get_f64(r, 2, 0.0).max(0.0);
+                if pid > 0 {
+                    audit_fees_by_pid.insert(pid, (close_fee, open_fee));
+                }
+            }
+        }
+
         Ok(rows
             .iter()
             .map(|r| {
+                let position_id = row_get_i64(r, 0, 0);
                 let entry_price = row_get_f64(r, 6, 0.0);
                 let exit_price = row_get_f64(r, 7, 0.0);
                 let filled_quantity = row_get_f64(r, 8, 0.0);
                 let committed_notional_usdc = row_get_f64(r, 9, 0.0);
                 let realized_pnl_usdc = row_get_f64(r, 10, 0.0);
+                let fees_paid_usdc = row_get_f64(r, 11, 0.0);
+                let (entry_fees_usdc, exit_fees_usdc) = if fees_paid_usdc <= 1e-8 {
+                    (Some(0.0), Some(0.0))
+                } else if let Some(&(audit_close_fee, audit_open_fee)) =
+                    audit_fees_by_pid.get(&position_id)
+                {
+                    if audit_close_fee > 0.0 && audit_close_fee <= fees_paid_usdc + 1e-4 {
+                        let exit_fee = round_dp(audit_close_fee.min(fees_paid_usdc), 4);
+                        let entry_fee = round_dp((fees_paid_usdc - exit_fee).max(0.0), 4);
+                        (Some(entry_fee), Some(exit_fee))
+                    } else if audit_open_fee > 0.0 && audit_open_fee <= fees_paid_usdc + 1e-4 {
+                        let entry_fee = round_dp(audit_open_fee.min(fees_paid_usdc), 4);
+                        let exit_fee = round_dp((fees_paid_usdc - entry_fee).max(0.0), 4);
+                        (Some(entry_fee), Some(exit_fee))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
                 let entry_notional_usdc = round_dp(
                     resolve_position_entry_notional_usdc(
                         entry_price,
@@ -1788,7 +1849,7 @@ impl DatabaseManager {
                     committed_notional_usdc,
                 );
                 ClosedPositionView {
-                    position_id: row_get_i64(r, 0, 0),
+                    position_id,
                     asset_id: row_get_i64(r, 1, 0),
                     symbol: row_get_string(r, 2, ""),
                     coin: row_get_string(r, 3, ""),
@@ -1801,7 +1862,9 @@ impl DatabaseManager {
                     entry_notional_usdc,
                     realized_pnl_usdc,
                     realized_pnl_pct,
-                    fees_paid_usdc: row_get_f64(r, 11, 0.0),
+                    fees_paid_usdc,
+                    entry_fees_usdc,
+                    exit_fees_usdc,
                     funding_accrued_usdc: row_get_f64(r, 12, 0.0),
                     opened_at_ms: row_get_opt_i64(r, 13),
                     closed_at_ms: row_get_i64(r, 14, 0),

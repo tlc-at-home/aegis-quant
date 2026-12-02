@@ -4,6 +4,7 @@
 
 import {
   state,
+  PNL_BREAKDOWN_REGISTRY,
   getEl,
   computeFingerprint,
   isSectionDirty,
@@ -15,16 +16,20 @@ import {
   toFiniteNumber,
   fmtUsd,
   fmtSignedUsd,
+  fmtSignedPnlUsd,
   fmtSignedPct,
   pnlToneClass,
+  pnlCellToneClass,
   fmtPrice,
   fmtPct,
   fmtLocalTime,
   formatCooldownRemaining,
-  computeOpenPnlPct,
+  computeOpenNetPnlUsdc,
   computeClosedEntryNotional,
-  computeClosedPnlPct,
-  computeVaultPnlPct,
+  buildClosedPnlBreakdown,
+  buildOpenPnlBreakdown,
+  buildVaultPnlBreakdown,
+  populateInteractivePnlCell,
   isPreCapHolding,
   getConfigFloatFromDash,
   h,
@@ -75,7 +80,7 @@ const HELD_SORT_EXTRACTORS = {
     const px = toFiniteNumber(heldItem?.take_profit_px);
     return px !== null && px > 0 ? px : null;
   },
-  unrealized_pnl_usdc: (heldItem) => toFiniteNumber(heldItem?.unrealized_pnl_usdc),
+  unrealized_pnl_usdc: (heldItem) => computeOpenNetPnlUsdc(heldItem),
   sleeve_mix: (heldItem) =>
     Math.abs(toFiniteNumber(heldItem?.s1_weight_contrib) ?? 0) +
     Math.abs(toFiniteNumber(heldItem?.s2_weight_contrib) ?? 0) +
@@ -354,11 +359,11 @@ export function renderVaultPanel(dash, force = false) {
   if (allTimeEl) {
     const atVal = rawVaults.length > 0 ? sumAllTime : 0;
     const atPctStr = rawVaults.length > 0 ? fmtSignedPct(aggAtPct, 2) : null;
-    const atText = `${fmtSignedUsd(atVal, 2)}${atPctStr ? ` (${atPctStr})` : ''}`;
+    const atText = `${fmtSignedPnlUsd(atVal)}${atPctStr ? ` (${atPctStr})` : ''}`;
     allTimeEl.replaceChildren(
       document.createTextNode('All-Time: '),
       h('span', {
-        className: `pnl-inline-val ${pnlToneClass(atVal)}`,
+        className: `pnl-inline-val ${pnlCellToneClass(atVal)}`,
         text: atText,
       })
     );
@@ -437,13 +442,19 @@ export function renderVaultPanel(dash, force = false) {
     });
 
     const tdPnl = document.createElement('td');
-    populatePnlElement(tdPnl, v?.pnl_usdc, computeVaultPnlPct(v, 'pnl_pct', 'pnl_usdc'));
+    populateInteractivePnlCell(
+      tdPnl,
+      buildVaultPnlBreakdown(v, 'cur'),
+      PNL_BREAKDOWN_REGISTRY,
+      state.activePnlHoverKey
+    );
 
     const tdAtPnl = document.createElement('td');
-    populatePnlElement(
+    populateInteractivePnlCell(
       tdAtPnl,
-      v?.all_time_pnl_usdc,
-      computeVaultPnlPct(v, 'all_time_pnl_pct', 'all_time_pnl_usdc')
+      buildVaultPnlBreakdown(v, 'all'),
+      PNL_BREAKDOWN_REGISTRY,
+      state.activePnlHoverKey
     );
 
     const aprVal = toFiniteNumber(v?.apr_pct);
@@ -859,8 +870,6 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
     const sideStr = String(heldItem.side ?? '');
     const sideCls = sideStr.toUpperCase() === 'SHORT' ? 'short' : 'long';
     const isShort = sideCls === 'short';
-    const upnl = toFiniteNumber(heldItem.unrealized_pnl_usdc);
-    const upnlPct = computeOpenPnlPct(heldItem);
     const stopPx = toFiniteNumber(heldItem.protective_stop_px);
     const markPx = toFiniteNumber(heldItem.mark_price);
     let stopDistDisplay = '—';
@@ -983,7 +992,12 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
     );
 
     const tdPnl = document.createElement('td');
-    populatePnlElement(tdPnl, upnl, upnlPct);
+    populateInteractivePnlCell(
+      tdPnl,
+      buildOpenPnlBreakdown(heldItem, dash),
+      PNL_BREAKDOWN_REGISTRY,
+      state.activePnlHoverKey
+    );
 
     const tdSleeves = h(
       'td',
@@ -1094,7 +1108,12 @@ export function renderClosedPositionsTable(dash, force = false) {
     const entryPx = toFiniteNumber(p.entry_price);
     const exitPx = toFiniteNumber(p.exit_price ?? p.current_price);
     const tdRpnl = document.createElement('td');
-    populatePnlElement(tdRpnl, p.realized_pnl_usdc, computeClosedPnlPct(p));
+    populateInteractivePnlCell(
+      tdRpnl,
+      buildClosedPnlBreakdown(p, dash),
+      PNL_BREAKDOWN_REGISTRY,
+      state.activePnlHoverKey
+    );
     const netFeesFunding =
       (toFiniteNumber(p.funding_accrued_usdc) ?? 0) - (toFiniteNumber(p.fees_paid_usdc) ?? 0);
     const reasonText = String(p.exit_reason || '').trim() || '—';
@@ -1130,8 +1149,8 @@ export function renderClosedPositionsTable(dash, force = false) {
       ),
       tdRpnl,
       h('td', {
-        className: `num-cell ${pnlToneClass(netFeesFunding)}`,
-        text: fmtSignedUsd(netFeesFunding, 2),
+        className: `num-cell ${pnlCellToneClass(netFeesFunding)}`,
+        text: fmtSignedPnlUsd(netFeesFunding),
       }),
       h('td', { className: 'reason-cell', title: reasonText, text: reasonText })
     );

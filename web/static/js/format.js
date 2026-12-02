@@ -90,6 +90,36 @@ export function pnlToneClass(val, eps = 0.005) {
   return 'pnl-flat';
 }
 
+export function fmtSignedPnlUsd(val) {
+  const num = toFiniteNumber(val);
+  if (num === null) return '—';
+  const abs = Math.abs(num);
+  if (abs < 0.00005) return '$0.00';
+  if (abs < 0.005) {
+    const sign = num > 0 ? '+' : '-';
+    return `${sign}$${abs.toFixed(4)}`;
+  }
+  return fmtSignedUsd(num, 2);
+}
+
+export function fmtPnlCellPct(pnlUsdc, pnlPct) {
+  const numPnl = toFiniteNumber(pnlUsdc);
+  const numPct = toFiniteNumber(pnlPct);
+  if (numPnl === null || numPct === null) return null;
+  if (Math.abs(numPnl) < 0.00005) return '0.00%';
+  const absPct = Math.abs(numPct);
+  if (absPct < 0.00005) return '0.00%';
+  if (absPct < 0.005) {
+    const sign = numPct > 0 ? '+' : '-';
+    return `${sign}${absPct.toFixed(3)}%`;
+  }
+  return fmtSignedPct(numPct, 2);
+}
+
+export function pnlCellToneClass(val) {
+  return pnlToneClass(val, 0.00005);
+}
+
 export function fmtPrice(px) {
   const n = Number(px || 0);
   if (n === 0) return '$0.00';
@@ -197,18 +227,20 @@ export function formatCooldownRemaining(secRaw) {
 
 export const fmtUtcTime = fmtLocalTime;
 
-export function computeOpenPnlPct(hItem) {
-  const pnl = toFiniteNumber(hItem?.unrealized_pnl_usdc);
+export function computeOpenEntryNotional(hItem) {
   const entryPx = toFiniteNumber(hItem?.entry_price);
   const qty = toFiniteNumber(hItem?.quantity ?? hItem?.filled_quantity);
-  let notional =
-    entryPx !== null && qty !== null && entryPx > 0 && Math.abs(qty) > 0
-      ? entryPx * Math.abs(qty)
-      : null;
-  if (!(notional > 0)) {
-    const committed = toFiniteNumber(hItem?.committed_notional_usdc);
-    notional = committed !== null && committed > 0 ? committed : null;
+  if (entryPx !== null && qty !== null && entryPx > 0 && Math.abs(qty) > 0) {
+    const prod = entryPx * Math.abs(qty);
+    if (Number.isFinite(prod) && prod > 0) return prod;
   }
+  const committed = toFiniteNumber(hItem?.committed_notional_usdc);
+  return committed !== null && committed > 0 ? committed : null;
+}
+
+export function computeOpenPnlPct(hItem) {
+  const pnl = toFiniteNumber(hItem?.unrealized_pnl_usdc);
+  const notional = computeOpenEntryNotional(hItem);
 
   const backendPct = toFiniteNumber(hItem?.unrealized_pnl_pct);
   if (backendPct !== null) {
@@ -220,6 +252,15 @@ export function computeOpenPnlPct(hItem) {
   if (pnl === null || !(notional > 0)) return null;
   const pct = (pnl / notional) * 100.0;
   return Number.isFinite(pct) ? pct : null;
+}
+
+export function computeOpenNetPnlUsdc(hItem) {
+  const gross = toFiniteNumber(hItem?.unrealized_pnl_usdc);
+  if (gross === null) return null;
+  const fees = Math.max(0, toFiniteNumber(hItem?.fees_paid_usdc) ?? 0);
+  const funding = toFiniteNumber(hItem?.funding_accrued_usdc) ?? 0;
+  const net = gross - fees + funding;
+  return Number.isFinite(net) ? net : null;
 }
 
 export function computeClosedEntryNotional(p) {
@@ -359,12 +400,12 @@ export function h(tag, props = null, ...children) {
 
 export function populatePnlElement(el, pnlUsdc, pnlPct, extraClass = '') {
   const numPnl = toFiniteNumber(pnlUsdc);
-  const tone = pnlToneClass(numPnl);
+  const tone = pnlCellToneClass(numPnl);
   el.className = extraClass ? `${extraClass} pnl-cell ${tone}` : `pnl-cell ${tone}`;
   const valSpan = document.createElement('span');
   valSpan.className = 'pnl-val';
-  valSpan.textContent = numPnl !== null ? fmtSignedUsd(numPnl, 2) : '—';
-  const pctStr = fmtSignedPct(pnlPct, 2);
+  valSpan.textContent = numPnl !== null ? fmtSignedPnlUsd(numPnl) : '—';
+  const pctStr = fmtPnlCellPct(numPnl, pnlPct);
   if (pctStr !== null && numPnl !== null) {
     const pctSpan = document.createElement('span');
     pctSpan.className = 'pnl-pct';
@@ -373,6 +414,407 @@ export function populatePnlElement(el, pnlUsdc, pnlPct, extraClass = '') {
   } else {
     el.replaceChildren(valSpan);
   }
+}
+
+function fmtUsdAndPctText(usdc, pct) {
+  const numUsd = toFiniteNumber(usdc);
+  if (numUsd === null) return '—';
+  const usdStr = fmtSignedPnlUsd(numUsd);
+  const pctStr = fmtPnlCellPct(numUsd, pct);
+  return pctStr !== null ? `${usdStr} (${pctStr})` : usdStr;
+}
+
+export function buildClosedPnlBreakdown(p, dash) {
+  const key = `closed:${String(
+    p?.position_id ?? p?.client_order_id ?? p?._resolved_symbol ?? p?.symbol ?? '0'
+  )}`;
+  const symbol = String(
+    p?._resolved_symbol || p?.symbol || (p?.coin ? `${p.coin}-USDC` : '—')
+  );
+  const side = String(p?.side || 'LONG').toUpperCase();
+  const entryNotional = computeClosedEntryNotional(p);
+  const qty = Math.abs(toFiniteNumber(p?.filled_quantity ?? p?.quantity) ?? 0);
+  const exitPx = toFiniteNumber(p?.exit_price ?? p?.current_price);
+  const exitNotional = exitPx !== null && exitPx > 0 && qty > 0 ? exitPx * qty : null;
+  const netPnlUsdc = toFiniteNumber(p?.realized_pnl_usdc);
+  const feesPaid = Math.max(0, toFiniteNumber(p?.fees_paid_usdc) ?? 0);
+  const fundingAccrued = toFiniteNumber(p?.funding_accrued_usdc) ?? 0;
+  const grossPnlUsdc =
+    netPnlUsdc !== null ? netPnlUsdc + feesPaid - fundingAccrued : null;
+  const netPnlPct = computeClosedPnlPct(p);
+  const grossPnlPct =
+    grossPnlUsdc !== null && entryNotional !== null && entryNotional > 0
+      ? (grossPnlUsdc / entryNotional) * 100.0
+      : null;
+
+  const exactEntryFee = toFiniteNumber(p?.entry_fees_usdc);
+  const exactExitFee = toFiniteNumber(p?.exit_fees_usdc);
+  let entryFee = 0;
+  let exitFee = 0;
+  let feesAreEstimated = false;
+  if (exactEntryFee !== null && exactExitFee !== null) {
+    entryFee = Math.max(0, exactEntryFee);
+    exitFee = Math.max(0, exactExitFee);
+  } else if (feesPaid > 1e-8) {
+    const makerBps = getConfigNonNegFloatFromDash(dash, 'live_exchange_maker_fee_bps', 1.5);
+    const takerBps = getConfigNonNegFloatFromDash(dash, 'live_exchange_taker_fee_bps', 4.5);
+    const entryEstRaw = (entryNotional ?? 0) * (makerBps / 10000.0);
+    const exitEstRaw = (exitNotional ?? entryNotional ?? 0) * (takerBps / 10000.0);
+    const denom = entryEstRaw + exitEstRaw;
+    const entryShare = denom > 0 ? entryEstRaw / denom : 0.25;
+    entryFee = feesPaid * entryShare;
+    exitFee = Math.max(0, feesPaid - entryFee);
+    feesAreEstimated = true;
+  }
+
+  const hlClosePnl = grossPnlUsdc !== null ? grossPnlUsdc - exitFee : null;
+  const hlDiff =
+    netPnlUsdc !== null && hlClosePnl !== null ? netPnlUsdc - hlClosePnl : null;
+  const estSuffix = feesAreEstimated ? ' (est.)' : '';
+
+  return {
+    key,
+    symbol,
+    side,
+    categoryLabel: 'CLOSED TRADE PNL',
+    netPnlUsdc,
+    netPnlPct,
+    grossPnlUsdc,
+    grossPnlPct,
+    rows: [
+      {
+        label: 'Entry Amount',
+        valueText: entryNotional !== null && entryNotional > 0 ? fmtUsd(entryNotional, 2) : '—',
+        toneClass: '',
+      },
+      {
+        label: 'Exit Value (HL Trade Value)',
+        valueText: exitNotional !== null && exitNotional > 0 ? fmtUsd(exitNotional, 2) : '—',
+        toneClass: '',
+      },
+      {
+        label: 'Gross Diff vs Entry',
+        valueText: fmtUsdAndPctText(grossPnlUsdc, grossPnlPct),
+        toneClass: pnlCellToneClass(grossPnlUsdc),
+      },
+      {
+        label: `Entry Fee${estSuffix}`,
+        valueText: entryFee > 0.00005 ? fmtSignedPnlUsd(-entryFee) : '$0.00',
+        toneClass: entryFee > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+      },
+      {
+        label: `Exit Fee${estSuffix} (HL Fee)`,
+        valueText: exitFee > 0.00005 ? fmtSignedPnlUsd(-exitFee) : '$0.00',
+        toneClass: exitFee > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+      },
+      {
+        label: 'Funding Accrued',
+        valueText: fmtSignedPnlUsd(fundingAccrued),
+        toneClass: pnlCellToneClass(fundingAccrued),
+      },
+      {
+        label: 'Net Return (After Fees)',
+        valueText: fmtUsdAndPctText(netPnlUsdc, netPnlPct),
+        toneClass: pnlCellToneClass(netPnlUsdc),
+        isTotal: true,
+      },
+    ],
+    footerTitle: 'Hyperliquid Comparison',
+    footerLines: [
+      {
+        label: `HL "Closed PNL" (Gross − Exit Fee${feesAreEstimated ? ' est.' : ''})`,
+        valueText: fmtSignedPnlUsd(hlClosePnl),
+        toneClass: pnlCellToneClass(hlClosePnl),
+      },
+      {
+        label: 'Diff vs HL (Entry Fee & Funding)',
+        valueText: fmtSignedPnlUsd(hlDiff),
+        toneClass: pnlCellToneClass(hlDiff),
+      },
+    ],
+    note: '% = Return ÷ Entry Amount (unleveraged). HL ROE% multiplies by coin leverage.',
+  };
+}
+
+export function buildOpenPnlBreakdown(heldItem, dash) {
+  const key = `open:${String(heldItem?.position_id ?? heldItem?.symbol ?? '0')}`;
+  const symbol = String(
+    heldItem?.symbol || (heldItem?.coin ? `${heldItem.coin}-USDC` : '—')
+  );
+  const side = String(heldItem?.side || 'LONG').toUpperCase();
+  const entryNotional = computeOpenEntryNotional(heldItem);
+  const qty = Math.abs(toFiniteNumber(heldItem?.quantity ?? heldItem?.filled_quantity) ?? 0);
+  const markPx = toFiniteNumber(heldItem?.mark_price);
+  const markNotional =
+    markPx !== null && markPx > 0 && qty > 0
+      ? markPx * qty
+      : toFiniteNumber(heldItem?.committed_notional_usdc);
+  const grossPnlUsdc = toFiniteNumber(heldItem?.unrealized_pnl_usdc);
+  const grossPnlPct = computeOpenPnlPct(heldItem);
+  const feesPaid = Math.max(0, toFiniteNumber(heldItem?.fees_paid_usdc) ?? 0);
+  const fundingAccrued = toFiniteNumber(heldItem?.funding_accrued_usdc) ?? 0;
+  const netPnlUsdc = computeOpenNetPnlUsdc(heldItem);
+  const netPnlPct =
+    netPnlUsdc !== null && entryNotional !== null && entryNotional > 0
+      ? (netPnlUsdc / entryNotional) * 100.0
+      : grossPnlPct;
+
+  const takerBps = getConfigNonNegFloatFromDash(dash, 'live_exchange_taker_fee_bps', 4.5);
+  const estExitFee =
+    markNotional !== null && markNotional > 0 ? markNotional * (takerBps / 10000.0) : 0;
+  const estCloseNet = netPnlUsdc !== null ? netPnlUsdc - estExitFee : null;
+  const estClosePct =
+    estCloseNet !== null && entryNotional !== null && entryNotional > 0
+      ? (estCloseNet / entryNotional) * 100.0
+      : null;
+
+  return {
+    key,
+    symbol,
+    side,
+    categoryLabel: 'OPEN HOLDING PNL',
+    netPnlUsdc,
+    netPnlPct,
+    grossPnlUsdc,
+    grossPnlPct,
+    rows: [
+      {
+        label: 'Entry Amount',
+        valueText: entryNotional !== null && entryNotional > 0 ? fmtUsd(entryNotional, 2) : '—',
+        toneClass: '',
+      },
+      {
+        label: 'Current Mark Value',
+        valueText: markNotional !== null && markNotional > 0 ? fmtUsd(markNotional, 2) : '—',
+        toneClass: '',
+      },
+      {
+        label: 'Gross Diff vs Entry',
+        valueText: fmtUsdAndPctText(grossPnlUsdc, grossPnlPct),
+        toneClass: pnlCellToneClass(grossPnlUsdc),
+      },
+      {
+        label: 'Entry Fees Paid',
+        valueText: feesPaid > 0.00005 ? fmtSignedPnlUsd(-feesPaid) : '$0.00',
+        toneClass: feesPaid > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+      },
+      {
+        label: 'Funding Accrued',
+        valueText: fmtSignedPnlUsd(fundingAccrued),
+        toneClass: pnlCellToneClass(fundingAccrued),
+      },
+      {
+        label: 'Net Return (Accrued)',
+        valueText: fmtUsdAndPctText(netPnlUsdc, netPnlPct),
+        toneClass: pnlCellToneClass(netPnlUsdc),
+        isTotal: true,
+      },
+    ],
+    footerTitle: 'Hyperliquid Comparison',
+    footerLines: [
+      {
+        label: 'HL Positions "uPnL" (Gross)',
+        valueText: fmtSignedPnlUsd(grossPnlUsdc),
+        toneClass: pnlCellToneClass(grossPnlUsdc),
+      },
+      {
+        label: `Est. Net If Market Closed (-${takerBps.toFixed(1)} bps)`,
+        valueText: fmtUsdAndPctText(estCloseNet, estClosePct),
+        toneClass: pnlCellToneClass(estCloseNet),
+      },
+    ],
+    note: '% = Return ÷ Entry Amount (unleveraged). HL ROE% multiplies by coin leverage.',
+  };
+}
+
+export function buildVaultPnlBreakdown(v, mode = 'cur') {
+  const isAllTime = mode === 'all';
+  const addrOrName = String(v?.vault_address || v?.name || 'vault');
+  const key = `vault:${addrOrName}:${isAllTime ? 'all' : 'cur'}`;
+  const symbol = String(v?.name || 'Hyperliquid Vault');
+  const netPnlUsdc = toFiniteNumber(isAllTime ? v?.all_time_pnl_usdc : v?.pnl_usdc);
+  const netPnlPct = computeVaultPnlPct(
+    v,
+    isAllTime ? 'all_time_pnl_pct' : 'pnl_pct',
+    isAllTime ? 'all_time_pnl_usdc' : 'pnl_usdc'
+  );
+  const equity = toFiniteNumber(v?.equity_usdc);
+  const costBasis =
+    equity !== null && netPnlUsdc !== null ? Math.max(0, equity - netPnlUsdc) : null;
+  const commPct = Math.max(0, toFiniteNumber(v?.leader_commission_pct) ?? 0);
+  let grossPnlUsdc = netPnlUsdc;
+  let leaderShare = 0;
+  if (netPnlUsdc !== null && netPnlUsdc > 0 && commPct > 0 && commPct < 100) {
+    grossPnlUsdc = netPnlUsdc / (1.0 - commPct / 100.0);
+    leaderShare = Math.max(0, grossPnlUsdc - netPnlUsdc);
+  }
+  const grossPnlPct =
+    grossPnlUsdc !== null && costBasis !== null && costBasis > 1e-6
+      ? (grossPnlUsdc / costBasis) * 100.0
+      : netPnlPct;
+
+  return {
+    key,
+    symbol,
+    side: 'VAULT',
+    categoryLabel: isAllTime ? 'VAULT ALL-TIME PNL' : 'VAULT POSITION PNL',
+    netPnlUsdc,
+    netPnlPct,
+    grossPnlUsdc,
+    grossPnlPct,
+    rows: [
+      {
+        label: 'Implied Cost Basis',
+        valueText: costBasis !== null ? fmtUsd(costBasis, 2) : '—',
+        toneClass: '',
+      },
+      {
+        label: 'Current Vault Equity',
+        valueText: equity !== null ? fmtUsd(equity, 2) : '—',
+        toneClass: '',
+      },
+      {
+        label: 'Gross Gain (Before Fee)',
+        valueText: fmtUsdAndPctText(grossPnlUsdc, grossPnlPct),
+        toneClass: pnlCellToneClass(grossPnlUsdc),
+      },
+      {
+        label: `Leader Profit Share (${commPct.toFixed(1)}%)`,
+        valueText: leaderShare > 0.00005 ? fmtSignedPnlUsd(-leaderShare) : '$0.00',
+        toneClass: leaderShare > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+      },
+      {
+        label: isAllTime ? 'Net All-Time Return' : 'Net Vault Return',
+        valueText: fmtUsdAndPctText(netPnlUsdc, netPnlPct),
+        toneClass: pnlCellToneClass(netPnlUsdc),
+        isTotal: true,
+      },
+    ],
+    footerTitle: 'Hyperliquid Vault Accounting',
+    footerLines: [
+      {
+        label: `HL Vault PnL (Net of ${commPct.toFixed(1)}% Leader Fee)`,
+        valueText: fmtSignedPnlUsd(netPnlUsdc),
+        toneClass: pnlCellToneClass(netPnlUsdc),
+      },
+    ],
+    note: '% = Net Return ÷ Implied Cost Basis (Vault Equity − Net PnL).',
+  };
+}
+
+export function populateInteractivePnlCell(tdEl, spec, registryMap, activeKey = null) {
+  if (registryMap && spec?.key) {
+    registryMap.set(spec.key, spec);
+  }
+  const tone = pnlCellToneClass(spec?.netPnlUsdc);
+  const isActive = Boolean(activeKey && spec?.key && activeKey === spec.key);
+  tdEl.className = `pnl-cell pnl-interactive-cell ${tone}`;
+
+  const netValText = spec?.netPnlUsdc !== null ? fmtSignedPnlUsd(spec.netPnlUsdc) : '—';
+  const netPctText = fmtPnlCellPct(spec?.netPnlUsdc, spec?.netPnlPct);
+  const primaryNodes = [
+    h('span', { className: 'pnl-kind-tag', text: 'NET' }),
+    h('span', { className: 'pnl-val', text: netValText }),
+  ];
+  if (netPctText !== null && spec?.netPnlUsdc !== null) {
+    primaryNodes.push(h('span', { className: 'pnl-pct', text: `(${netPctText})` }));
+  }
+  primaryNodes.push(
+    h('span', {
+      className: 'pnl-info-badge',
+      text: 'ⓘ',
+      attrs: { 'aria-hidden': 'true' },
+    })
+  );
+
+  const grossValText = spec?.grossPnlUsdc !== null ? fmtSignedPnlUsd(spec.grossPnlUsdc) : '—';
+  const grossPctText = fmtPnlCellPct(spec?.grossPnlUsdc, spec?.grossPnlPct);
+  const grossDisplay =
+    grossPctText !== null && spec?.grossPnlUsdc !== null
+      ? `${grossValText} (${grossPctText})`
+      : grossValText;
+
+  const grossTone = pnlCellToneClass(spec?.grossPnlUsdc);
+  const netLabel = netPctText !== null ? `${netValText} (${netPctText})` : netValText;
+  const triggerBtn = h(
+    'button',
+    {
+      type: 'button',
+      className: isActive ? 'pnl-hover-trigger is-pnl-anchor' : 'pnl-hover-trigger',
+      dataset: { pnlKey: spec.key },
+      attrs: {
+        'aria-expanded': isActive ? 'true' : 'false',
+        'aria-describedby': 'pnl-breakdown-popover',
+        'aria-label': `${spec.symbol} ${spec.categoryLabel}: Net ${netLabel}, Gross ${grossDisplay}. Hover or activate for fee breakdown.`,
+      },
+    },
+    h('span', { className: 'pnl-line-primary' }, ...primaryNodes),
+    h(
+      'span',
+      { className: 'pnl-sub pnl-line-gross' },
+      h('span', { className: 'pnl-kind-tag-sub', text: 'GROSS' }),
+      h('span', { className: `pnl-gross-val ${grossTone}`, text: grossDisplay })
+    )
+  );
+
+  tdEl.replaceChildren(triggerBtn);
+}
+
+export function renderPnlBreakdownPopoverContent(popoverEl, spec) {
+  if (!popoverEl || !spec) return;
+  const sideUpper = String(spec.side || '').toUpperCase();
+  const sideClass =
+    sideUpper === 'SHORT'
+      ? 'side-pill short'
+      : sideUpper === 'LONG'
+      ? 'side-pill long'
+      : 'pnl-pop-side-vault';
+
+  const headerEl = h(
+    'div',
+    { className: 'pnl-pop-header' },
+    h(
+      'div',
+      { className: 'pnl-pop-title-group' },
+      h('span', { className: 'sym-badge', text: spec.symbol }),
+      h('span', { className: sideClass, text: sideUpper })
+    ),
+    h('span', { className: 'pnl-pop-cat', text: spec.categoryLabel })
+  );
+
+  const rowEls = (spec.rows || []).map((r) =>
+    h(
+      'div',
+      { className: r.isTotal ? 'pnl-pop-row is-total' : 'pnl-pop-row' },
+      h('span', { className: 'pnl-pop-label', text: r.label }),
+      h('span', {
+        className: r.toneClass ? `pnl-pop-val ${r.toneClass}` : 'pnl-pop-val',
+        text: r.valueText,
+      })
+    )
+  );
+
+  const footerRowEls = (spec.footerLines || []).map((f) =>
+    h(
+      'div',
+      { className: 'pnl-pop-row is-footer' },
+      h('span', { className: 'pnl-pop-label', text: f.label }),
+      h('span', {
+        className: f.toneClass ? `pnl-pop-val ${f.toneClass}` : 'pnl-pop-val',
+        text: f.valueText,
+      })
+    )
+  );
+
+  const footerEl = h(
+    'div',
+    { className: 'pnl-pop-footer' },
+    h('div', { className: 'pnl-pop-footer-title', text: spec.footerTitle }),
+    ...footerRowEls,
+    h('div', { className: 'pnl-pop-note', text: spec.note })
+  );
+
+  popoverEl.replaceChildren(headerEl, h('div', { className: 'pnl-pop-rows' }, ...rowEls), footerEl);
 }
 
 export function createAddressChip(rawAddress) {

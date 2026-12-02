@@ -197,6 +197,10 @@ pub struct ClosedPositionView {
     pub realized_pnl_usdc: f64,
     pub realized_pnl_pct: f64,
     pub fees_paid_usdc: f64,
+    #[serde(default)]
+    pub entry_fees_usdc: Option<f64>,
+    #[serde(default)]
+    pub exit_fees_usdc: Option<f64>,
     pub funding_accrued_usdc: f64,
     pub opened_at_ms: Option<i64>,
     pub closed_at_ms: i64,

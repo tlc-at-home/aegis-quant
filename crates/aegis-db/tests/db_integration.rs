@@ -3352,6 +3352,14 @@ fn test_r14_m3_partial_exit_and_p1_strat_tp_parity() {
         .any(|a| a.position_id == p_explicit && a.to_state == "PARTIAL_CLOSE"));
 
     db.close_position(p_explicit, 108.0, 0.2, "done").unwrap();
+    let closed_views = db.list_recent_closed_positions_view(10).unwrap();
+    let cv_exp = closed_views
+        .iter()
+        .find(|v| v.position_id == p_explicit)
+        .expect("closed view for p_explicit");
+    assert!((cv_exp.fees_paid_usdc - 1.14).abs() < 1e-4);
+    assert!((cv_exp.entry_fees_usdc.unwrap() - 0.50).abs() < 1e-4);
+    assert!((cv_exp.exit_fees_usdc.unwrap() - 0.64).abs() < 1e-4);
 
     // 3. Derived TP when None uses 2.8/2.2 R:R ratio instead of legacy hardcoded 2.0
     let p_derived = db

@@ -26,6 +26,7 @@ export const state = {
   sectionFingerprints: new Map(),
   equityChartPoints: [],
   equityHoverIdx: null,
+  activePnlHoverKey: null,
   vaultModal: {
     selectedAddress: '',
     isPreviewMode: false,
@@ -98,6 +99,7 @@ export function isImmutableConfigKey(key) {
 }
 
 export const ROW_SORT_DATA = new WeakMap();
+export const PNL_BREAKDOWN_REGISTRY = new Map();
 
 export const SUPPORTS_INVOKER_COMMANDS =
   typeof HTMLButtonElement !== 'undefined' &&
@@ -300,6 +302,7 @@ const STATIC_ELEMENT_IDS = [
   'run-mode-form-status',
   'btn-cancel-run-mode',
   'btn-apply-run-mode',
+  'pnl-breakdown-popover',
   'toast-banner',
 ];
 
