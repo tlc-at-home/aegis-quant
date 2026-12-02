@@ -17,8 +17,8 @@ use crate::settlement::{
 };
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
-    round_dp, AegisError, ConfigMap, ExchangeAsset, OhlcvBar, OrderSide, PositionRecord,
-    PositionStatus, Result,
+    round_dp, AegisError, ConfigMap, ExchangeAsset, ExecutionMode, OhlcvBar, OrderSide,
+    PositionRecord, PositionStatus, Result,
 };
 use aegis_risk::RiskEngine;
 use aegis_signals::{HeldPositionContext, SignalEngine};
@@ -66,10 +66,19 @@ impl BacktestEngine {
             dataset
         };
 
+        let mut cloned_opt: Option<Self> = None;
+        if eff_dataset.source.eq_ignore_ascii_case("mainnet") {
+            let cloned = cloned_opt.get_or_insert_with(|| self.clone());
+            cloned.config.allocator.chop_carry_rv.execution_mode = ExecutionMode::Live;
+            if cloned.config.raw_config.0.is_empty() {
+                cloned.config.raw_config = ConfigMap::from_defaults();
+            }
+            cloned.config.raw_config.insert("execution_mode", "LIVE");
+        }
         if let Some(cutoff_ms) = eff_dataset.eval_start_ms {
             let eval_warmup = count_timeline_bars_before(&eff_dataset.bars_by_asset, cutoff_ms);
             if eval_warmup > 0 {
-                let mut cloned = self.clone();
+                let cloned = cloned_opt.get_or_insert_with(|| self.clone());
                 cloned.config.warmup_bars = eval_warmup;
                 return cloned.run_walk_forward_internal(
                     &eff_dataset.assets,
@@ -78,7 +87,10 @@ impl BacktestEngine {
                 );
             }
         }
-        self.run_walk_forward_internal(&eff_dataset.assets, &eff_dataset.bars_by_asset, false)
+        cloned_opt
+            .as_ref()
+            .unwrap_or(self)
+            .run_walk_forward_internal(&eff_dataset.assets, &eff_dataset.bars_by_asset, false)
     }
 
     /// Runs `folds` rolling out-of-sample walk-forward windows (`train_days` warmup/IS + `test_days` OOS)
@@ -2222,8 +2234,6 @@ mod tests {
 
     #[test]
     fn test_chop_carry_rv_pair_walk_forward_activation_tp_sl_and_held_context() {
-        use aegis_core::ExecutionMode;
-
         let base_ts = 1_700_000_000_000i64;
         let hour_ms = 3_600_000i64;
         let specs = [
@@ -2740,10 +2750,10 @@ mod tests {
         assert!(state.chop_position_pids.contains(&p3_id));
         let hold_a3 = SignalCycleOutput {
             signals: vec![mk_chop_sig(&a3, 0.20, "HOLD")],
-            ..cycle_entries
+            ..cycle_entries.clone()
         };
         execute_rebalance_actions_with_duration(
-            &[a3],
+            std::slice::from_ref(&a3),
             &point_bars,
             &hold_a3,
             &risk_engine.evaluate_ledger(
@@ -2759,5 +2769,216 @@ mod tests {
         .unwrap();
         assert!(!state.active_positions.contains_key(&3));
         assert!(!state.chop_position_pids.contains(&p3_id));
+
+        // 6. Balancing chop hedge leg receives +2 candidate sort priority over higher-weight/volume non-hedge
+        let mut prio_a3_asset = a3;
+        prio_a3_asset.day_volume_usdc = 90_000_000.0;
+        let mut prio_a2_asset = a2;
+        prio_a2_asset.day_volume_usdc = 10_000_000.0;
+        let mut high_w_non_hedge = mk_chop_sig(&prio_a3_asset, 0.25, "OPEN_LONG");
+        high_w_non_hedge.event_trigger = None;
+        high_w_non_hedge.w_s1_carry_mom = 0.25 / 1.85;
+        high_w_non_hedge.w_s3_event_reversion = 0.0;
+        let balancing_hedge = mk_chop_sig(&prio_a2_asset, -0.20, "OPEN_SHORT");
+        let prio_cycle = SignalCycleOutput {
+            signals: vec![high_w_non_hedge, balancing_hedge],
+            ..cycle_entries
+        };
+        let mut cap1_cfg = cfg;
+        cap1_cfg.max_entries_per_bar = 1;
+        execute_rebalance_actions_with_duration(
+            &[prio_a2_asset, prio_a3_asset],
+            &point_bars,
+            &prio_cycle,
+            &risk_engine.evaluate_ledger(
+                state.realized_cash_equity,
+                &state.active_positions_snapshot(),
+            ),
+            exp_ts + cap1_cfg.maker_only_rest_ttl_ms + 300_000,
+            60_000,
+            &cap1_cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            state.active_positions.contains_key(&2),
+            "Balancing chop hedge leg must win +2 sort priority under max_entries_per_bar=1"
+        );
+        assert!(!state.active_positions.contains_key(&3));
+    }
+
+    #[test]
+    fn test_run_dataset_mainnet_enforces_live_chop_oi_and_funding_gates() {
+        let base_ts = 1_700_000_000_000i64;
+        let hour_ms = 3_600_000i64;
+        // Assets 5 (low OI $4M < $15M) & 6 (distressed funding 8 bps/hr > 6 bps/hr) have the strongest
+        // dispersion/carry scores so Testnet admits them, whereas Mainnet Live gates must exclude both.
+        let specs = [
+            (1i64, "T1L1", 94.5_f64, -0.00025_f64, 25_000_000.0_f64),
+            (2i64, "T1L2", 95.5_f64, -0.00020_f64, 25_000_000.0_f64),
+            (3i64, "T1S1", 105.5_f64, 0.00025_f64, 25_000_000.0_f64),
+            (4i64, "T1S2", 104.5_f64, 0.00020_f64, 25_000_000.0_f64),
+            (5i64, "LOWOI", 91.0_f64, -0.00025_f64, 4_000_000.0_f64),
+            (6i64, "DISTR", 109.0_f64, 0.00080_f64, 30_000_000.0_f64),
+        ];
+
+        let mut assets = Vec::with_capacity(specs.len());
+        let mut bars_by_asset: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        for &(id, coin, target_px, funding, oi) in &specs {
+            assets.push(ExchangeAsset {
+                id,
+                symbol: format!("{coin}-USDC"),
+                coin: coin.to_string(),
+                asset_index: id as u32,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 100.0,
+                mid_price: 100.0,
+                oracle_price: 100.0,
+                funding_rate_hourly: funding,
+                day_volume_usdc: 25_000_000.0,
+                open_interest_usdc: oi,
+                prev_day_price: 100.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: false,
+                created_at_ms: base_ts,
+                updated_at_ms: base_ts,
+            });
+
+            let mut series: Vec<OhlcvBar> = Vec::with_capacity(28);
+            for i in 0..28usize {
+                let ts = base_ts + (i as i64) * hour_ms;
+                let (open, high, low, close) = if i < 24 {
+                    let prev = if i == 0 { 100.0 } else { series[i - 1].close };
+                    let c = if i % 2 == 0 { 99.0 } else { 101.0 };
+                    (prev, prev.max(c) * 1.008, prev.min(c) * 0.992, c)
+                } else if i == 24 {
+                    let prev = series[23].close;
+                    (
+                        prev,
+                        prev.max(target_px) * 1.002,
+                        prev.min(target_px) * 0.998,
+                        target_px,
+                    )
+                } else if i == 25 {
+                    (target_px, target_px * 1.002, target_px * 0.998, target_px)
+                } else if i == 26 && matches!(id, 1 | 5) {
+                    (
+                        target_px,
+                        target_px * 1.022,
+                        target_px * 0.998,
+                        target_px * 1.021,
+                    )
+                } else if i == 26 && matches!(id, 3 | 6) {
+                    (
+                        target_px,
+                        target_px * 1.002,
+                        target_px * 0.978,
+                        target_px * 0.979,
+                    )
+                } else {
+                    (target_px, target_px * 1.002, target_px * 0.998, target_px)
+                };
+                series.push(OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: id,
+                    timeframe: "1h".to_string(),
+                    timestamp_ms: ts,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: 50_000.0,
+                    funding_rate: funding,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                });
+            }
+            bars_by_asset.insert(id, series);
+        }
+
+        // BacktestConfig::default() initializes chop_carry_rv.execution_mode = ExecutionMode::Testnet;
+        // run_dataset must elevate it to ExecutionMode::Live whenever dataset.source == "mainnet".
+        let engine = BacktestEngine::new(BacktestConfig {
+            days: 5,
+            warmup_bars: 24,
+            timeframe: "1h".to_string(),
+            slippage_bps: 0.0,
+            ..BacktestConfig::default()
+        });
+        assert_eq!(
+            engine.config.allocator.chop_carry_rv.execution_mode,
+            ExecutionMode::Testnet
+        );
+
+        let mainnet_ds = HistoricalDataset {
+            source: "mainnet".to_string(),
+            timeframe: "1h".to_string(),
+            eval_start_ms: None,
+            eval_end_ms: None,
+            assets: assets.clone(),
+            bars_by_asset: bars_by_asset.clone(),
+        };
+        let mainnet_rep = engine.run_dataset(&mainnet_ds).unwrap();
+        assert!(mainnet_rep.regime_breakdown.contains_key("ROTATIONAL_CHOP"));
+        assert!(
+            mainnet_rep.closed_positions.iter().any(|p| p.asset_id == 1),
+            "Mainnet chop should trade Tier-1 Long asset 1"
+        );
+        assert!(
+            mainnet_rep.closed_positions.iter().any(|p| p.asset_id == 3),
+            "Mainnet chop should trade Tier-1 Short asset 3"
+        );
+        assert!(
+            !mainnet_rep
+                .closed_positions
+                .iter()
+                .any(|p| p.asset_id == 5 || p.asset_id == 6),
+            "Mainnet Live gates must reject low-OI (<$15M) asset 5 and distressed (>6 bps/hr) asset 6"
+        );
+
+        // Also verify the eval_start_ms (eval_warmup > 0) branch in run_dataset
+        let mainnet_window_ds = HistoricalDataset {
+            eval_start_ms: Some(base_ts + 24 * hour_ms),
+            ..mainnet_ds
+        };
+        let mainnet_win_rep = engine.run_dataset(&mainnet_window_ds).unwrap();
+        assert!(mainnet_win_rep
+            .closed_positions
+            .iter()
+            .any(|p| p.asset_id == 1));
+        assert!(!mainnet_win_rep
+            .closed_positions
+            .iter()
+            .any(|p| p.asset_id == 5 || p.asset_id == 6));
+
+        // Contrast with synthetic (Testnet) source on the identical dataset: assets 5 & 6 ARE admitted
+        let synthetic_ds = HistoricalDataset {
+            source: "synthetic".to_string(),
+            timeframe: "1h".to_string(),
+            eval_start_ms: None,
+            eval_end_ms: None,
+            assets,
+            bars_by_asset,
+        };
+        let synthetic_rep = engine.run_dataset(&synthetic_ds).unwrap();
+        assert!(
+            synthetic_rep
+                .closed_positions
+                .iter()
+                .any(|p| p.asset_id == 5),
+            "Testnet/synthetic source should admit $4M OI asset 5"
+        );
+        assert!(
+            synthetic_rep
+                .closed_positions
+                .iter()
+                .any(|p| p.asset_id == 6),
+            "Testnet/synthetic source should admit 8 bps/hr asset 6"
+        );
     }
 }

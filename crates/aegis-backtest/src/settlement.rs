@@ -1343,17 +1343,22 @@ pub fn execute_rebalance_actions_with_duration(
             })
             .collect();
 
+        let mut active_chop_net_notional = compute_active_chop_net_notional(state, lev_mult);
+        let is_chop_hedge_for_net = |sig: &SleeveSignalInput, net_notional: f64| -> bool {
+            if sig.event_trigger.as_deref() != Some(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR) {
+                return false;
+            }
+            let sig_dir = if sig.target_weight >= 0.0 { 1.0 } else { -1.0 };
+            net_notional * sig_dir <= -0.5 * risk_engine.limits.min_order_notional_usdc
+        };
+        let cand_prio = |s: &SleeveSignalInput| -> i32 {
+            ((s.rebalance_action == ACTION_FLIP && flipped_assets.contains(&s.asset_id)) as i32) * 2
+                + ((is_chop_hedge_for_net(s, active_chop_net_notional) as i32) * 2)
+                + ((s.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")) as i32)
+        };
         candidates.sort_by(|a, b| {
-            let a_prio = ((a.rebalance_action == ACTION_FLIP
-                && flipped_assets.contains(&a.asset_id)) as i32)
-                * 2
-                + ((a.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")) as i32);
-            let b_prio = ((b.rebalance_action == ACTION_FLIP
-                && flipped_assets.contains(&b.asset_id)) as i32)
-                * 2
-                + ((b.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")) as i32);
-            b_prio
-                .cmp(&a_prio)
+            cand_prio(b)
+                .cmp(&cand_prio(a))
                 .then_with(|| b.target_weight.abs().total_cmp(&a.target_weight.abs()))
                 .then_with(|| b.day_volume_usdc.total_cmp(&a.day_volume_usdc))
                 .then_with(|| a.asset_id.cmp(&b.asset_id))
@@ -1368,7 +1373,6 @@ pub fn execute_rebalance_actions_with_duration(
         };
         let interval_ms = config.min_entry_interval_sec.max(0) * 1000;
         let mut entries_this_bar: usize = 0;
-        let mut active_chop_net_notional = compute_active_chop_net_notional(state, lev_mult);
 
         for sig in candidates {
             let Some(&asset) = asset_by_id.get(&sig.asset_id) else {
@@ -1378,10 +1382,7 @@ pub fn execute_rebalance_actions_with_duration(
                 sig.rebalance_action == ACTION_FLIP && flipped_assets.contains(&sig.asset_id);
             let is_chop_sig =
                 sig.event_trigger.as_deref() == Some(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR);
-            let sig_dir = if sig.target_weight >= 0.0 { 1.0 } else { -1.0 };
-            let is_chop_hedge_leg = is_chop_sig
-                && active_chop_net_notional * sig_dir
-                    <= -0.5 * risk_engine.limits.min_order_notional_usdc;
+            let is_chop_hedge_leg = is_chop_hedge_for_net(sig, active_chop_net_notional);
 
             if !is_flipped_entry
                 && state
