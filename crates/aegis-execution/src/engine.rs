@@ -43,6 +43,7 @@ use aegis_signals::{
     effective_early_loser_threshold, BarCloseCache, HeldPositionContext, SignalCycleOutput,
     SignalEngine, SleeveSignalInput, ACTION_CLOSE, ACTION_COOLDOWN_BLOCKED, ACTION_FLIP,
     ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE,
+    TRIGGER_CHOP_CARRY_RV_PAIR,
 };
 use parking_lot::{Mutex, ReentrantMutex};
 use serde::{Deserialize, Serialize};
@@ -1321,7 +1322,7 @@ impl ExecutionEngine {
     /// with asymmetric [`HeldPositionContext`] across `exchange_assets`, persists `sleeve_signals`,
     /// and returns [`SignalCycleOutput`] without holding `execution_lock()` over candle fetches.
     pub fn evaluate_and_persist_signals(&self, base_equity_usdc: f64) -> Result<SignalCycleOutput> {
-        let (cfg, assets, held, ordered, cooldowns) = {
+        let (cfg, assets, held, ordered, cooldowns, chop_pids) = {
             let _exec_guard = acquire_execution_lock();
             (
                 self.db.load_config()?,
@@ -1329,12 +1330,20 @@ impl ExecutionEngine {
                 self.db.get_assets_held()?,
                 self.db.get_assets_ordered()?,
                 self.db.get_assets_in_cooldown()?,
+                self.db
+                    .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
+                    .unwrap_or_default(),
             )
         };
 
         let eq = base_equity_usdc.max(100.0);
-        let held_contexts =
-            build_held_position_contexts(&held, &ordered, eq, cfg.target_leverage_multiplier())?;
+        let held_contexts = build_held_position_contexts_with_chop(
+            &held,
+            &ordered,
+            eq,
+            cfg.target_leverage_multiplier(),
+            &chop_pids,
+        )?;
 
         let signal_tf = normalize_signal_timeframe(&cfg.get_str("signal_timeframe", "4h"));
         let is_1h_tf = signal_tf == "1h";
@@ -2432,6 +2441,13 @@ impl ExecutionEngine {
             .clamp(0.05, 2.0);
         let enforce_strict_reduce_hysteresis =
             cfg.execution_mode().is_live_or_testnet() || profit_gate_signal_exits;
+        let chop_pids = if held.is_empty() {
+            HashSet::new()
+        } else {
+            self.db
+                .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
+                .unwrap_or_default()
+        };
         let mut flipped_symbols: HashSet<i64> = HashSet::new();
 
         for sig in &signal_out.signals {
@@ -2462,7 +2478,8 @@ impl ExecutionEngine {
                 early_loser_r0_mult,
                 early_loser_max_loss_pct,
             );
-            let bypass_for_loser = early_loser_enabled
+            let bypass_for_loser = !chop_pids.contains(&h.position_id)
+                && early_loser_enabled
                 && frac_upnl <= loser_thresh
                 && held_ms >= early_loser_min_hold_ms;
             if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_for_loser {
@@ -2846,7 +2863,15 @@ impl ExecutionEngine {
         )?;
 
         // 2. Short DB snapshot of ALL holdings/orders & gate parameters for new entries
-        let (cfg, all_held, all_ordered, assets, last_entry_ms_opt, peak_latest_uncapped) = {
+        let (
+            cfg,
+            all_held,
+            all_ordered,
+            assets,
+            last_entry_ms_opt,
+            peak_latest_uncapped,
+            chop_pids,
+        ) = {
             let _exec_guard = acquire_execution_lock();
             let c = self.db.load_config()?;
             let h = self.db.get_assets_held()?;
@@ -2857,7 +2882,14 @@ impl ExecutionEngine {
             let dd_stats = self
                 .db
                 .get_peak_and_latest_uncapped_equity_since(dd_window_start)?;
-            (c, h, o, a, last_entry, dd_stats)
+            let chop_ids = if h.is_empty() && o.is_empty() {
+                HashSet::new()
+            } else {
+                self.db
+                    .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
+                    .unwrap_or_default()
+            };
+            (c, h, o, a, last_entry, dd_stats, chop_ids)
         };
 
         if !cfg.trading_run_mode().allows_new_entries() {
@@ -2960,17 +2992,63 @@ impl ExecutionEngine {
             }
         }
 
+        let risk = RiskEngine::from_config_map(&cfg);
+        let target_mult = cfg.target_leverage_multiplier();
+        let active_chop_net_notional_usdc: f64 = all_held
+            .iter()
+            .filter(|h| chop_pids.contains(&h.position_id))
+            .filter_map(|h| {
+                let side = OrderSide::parse(&h.side).ok()?;
+                let notional =
+                    if h.committed_notional_usdc.is_finite() && h.committed_notional_usdc > 0.0 {
+                        h.committed_notional_usdc
+                    } else if h.entry_price.is_finite()
+                        && h.entry_price > 0.0
+                        && h.quantity.is_finite()
+                        && h.quantity > 0.0
+                    {
+                        (h.entry_price * h.quantity).abs()
+                    } else {
+                        0.0
+                    };
+                Some(notional * side.sign())
+            })
+            .sum::<f64>()
+            + all_ordered
+                .iter()
+                .filter(|o| chop_pids.contains(&o.position_id))
+                .filter_map(|o| {
+                    let side = OrderSide::parse(&o.side).ok()?;
+                    Some(working_order_notional_usdc(o, target_mult) * side.sign())
+                })
+                .sum::<f64>();
+        let is_chop_signal = |sig: &SleeveSignalInput| -> bool {
+            sig.event_trigger.as_deref() == Some(TRIGGER_CHOP_CARRY_RV_PAIR)
+        };
+        let is_chop_hedge_signal = |sig: &SleeveSignalInput| -> bool {
+            if !is_chop_signal(sig) {
+                return false;
+            }
+            let sig_dir = if sig.target_weight >= 0.0 { 1.0 } else { -1.0 };
+            active_chop_net_notional_usdc * sig_dir <= -0.5 * risk.limits.min_order_notional_usdc
+        };
+        let has_chop_hedge_candidate = signal_out.signals.iter().any(|sig| {
+            let is_entry_action = sig.rebalance_action == ACTION_OPEN_LONG
+                || sig.rebalance_action == ACTION_OPEN_SHORT
+                || sig.rebalance_action == ACTION_FLIP
+                || (enable_scale_in_out_rebalance && sig.rebalance_action == ACTION_INCREASE);
+            is_entry_action && is_chop_hedge_signal(sig)
+        });
+
         let entry_interval_blocked = min_entry_interval_sec > 0
             && last_entry_ms_opt.is_some_and(|last_entry_ms| {
                 rebalance_now.saturating_sub(last_entry_ms) < min_entry_interval_sec * 1000
             });
-        if entry_interval_blocked && flipped_symbols.is_empty() {
+        if entry_interval_blocked && flipped_symbols.is_empty() && !has_chop_hedge_candidate {
             return Ok(report);
         }
 
-        let risk = RiskEngine::from_config_map(&cfg);
         let ledger = risk.evaluate_ledger_from_views(eff_equity, &all_held, &all_ordered);
-        let target_mult = cfg.target_leverage_multiplier();
         let eff_lev_cap = target_mult.min(risk.limits.max_gross_leverage_x);
         let max_allowed_gross_notional = eff_equity * eff_lev_cap;
         let active_exp = compute_active_exposure_and_heat_with_db(
@@ -3000,11 +3078,13 @@ impl ExecutionEngine {
             let a_prio = (((a.rebalance_action == ACTION_FLIP
                 && flipped_symbols.contains(&a.asset_id)) as i32)
                 * 2)
+                + ((is_chop_hedge_signal(a) as i32) * 2)
                 + ((a.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
                     && a.s1_mom_score > 0.0) as i32);
             let b_prio = (((b.rebalance_action == ACTION_FLIP
                 && flipped_symbols.contains(&b.asset_id)) as i32)
                 * 2)
+                + ((is_chop_hedge_signal(b) as i32) * 2)
                 + ((b.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
                     && b.s1_mom_score > 0.0) as i32);
             b_prio
@@ -3068,9 +3148,11 @@ impl ExecutionEngine {
             {
                 continue;
             }
+            let is_chop_sig = is_chop_signal(sig);
+            let is_chop_hedge_leg = is_chop_hedge_signal(sig);
             let is_confirmed_flip =
                 sig.rebalance_action == ACTION_FLIP && flipped_symbols.contains(&sig.asset_id);
-            if entry_interval_blocked && !is_confirmed_flip {
+            if entry_interval_blocked && !is_confirmed_flip && !is_chop_hedge_leg {
                 continue;
             }
             if is_scale_in_action && all_ordered.iter().any(|o| o.asset_id == asset.id) {
@@ -3160,15 +3242,19 @@ impl ExecutionEngine {
                 continue;
             };
 
-            let atr_opt = resolve_signal_matched_atr_unlocked(
-                &self.db,
-                &self.http,
-                Some(asset),
-                asset.id,
-                &cfg,
-                asset.mark_price,
-                risk.limits.protective_stop_default_pct,
-            );
+            let atr_opt = if is_chop_sig {
+                None
+            } else {
+                resolve_signal_matched_atr_unlocked(
+                    &self.db,
+                    &self.http,
+                    Some(asset),
+                    asset.id,
+                    &cfg,
+                    asset.mark_price,
+                    risk.limits.protective_stop_default_pct,
+                )
+            };
 
             if let Some(ref open_row) = scale_in_open_pos_opt {
                 let candidate_px = if asset.mid_price > 0.0 {
@@ -3206,7 +3292,14 @@ impl ExecutionEngine {
             } else {
                 sig.current_weight
             };
-            let plan = risk.size_working_order_from_weights(
+            let chop_risk_storage;
+            let eff_risk: &RiskEngine = if is_chop_sig {
+                chop_risk_storage = RiskEngine::new(risk.limits.for_chop_carry_rv());
+                &chop_risk_storage
+            } else {
+                &risk
+            };
+            let plan = eff_risk.size_working_order_from_weights(
                 asset,
                 capped_target_weight,
                 effective_current_weight,
@@ -3250,9 +3343,9 @@ impl ExecutionEngine {
             let prosp_stop_risk = if plan.protective_stop_px > 0.0 && ref_entry_px > 0.0 {
                 (ref_entry_px - plan.protective_stop_px).abs() * plan.requested_quantity
             } else {
-                plan.target_notional_usdc * risk.limits.protective_stop_default_pct
+                plan.target_notional_usdc * eff_risk.limits.protective_stop_default_pct
             };
-            if risk
+            if eff_risk
                 .check_portfolio_heat_and_gross_at_fill(
                     sizing_equity,
                     active_exp.total_gross_notional_usdc + plan.target_notional_usdc,
@@ -3280,7 +3373,7 @@ impl ExecutionEngine {
                 }
             }
 
-            if funding_entry_timing_enabled && !is_confirmed_flip {
+            if funding_entry_timing_enabled && !is_confirmed_flip && !is_chop_hedge_leg {
                 let signed_funding = plan.side.sign() * asset.funding_rate_hourly;
                 let ms_to_settlement = 3_600_000_i64 - rebalance_now.rem_euclid(3_600_000);
                 if signed_funding.is_finite()
@@ -3325,6 +3418,7 @@ impl ExecutionEngine {
                 .clone()
                 .unwrap_or_else(|| sig.rebalance_action.clone());
             let is_high_urgency_entry = is_confirmed_flip
+                || is_chop_hedge_leg
                 || sig.rebalance_action == ACTION_FLIP
                 || matches!(
                     sig.event_trigger.as_deref(),
@@ -3347,7 +3441,7 @@ impl ExecutionEngine {
                 s3_weight_contrib: plan.s3_weight_contrib,
                 protective_stop_px: plan.protective_stop_px,
                 reason,
-                bypass_entry_interval: is_confirmed_flip,
+                bypass_entry_interval: is_confirmed_flip || is_chop_hedge_leg,
                 entry_urgency,
                 is_scale_in: is_scale_in_action,
             }) {
@@ -4652,19 +4746,45 @@ fn compute_gap_fill_wake_ms(gap_fill_retry_streak: u32, reconcile_ms: u64) -> u6
     }
 }
 
-fn build_held_position_contexts(
+pub fn build_held_position_contexts(
     held: &[HeldAssetView],
     ordered: &[OrderedAssetView],
     eq: f64,
     target_leverage_mult: f64,
 ) -> Result<HashMap<i64, HeldPositionContext>> {
+    build_held_position_contexts_with_chop(held, ordered, eq, target_leverage_mult, &HashSet::new())
+}
+
+pub fn build_held_position_contexts_with_chop(
+    held: &[HeldAssetView],
+    ordered: &[OrderedAssetView],
+    eq: f64,
+    target_leverage_mult: f64,
+    chop_position_ids: &HashSet<i64>,
+) -> Result<HashMap<i64, HeldPositionContext>> {
     let mut weight_by_asset: HashMap<i64, f64> = HashMap::new();
     let mut pnl_acc: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut r0_acc: HashMap<i64, (f64, f64)> = HashMap::new();
+    let mut opened_at_by_asset: HashMap<i64, i64> = HashMap::new();
+    let mut chop_asset_ids: HashSet<i64> = HashSet::new();
     let eq_valid = eq.is_finite() && eq > 1e-6;
 
     for h in held {
         let side = OrderSide::parse(&h.side)?;
+        let open_ts = h.opened_at_ms.unwrap_or(h.created_at_ms);
+        if open_ts > 0 {
+            opened_at_by_asset
+                .entry(h.asset_id)
+                .and_modify(|prev| {
+                    if open_ts < *prev {
+                        *prev = open_ts;
+                    }
+                })
+                .or_insert(open_ts);
+        }
+        if chop_position_ids.contains(&h.position_id) {
+            chop_asset_ids.insert(h.asset_id);
+        }
         let abs_w = if eq_valid
             && h.committed_notional_usdc.is_finite()
             && h.committed_notional_usdc > 1e-6
@@ -4712,6 +4832,19 @@ fn build_held_position_contexts(
 
     for o in ordered {
         let side = OrderSide::parse(&o.side)?;
+        if o.created_at_ms > 0 {
+            opened_at_by_asset
+                .entry(o.asset_id)
+                .and_modify(|prev| {
+                    if o.created_at_ms < *prev {
+                        *prev = o.created_at_ms;
+                    }
+                })
+                .or_insert(o.created_at_ms);
+        }
+        if chop_position_ids.contains(&o.position_id) {
+            chop_asset_ids.insert(o.asset_id);
+        }
         let notional = working_order_notional_usdc(o, target_leverage_mult);
         let w = (notional / eq) * side.sign();
         *weight_by_asset.entry(o.asset_id).or_insert(0.0) += w;
@@ -4735,6 +4868,8 @@ fn build_held_position_contexts(
                 current_weight,
                 unrealized_pnl_pct,
                 entry_r0_pct,
+                opened_at_ms: opened_at_by_asset.get(&asset_id).copied().unwrap_or(0),
+                is_chop_pair: chop_asset_ids.contains(&asset_id),
             },
         );
     }
@@ -5444,5 +5579,102 @@ mod tests {
         assert_eq!(compute_gap_fill_wake_ms(3, 15_000), 8_000);
         assert_eq!(compute_gap_fill_wake_ms(4, 15_000), 15_000);
         assert_eq!(compute_gap_fill_wake_ms(10, 15_000), 15_000);
+    }
+
+    #[test]
+    fn test_chop_build_held_position_contexts_with_chop_populates_flags_and_opened_at_ms() {
+        let held_chop = HeldAssetView {
+            position_id: 101,
+            asset_id: 10,
+            symbol: "SOL-USDC".to_string(),
+            coin: "SOL".to_string(),
+            client_order_id: "coid-chop-held".to_string(),
+            side: "LONG".to_string(),
+            quantity: 2.0,
+            committed_notional_usdc: 200.0,
+            portfolio_weight: 0.20,
+            entry_price: 100.0,
+            mark_price: 100.5,
+            protective_stop_px: 97.4,
+            entry_r0: 2.6,
+            protective_stop_oid: None,
+            stop_distance_pct: Some(2.6),
+            take_profit_px: 102.0,
+            take_profit_oid: None,
+            tp_distance_pct: Some(2.0),
+            highest_price_seen: 100.5,
+            lowest_price_seen: 100.0,
+            unrealized_pnl_usdc: 1.0,
+            unrealized_pnl_pct: 0.5,
+            realized_pnl_usdc: 0.0,
+            funding_accrued_usdc: 0.0,
+            fees_paid_usdc: 0.0,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.20,
+            latest_target_weight: 0.20,
+            latest_delta_weight: 0.0,
+            created_at_ms: 1_700_000_000_000,
+            opened_at_ms: Some(1_700_000_100_000),
+            updated_at_ms: 1_700_000_100_000,
+        };
+        let mut held_regular = held_chop.clone();
+        held_regular.position_id = 102;
+        held_regular.asset_id = 11;
+        held_regular.symbol = "BTC-USDC".to_string();
+        held_regular.coin = "BTC".to_string();
+        held_regular.opened_at_ms = None;
+        held_regular.created_at_ms = 1_700_000_200_000;
+
+        let ordered_chop = OrderedAssetView {
+            position_id: 103,
+            asset_id: 12,
+            symbol: "ETH-USDC".to_string(),
+            coin: "ETH".to_string(),
+            client_order_id: "coid-chop-ord".to_string(),
+            exchange_order_id: None,
+            side: "SHORT".to_string(),
+            fsm_state: "WORKING_ALO".to_string(),
+            requested_quantity: 0.1,
+            filled_quantity: 0.0,
+            reserved_margin_usdc: 100.0,
+            limit_price: 2_000.0,
+            mid_price: 2_000.0,
+            mark_price: 2_000.0,
+            distance_from_mid_bps: 0.0,
+            protective_stop_px: 2_052.0,
+            take_profit_px: 1_960.0,
+            chase_count: 0,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: -0.20,
+            created_at_ms: 1_700_000_300_000,
+            updated_at_ms: 1_700_000_300_000,
+        };
+
+        let held_slice = [held_chop, held_regular];
+        let ord_slice = [ordered_chop];
+        let compat = build_held_position_contexts(&held_slice, &ord_slice, 1_000.0, 1.0).unwrap();
+        assert!(!compat[&10].is_chop_pair);
+        assert_eq!(compat[&10].opened_at_ms, 1_700_000_100_000);
+        assert!(!compat[&11].is_chop_pair);
+        assert_eq!(compat[&11].opened_at_ms, 1_700_000_200_000);
+        assert!(!compat[&12].is_chop_pair);
+        assert_eq!(compat[&12].opened_at_ms, 1_700_000_300_000);
+
+        let chop_pids: HashSet<i64> = [101, 103].into_iter().collect();
+        let with_chop = build_held_position_contexts_with_chop(
+            &held_slice,
+            &ord_slice,
+            1_000.0,
+            1.0,
+            &chop_pids,
+        )
+        .unwrap();
+        assert!(with_chop[&10].is_chop_pair);
+        assert_eq!(with_chop[&10].opened_at_ms, 1_700_000_100_000);
+        assert!(!with_chop[&11].is_chop_pair);
+        assert!(with_chop[&12].is_chop_pair);
+        assert_eq!(with_chop[&12].opened_at_ms, 1_700_000_300_000);
     }
 }

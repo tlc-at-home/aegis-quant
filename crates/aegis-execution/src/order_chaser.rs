@@ -33,6 +33,7 @@ use aegis_db::{DatabaseManager, WorkingOrderInput};
 use aegis_risk::{
     compute_initial_protective_stop, compute_initial_take_profit, RiskEngine, RiskLimitsConfig,
 };
+use aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -378,6 +379,7 @@ pub struct OrderChaser {
     pub alerts: AlertEngine,
     working_initial_limits: Arc<Mutex<HashMap<i64, f64>>>,
     working_entry_urgencies: Arc<Mutex<HashMap<i64, EntryUrgency>>>,
+    working_chop_positions: Arc<Mutex<HashSet<i64>>>,
     asset_failure_counters: Arc<Mutex<HashMap<i64, AssetFailureCounters>>>,
     scale_in_anchors: Arc<Mutex<HashMap<i64, (f64, i64)>>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
@@ -392,11 +394,30 @@ impl OrderChaser {
             alerts,
             working_initial_limits: Arc::new(Mutex::new(HashMap::new())),
             working_entry_urgencies: Arc::new(Mutex::new(HashMap::new())),
+            working_chop_positions: Arc::new(Mutex::new(HashSet::new())),
             asset_failure_counters: Arc::new(Mutex::new(HashMap::new())),
             scale_in_anchors: Arc::new(Mutex::new(HashMap::new())),
             alert_wakeup_tx: None,
             ws_cache: None,
         }
+    }
+
+    fn is_chop_position(&self, position_id: i64, reason_hint: Option<&str>) -> bool {
+        reason_hint == Some(TRIGGER_CHOP_CARRY_RV_PAIR)
+            || self.working_chop_positions.lock().contains(&position_id)
+            || self
+                .db
+                .get_position_entry_reason(position_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(TRIGGER_CHOP_CARRY_RV_PAIR)
+    }
+
+    fn clear_working_tracking_state(&self, position_id: i64) {
+        self.working_initial_limits.lock().remove(&position_id);
+        self.working_entry_urgencies.lock().remove(&position_id);
+        self.working_chop_positions.lock().remove(&position_id);
     }
 
     /// Returns the latest in-memory `(fill_price, ts_ms)` recorded when a `WORKING` scale-in merged into `open_position_id` (`R14-W2`).
@@ -570,6 +591,9 @@ impl OrderChaser {
                 OrderSide::Short => stored_stop > est_fill_px,
             } {
             stored_stop
+        } else if self.is_chop_position(ordered.position_id, None) {
+            let chop_limits = risk.limits.for_chop_carry_rv();
+            compute_initial_protective_stop(side, est_fill_px, None, eff_tick, &chop_limits)
         } else {
             let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
                 &self.db,
@@ -609,6 +633,9 @@ impl OrderChaser {
         self.working_initial_limits
             .lock()
             .retain(|pid, _| active_working_ids.contains(pid));
+        self.working_chop_positions
+            .lock()
+            .retain(|pid| active_working_ids.contains(pid));
 
         let now = now_ms();
         let mut counters = self.asset_failure_counters.lock();
@@ -827,7 +854,12 @@ impl OrderChaser {
                 )));
             }
 
-            let limits = RiskLimitsConfig::from_config_map(&cfg);
+            let base_limits = RiskLimitsConfig::from_config_map(&cfg);
+            let limits = if req.reason == TRIGGER_CHOP_CARRY_RV_PAIR {
+                base_limits.for_chop_carry_rv()
+            } else {
+                base_limits
+            };
             let is_live_exchange = crate::engine::is_live_exchange_active(&self.db, &cfg);
             (
                 cfg,
@@ -841,15 +873,20 @@ impl OrderChaser {
             )
         };
 
-        let atr_opt = crate::engine::resolve_signal_matched_atr_unlocked(
-            &self.db,
-            &self.http,
-            Some(&req.asset),
-            req.asset.id,
-            &cfg,
-            ref_mid,
-            limits.protective_stop_default_pct,
-        );
+        let is_chop_entry = req.reason == TRIGGER_CHOP_CARRY_RV_PAIR;
+        let atr_opt = if is_chop_entry {
+            None
+        } else {
+            crate::engine::resolve_signal_matched_atr_unlocked(
+                &self.db,
+                &self.http,
+                Some(&req.asset),
+                req.asset.id,
+                &cfg,
+                ref_mid,
+                limits.protective_stop_default_pct,
+            )
+        };
         if let Some(ref open_pos) = scale_in_open_pos {
             crate::engine::check_scale_in_spacing_for_open_position(
                 &self.db, self, open_pos, ref_mid, atr_opt, &cfg,
@@ -1047,6 +1084,9 @@ impl OrderChaser {
             self.working_entry_urgencies
                 .lock()
                 .insert(pos_id, req.entry_urgency);
+            if is_chop_entry {
+                self.working_chop_positions.lock().insert(pos_id);
+            }
             let _ = self.db.record_position_entry_timestamp_ms(now_ms());
             let _ = self.db.set_asset_priority_watch(req.asset.id, true);
 
@@ -1228,9 +1268,7 @@ impl OrderChaser {
         };
 
         if pos.status != "WORKING" {
-            self.working_initial_limits
-                .lock()
-                .remove(&ordered.position_id);
+            self.clear_working_tracking_state(ordered.position_id);
             return Ok(ChaseStepOutcome::Resting {
                 position_id: ordered.position_id,
                 symbol: ordered.symbol.clone(),
@@ -1378,12 +1416,7 @@ impl OrderChaser {
             let _guard = acquire_execution_lock();
             self.db
                 .cancel_working_order(ordered.position_id, "HL_ALO_EXPIRED_CANCELLED")?;
-            self.working_initial_limits
-                .lock()
-                .remove(&ordered.position_id);
-            self.working_entry_urgencies
-                .lock()
-                .remove(&ordered.position_id);
+            self.clear_working_tracking_state(ordered.position_id);
             self.record_alo_expiry_and_maybe_cooldown(
                 ordered.asset_id,
                 &ordered.symbol,
@@ -1651,12 +1684,7 @@ impl OrderChaser {
             let _guard = acquire_execution_lock();
             self.db
                 .cancel_working_order(ordered.position_id, abort_reason)?;
-            self.working_initial_limits
-                .lock()
-                .remove(&ordered.position_id);
-            self.working_entry_urgencies
-                .lock()
-                .remove(&ordered.position_id);
+            self.clear_working_tracking_state(ordered.position_id);
             if cooldown_sec > 0 {
                 let cd_msg = format!("CHURN_GUARD: {} aborted ({abort_reason})", ordered.symbol);
                 let _ = self.db.insert_asset_cooldown(
@@ -1825,12 +1853,7 @@ impl OrderChaser {
                 let _guard = acquire_execution_lock();
                 self.db
                     .cancel_working_order(ordered.position_id, "HL_IOC_ZERO_REM_CANCELLED")?;
-                self.working_initial_limits
-                    .lock()
-                    .remove(&ordered.position_id);
-                self.working_entry_urgencies
-                    .lock()
-                    .remove(&ordered.position_id);
+                self.clear_working_tracking_state(ordered.position_id);
                 return Ok(ChaseStepOutcome::Cancelled {
                     position_id: ordered.position_id,
                     symbol: ordered.symbol.clone(),
@@ -1989,12 +2012,7 @@ impl OrderChaser {
                 let _guard = acquire_execution_lock();
                 self.db
                     .cancel_working_order(ordered.position_id, "HL_IOC_UNFILLED_CANCELLED")?;
-                self.working_initial_limits
-                    .lock()
-                    .remove(&ordered.position_id);
-                self.working_entry_urgencies
-                    .lock()
-                    .remove(&ordered.position_id);
+                self.clear_working_tracking_state(ordered.position_id);
                 self.record_alo_expiry_and_maybe_cooldown(
                     ordered.asset_id,
                     &ordered.symbol,
@@ -2212,12 +2230,7 @@ impl OrderChaser {
                 let _guard = acquire_execution_lock();
                 self.db
                     .cancel_working_order(ordered.position_id, "HL_CHASE_ZERO_REM_CANCELLED")?;
-                self.working_initial_limits
-                    .lock()
-                    .remove(&ordered.position_id);
-                self.working_entry_urgencies
-                    .lock()
-                    .remove(&ordered.position_id);
+                self.clear_working_tracking_state(ordered.position_id);
                 return Ok(ChaseStepOutcome::Cancelled {
                     position_id: ordered.position_id,
                     symbol: ordered.symbol.clone(),
@@ -2409,12 +2422,7 @@ impl OrderChaser {
                             ordered.position_id,
                             "HL_CHASE_REJECT_CANCELLED",
                         )?;
-                        self.working_initial_limits
-                            .lock()
-                            .remove(&ordered.position_id);
-                        self.working_entry_urgencies
-                            .lock()
-                            .remove(&ordered.position_id);
+                        self.clear_working_tracking_state(ordered.position_id);
                         return Ok(ChaseStepOutcome::Cancelled {
                             position_id: ordered.position_id,
                             symbol: ordered.symbol.clone(),
@@ -2864,12 +2872,7 @@ impl OrderChaser {
             let _guard = acquire_execution_lock();
             self.db
                 .cancel_working_order(ordered.position_id, "HL_ALO_EXPIRED_CANCELLED")?;
-            self.working_initial_limits
-                .lock()
-                .remove(&ordered.position_id);
-            self.working_entry_urgencies
-                .lock()
-                .remove(&ordered.position_id);
+            self.clear_working_tracking_state(ordered.position_id);
             self.record_alo_expiry_and_maybe_cooldown(
                 ordered.asset_id,
                 &ordered.symbol,
@@ -3262,16 +3265,26 @@ impl OrderChaser {
         reason: &str,
         cfg: &ConfigMap,
     ) -> Result<(f64, f64)> {
-        let limits = RiskLimitsConfig::from_config_map(cfg);
-        let atr_opt = crate::engine::resolve_signal_matched_atr_unlocked(
-            &self.db,
-            &self.http,
-            Some(asset),
-            asset.id,
-            cfg,
-            fill_price,
-            limits.protective_stop_default_pct,
-        );
+        let is_chop_entry = self.is_chop_position(position_id, Some(reason));
+        let base_limits = RiskLimitsConfig::from_config_map(cfg);
+        let limits = if is_chop_entry {
+            base_limits.for_chop_carry_rv()
+        } else {
+            base_limits
+        };
+        let atr_opt = if is_chop_entry {
+            None
+        } else {
+            crate::engine::resolve_signal_matched_atr_unlocked(
+                &self.db,
+                &self.http,
+                Some(asset),
+                asset.id,
+                cfg,
+                fill_price,
+                limits.protective_stop_default_pct,
+            )
+        };
         let eff_tick = effective_hl_tick_size(fill_price, asset.tick_size, asset.sz_decimals)
             .unwrap_or_else(|| asset.tick_size.max(1e-8));
 
@@ -3306,8 +3319,7 @@ impl OrderChaser {
                     reason,
                 )?;
                 self.record_scale_in_anchor(open_pos.id, fill_price, now_ms());
-                self.working_initial_limits.lock().remove(&position_id);
-                self.working_entry_urgencies.lock().remove(&position_id);
+                self.clear_working_tracking_state(position_id);
                 let merged = self.db.get_position_by_id(open_pos.id)?.ok_or_else(|| {
                     AegisError::Database(format!("Merged OPEN position #{} missing", open_pos.id))
                 })?;
@@ -3357,8 +3369,7 @@ impl OrderChaser {
                     exchange_order_id,
                     reason,
                 )?;
-                self.working_initial_limits.lock().remove(&position_id);
-                self.working_entry_urgencies.lock().remove(&position_id);
+                self.clear_working_tracking_state(position_id);
                 (
                     position_id,
                     filled_qty,
@@ -5141,5 +5152,211 @@ mod tests {
         let p3 = db.get_position_by_id(pid3).unwrap().unwrap();
         assert_eq!(p3.status, "OPEN");
         assert!((p3.filled_quantity - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_chop_carry_rv_finalize_fill_to_open_preserves_exact_tp_sl_and_cleans_cache() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+        let sol = seed_test_asset(&db, "SOL", 3, 100.0, 0.01);
+        let eth = seed_test_asset(&db, "ETH", 1, 200.0, 0.01);
+        let btc = seed_test_asset(&db, "BTC", 0, 100.0, 0.01);
+        let base_ts = now_ms() - 25 * 14_400_000;
+
+        // Seed large 4h ATR (~5% ATR -> default 2.2x SL = 11%, 2.8x TP = 14%) to prove chop ignores ATR!
+        for asset in [&sol, &eth, &btc] {
+            let bars: Vec<BarUpsertInput> = (0..20)
+                .map(|i| BarUpsertInput {
+                    asset_id: asset.id,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: base_ts + i * 14_400_000,
+                    open: asset.mark_price,
+                    high: asset.mark_price * 1.025,
+                    low: asset.mark_price * 0.975,
+                    close: asset.mark_price,
+                    volume: 10_000.0,
+                    funding_rate: 0.0,
+                })
+                .collect();
+            db.upsert_ohlcv_bars(&bars).unwrap();
+        }
+
+        let chaser = OrderChaser::new(
+            db.clone(),
+            HyperliquidHttpClient::new(5),
+            AlertEngine::new(db.clone()),
+        );
+        let cfg = db.load_config().unwrap();
+
+        // 1. Place chop LONG working order -> cached in working_chop_positions + exact 2.0% TP / 2.6% SL
+        let sol_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: sol.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 2.0,
+                reserved_margin_usdc: 200.0,
+                portfolio_weight: 0.20,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.20,
+                protective_stop_px: 97.40,
+                reason: TRIGGER_CHOP_CARRY_RV_PAIR.to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: false,
+            })
+            .unwrap();
+        assert!(chaser.working_chop_positions.lock().contains(&sol_pid));
+
+        let (_, sol_stop) = chaser
+            .finalize_fill_to_open(
+                sol_pid,
+                &sol,
+                OrderSide::Long,
+                105.0,
+                2.0,
+                0.02,
+                None,
+                "HL_MAKER_FILLED",
+                &cfg,
+            )
+            .unwrap();
+        assert!(!chaser.working_chop_positions.lock().contains(&sol_pid));
+        let sol_pos = db.get_position_by_id(sol_pid).unwrap().unwrap();
+        // Exact 2.6% SL = 105 * 0.974 = 102.27; Exact 2.0% TP = 105 * 1.020 = 107.10
+        assert!((sol_stop - 102.27).abs() < 0.02, "sol_stop={sol_stop}");
+        assert!((sol_pos.protective_stop_px - 102.27).abs() < 0.02);
+        assert!((sol_pos.take_profit_px - 107.10).abs() < 0.02);
+
+        // 2. Place chop SHORT working order, then use a fresh OrderChaser (empty in-memory cache)
+        //    to verify get_position_entry_reason DB fallback still preserves 2.6% SL / 2.0% TP!
+        let eth_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: eth.clone(),
+                side: OrderSide::Short,
+                requested_quantity: 1.0,
+                reserved_margin_usdc: 200.0,
+                portfolio_weight: -0.20,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: -0.20,
+                protective_stop_px: 205.20,
+                reason: TRIGGER_CHOP_CARRY_RV_PAIR.to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::ChaseToIoc,
+                is_scale_in: false,
+            })
+            .unwrap();
+        let restarted_chaser = OrderChaser::new(
+            db.clone(),
+            HyperliquidHttpClient::new(5),
+            AlertEngine::new(db.clone()),
+        );
+        assert!(!restarted_chaser
+            .working_chop_positions
+            .lock()
+            .contains(&eth_pid));
+        let (_, eth_stop) = restarted_chaser
+            .finalize_fill_to_open(
+                eth_pid,
+                &eth,
+                OrderSide::Short,
+                200.0,
+                1.0,
+                0.02,
+                None,
+                "HL_IOC_FILLED",
+                &cfg,
+            )
+            .unwrap();
+        let eth_pos = db.get_position_by_id(eth_pid).unwrap().unwrap();
+        // Exact 2.6% SL = 200 * 1.026 = 205.20; Exact 2.0% TP = 200 * 0.980 = 196.00
+        assert!((eth_stop - 205.20).abs() < 0.02, "eth_stop={eth_stop}");
+        assert!((eth_pos.protective_stop_px - 205.20).abs() < 0.02);
+        assert!((eth_pos.take_profit_px - 196.00).abs() < 0.02);
+
+        // 3. Contrast: regular non-chop entry on same 5% ATR bars uses ATR-scaled SL/TP (NOT 2.6%/2.0%)
+        let btc_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: btc.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 1.0,
+                reserved_margin_usdc: 100.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.10,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 95.0,
+                reason: "OPEN_LONG".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: false,
+            })
+            .unwrap();
+        assert!(!chaser.working_chop_positions.lock().contains(&btc_pid));
+        chaser
+            .finalize_fill_to_open(
+                btc_pid,
+                &btc,
+                OrderSide::Long,
+                100.0,
+                1.0,
+                0.01,
+                None,
+                "HL_MAKER_FILLED",
+                &cfg,
+            )
+            .unwrap();
+        let btc_pos = db.get_position_by_id(btc_pid).unwrap().unwrap();
+        assert!(
+            btc_pos.protective_stop_px < 94.0 && btc_pos.take_profit_px > 107.0,
+            "Non-chop position should still use wider ATR stops, got sl={} tp={}",
+            btc_pos.protective_stop_px,
+            btc_pos.take_profit_px
+        );
+
+        // 4. Cancelling an expired chop WORKING order clears working_chop_positions
+        let avax = seed_test_asset(&db, "AVAX", 12, 50.0, 0.01);
+        db.set_config_value("maker_first_low_urgency_entries", "true", None)
+            .unwrap();
+        db.set_config_value("maker_only_rest_ttl_ms", "5000", None)
+            .unwrap();
+        let avax_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: avax,
+                side: OrderSide::Long,
+                requested_quantity: 2.0,
+                reserved_margin_usdc: 100.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.10,
+                protective_stop_px: 48.7,
+                reason: TRIGGER_CHOP_CARRY_RV_PAIR.to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::MakerOnly,
+                is_scale_in: false,
+            })
+            .unwrap();
+        assert!(chaser.working_chop_positions.lock().contains(&avax_pid));
+        db.update_asset_live_quote(
+            db.get_position_by_id(avax_pid).unwrap().unwrap().asset_id,
+            51.0,
+            51.0,
+        )
+        .unwrap();
+        let mut avax_ord = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == avax_pid)
+            .unwrap();
+        avax_ord.created_at_ms -= 10_000;
+        let cancel_out = chaser.advance_working_order(&avax_ord).unwrap();
+        assert!(matches!(
+            cancel_out,
+            ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "HL_ALO_EXPIRED_CANCELLED"
+        ));
+        assert!(!chaser.working_chop_positions.lock().contains(&avax_pid));
     }
 }
