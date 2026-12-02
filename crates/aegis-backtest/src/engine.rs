@@ -16,11 +16,14 @@ use crate::settlement::{
     record_bar_snapshot, SimulationState,
 };
 use aegis_core::indicators::timeframe_to_ms;
-use aegis_core::{round_dp, AegisError, ConfigMap, ExchangeAsset, OhlcvBar, Result};
+use aegis_core::{
+    round_dp, AegisError, ConfigMap, ExchangeAsset, OhlcvBar, OrderSide, PositionRecord,
+    PositionStatus, Result,
+};
 use aegis_risk::RiskEngine;
-use aegis_signals::SignalEngine;
+use aegis_signals::{HeldPositionContext, SignalEngine};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// High-fidelity, zero-lookahead walk-forward simulation engine unifying S1/S2/S3, RiskEngine, and live-gate parity.
 #[derive(Debug, Clone)]
@@ -493,12 +496,16 @@ impl BacktestEngine {
             let active_cooldowns = build_active_cooldown_views(bar_close_ts_ms, &mut state);
             let active_list = state.active_positions_snapshot();
             let mid_ledger = risk_engine.evaluate_ledger(state.realized_cash_equity, &active_list);
-            let cycle_out = signal_engine.evaluate_universe_with_positions(
+            let held_contexts = build_held_position_contexts(
+                &active_list,
+                &state.chop_position_pids,
+                mid_ledger.total_equity_usdc,
+            );
+            let cycle_out = signal_engine.evaluate_universe_with_context(
                 &point_assets,
                 &point_bars,
-                &active_list,
+                &held_contexts,
                 &active_cooldowns,
-                mid_ledger.total_equity_usdc,
             );
 
             execute_rebalance_actions_with_duration(
@@ -523,6 +530,133 @@ impl BacktestEngine {
             state,
         ))
     }
+}
+
+/// Builds per-asset [`HeldPositionContext`] from active (`WORKING` and `OPEN`) positions,
+/// preserving earliest `opened_at_ms` and marking active `CHOP_CARRY_RV_PAIR` positions.
+fn build_held_position_contexts(
+    active_positions: &[PositionRecord],
+    chop_position_pids: &HashSet<i64>,
+    total_equity_usdc: f64,
+) -> HashMap<i64, HeldPositionContext> {
+    let eq_valid = total_equity_usdc.is_finite() && total_equity_usdc > 1e-6;
+    let mut weight_by_asset: HashMap<i64, f64> = HashMap::new();
+    let mut open_pnl_acc: HashMap<i64, (f64, f64)> = HashMap::new();
+    let mut open_r0_acc: HashMap<i64, (f64, f64)> = HashMap::new();
+    let mut opened_at_by_asset: HashMap<i64, i64> = HashMap::new();
+    let mut chop_assets: HashSet<i64> = HashSet::new();
+
+    for pos in active_positions {
+        let status = PositionStatus::parse(&pos.status);
+        if !matches!(status, PositionStatus::Working | PositionStatus::Open) {
+            continue;
+        }
+        let Ok(side) = OrderSide::parse(&pos.side) else {
+            continue;
+        };
+        if chop_position_pids.contains(&pos.id) {
+            chop_assets.insert(pos.asset_id);
+        }
+        let pos_open_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
+        if pos_open_ts > 0 {
+            opened_at_by_asset
+                .entry(pos.asset_id)
+                .and_modify(|prev| {
+                    if pos_open_ts < *prev {
+                        *prev = pos_open_ts;
+                    }
+                })
+                .or_insert(pos_open_ts);
+        }
+        let notional = if status == PositionStatus::Open {
+            if pos.current_price.is_finite()
+                && pos.current_price > 0.0
+                && pos.filled_quantity.is_finite()
+                && pos.filled_quantity > 0.0
+            {
+                pos.current_price * pos.filled_quantity
+            } else {
+                pos.committed_notional_usdc
+            }
+        } else {
+            pos.entry_price * pos.requested_quantity
+        };
+        let signed_w = if eq_valid && notional.is_finite() && notional > 0.0 {
+            (notional / total_equity_usdc) * side.sign()
+        } else {
+            pos.portfolio_weight.abs() * side.sign()
+        };
+        *weight_by_asset.entry(pos.asset_id).or_insert(0.0) += signed_w;
+
+        if status == PositionStatus::Open {
+            let entry_notional = if pos.entry_price.is_finite()
+                && pos.entry_price > 0.0
+                && pos.filled_quantity.is_finite()
+                && pos.filled_quantity > 0.0
+            {
+                pos.entry_price * pos.filled_quantity
+            } else if pos.committed_notional_usdc.is_finite() && pos.committed_notional_usdc > 0.0 {
+                pos.committed_notional_usdc
+            } else {
+                0.0
+            };
+            if entry_notional > 1e-6 {
+                let upnl = if pos.current_price.is_finite()
+                    && pos.current_price > 0.0
+                    && pos.entry_price.is_finite()
+                    && pos.entry_price > 0.0
+                    && pos.filled_quantity.is_finite()
+                    && pos.filled_quantity > 0.0
+                    && (pos.current_price - pos.entry_price).abs() > 1e-12
+                {
+                    (pos.current_price - pos.entry_price) * pos.filled_quantity * side.sign()
+                } else if pos.unrealized_pnl_usdc.is_finite() {
+                    pos.unrealized_pnl_usdc
+                } else {
+                    0.0
+                };
+                let entry = open_pnl_acc.entry(pos.asset_id).or_insert((0.0, 0.0));
+                entry.0 += upnl;
+                entry.1 += entry_notional;
+
+                if pos.entry_r0.is_finite()
+                    && pos.entry_r0 > 0.0
+                    && pos.entry_price.is_finite()
+                    && pos.entry_price > 0.0
+                {
+                    let r0_pct = pos.entry_r0 / pos.entry_price;
+                    let r0_entry = open_r0_acc.entry(pos.asset_id).or_insert((0.0, 0.0));
+                    r0_entry.0 += r0_pct * entry_notional;
+                    r0_entry.1 += entry_notional;
+                }
+            }
+        }
+    }
+
+    let mut held_contexts = HashMap::with_capacity(weight_by_asset.len());
+    for (asset_id, current_weight) in weight_by_asset {
+        let unrealized_pnl_pct = open_pnl_acc
+            .get(&asset_id)
+            .filter(|(_, denom)| *denom > 1e-6)
+            .map(|(upnl, denom)| upnl / denom)
+            .unwrap_or(0.0);
+        let entry_r0_pct = open_r0_acc
+            .get(&asset_id)
+            .filter(|(_, denom)| *denom > 1e-6)
+            .map(|(num, denom)| num / denom)
+            .unwrap_or(0.0);
+        held_contexts.insert(
+            asset_id,
+            HeldPositionContext {
+                current_weight,
+                unrealized_pnl_pct,
+                entry_r0_pct,
+                opened_at_ms: opened_at_by_asset.get(&asset_id).copied().unwrap_or(0),
+                is_chop_pair: chop_assets.contains(&asset_id),
+            },
+        );
+    }
+    held_contexts
 }
 
 #[cfg(test)]
@@ -2084,5 +2218,546 @@ mod tests {
         let sig_eng = direct_engine.build_signal_engine();
         assert_eq!(sig_eng.config.max_open_positions, 12);
         assert!(!sig_eng.config.wall_clock_normalize_indicators);
+    }
+
+    #[test]
+    fn test_chop_carry_rv_pair_walk_forward_activation_tp_sl_and_held_context() {
+        use aegis_core::ExecutionMode;
+
+        let base_ts = 1_700_000_000_000i64;
+        let hour_ms = 3_600_000i64;
+        let specs = [
+            (1i64, "CHOPL1", 94.0_f64, -0.00025_f64),
+            (2i64, "CHOPL2", 95.0_f64, -0.00020_f64),
+            (3i64, "CHOPS1", 106.0_f64, 0.00025_f64),
+            (4i64, "CHOPS2", 105.0_f64, 0.00020_f64),
+        ];
+
+        let mut assets = Vec::with_capacity(4);
+        let mut bars_by_asset: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+
+        for &(id, coin, target_px, funding) in &specs {
+            assets.push(ExchangeAsset {
+                id,
+                symbol: format!("{coin}-USDC"),
+                coin: coin.to_string(),
+                asset_index: id as u32,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 100.0,
+                mid_price: 100.0,
+                oracle_price: 100.0,
+                funding_rate_hourly: funding,
+                day_volume_usdc: 25_000_000.0,
+                open_interest_usdc: 25_000_000.0,
+                prev_day_price: 100.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: false,
+                created_at_ms: base_ts,
+                updated_at_ms: base_ts,
+            });
+
+            let mut series: Vec<OhlcvBar> = Vec::with_capacity(28);
+            for i in 0..28usize {
+                let ts = base_ts + (i as i64) * hour_ms;
+                let (open, high, low, close) = if i < 24 {
+                    let prev = if i == 0 { 100.0 } else { series[i - 1].close };
+                    let c = if i % 2 == 0 { 99.0 } else { 101.0 };
+                    (prev, prev.max(c) * 1.008, prev.min(c) * 0.992, c)
+                } else if i == 24 {
+                    let prev = series[23].close;
+                    (
+                        prev,
+                        prev.max(target_px) * 1.002,
+                        prev.min(target_px) * 0.998,
+                        target_px,
+                    )
+                } else if i == 25 {
+                    // Bar 25 fills working limit orders placed at bar 24 close (`target_px`) without hitting 2.0% TP or 2.6% SL
+                    (target_px, target_px * 1.002, target_px * 0.998, target_px)
+                } else if i == 26 && id == 1 {
+                    // Long L1 hits exact 2.0% TP (`94.0 * 1.020 = 95.88`), well below standard 1.25R TP (>= 3.25%)
+                    (94.1, 96.10, 94.05, 96.00)
+                } else if i == 26 && id == 3 {
+                    // Short S1 hits exact 2.6% SL (`106.0 * 1.026 = 108.76`)
+                    (106.1, 108.90, 106.05, 108.85)
+                } else {
+                    (target_px, target_px * 1.002, target_px * 0.998, target_px)
+                };
+                series.push(OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: id,
+                    timeframe: "1h".to_string(),
+                    timestamp_ms: ts,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: 50_000.0,
+                    funding_rate: funding,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                });
+            }
+            bars_by_asset.insert(id, series);
+        }
+
+        let mut cfg = BacktestConfig {
+            days: 5,
+            warmup_bars: 24,
+            timeframe: "1h".to_string(),
+            slippage_bps: 0.0,
+            ..BacktestConfig::default()
+        };
+        cfg.allocator.chop_carry_rv.execution_mode = ExecutionMode::Live;
+        let engine = BacktestEngine::new(cfg);
+        let report = engine.run_walk_forward(&assets, &bars_by_asset).unwrap();
+
+        assert!(
+            report.regime_breakdown.contains_key("ROTATIONAL_CHOP"),
+            "Expected ROTATIONAL_CHOP regime activation on low-ER multi-asset dataset, got {:?}",
+            report.regime_breakdown.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            report.equity_curve.iter().any(|snap| {
+                snap.market_regime_label == "ROTATIONAL_CHOP"
+                    && snap.open_long_count == 2
+                    && snap.open_short_count == 2
+                    && snap.s3_gross_weight > 0.70
+                    && snap.s1_gross_weight == 0.0
+                    && snap.s2_gross_weight == 0.0
+            }),
+            "Expected matched 2L+2S open chop legs under ROTATIONAL_CHOP in equity curve"
+        );
+        assert!(
+            report.long_trades >= 1 && report.short_trades >= 1,
+            "Expected matched Long and Short chop trades, got long={} short={}",
+            report.long_trades,
+            report.short_trades
+        );
+
+        let l1_tp = report
+            .closed_positions
+            .iter()
+            .find(|p| p.asset_id == 1 && p.exit_reason.as_deref() == Some("TAKE_PROFIT_LONG"))
+            .expect("Expected L1 to exit via TAKE_PROFIT_LONG at 2.0% TP");
+        assert!(l1_tp.s3_weight_contrib > 0.0);
+        assert_eq!(l1_tp.s1_weight_contrib, 0.0);
+        assert_eq!(l1_tp.s2_weight_contrib, 0.0);
+        assert!(
+            (l1_tp.take_profit_px - 94.0 * 1.020).abs() <= 0.02,
+            "Expected exact 2.0% TP (~95.88), got {}",
+            l1_tp.take_profit_px
+        );
+        assert!(
+            (l1_tp.protective_stop_px - 94.0 * 0.974).abs() <= 0.02,
+            "Expected exact 2.6% SL (~91.56), got {}",
+            l1_tp.protective_stop_px
+        );
+        assert!(
+            (l1_tp.exit_price.unwrap() - 95.88).abs() <= 0.02,
+            "Expected L1 TP fill at ~95.88, got {:?}",
+            l1_tp.exit_price
+        );
+
+        let s1_sl = report
+            .closed_positions
+            .iter()
+            .find(|p| p.asset_id == 3 && p.exit_reason.as_deref() == Some("PROTECTIVE_STOP_SHORT"))
+            .expect("Expected S1 to exit via PROTECTIVE_STOP_SHORT at 2.6% SL");
+        assert!(s1_sl.s3_weight_contrib < 0.0);
+        assert_eq!(s1_sl.s1_weight_contrib, 0.0);
+        assert_eq!(s1_sl.s2_weight_contrib, 0.0);
+        assert!(
+            (s1_sl.protective_stop_px - 106.0 * 1.026).abs() <= 0.02,
+            "Expected exact 2.6% SL (~108.76), got {}",
+            s1_sl.protective_stop_px
+        );
+        assert!(
+            (s1_sl.take_profit_px - 106.0 * 0.980).abs() <= 0.02,
+            "Expected exact 2.0% TP (~103.88), got {}",
+            s1_sl.take_profit_px
+        );
+
+        // Verify build_held_position_contexts sets opened_at_ms and is_chop_pair accurately
+        let mut chop_pids = HashSet::new();
+        chop_pids.insert(l1_tp.id);
+        let mut open_chop = l1_tp.clone();
+        open_chop.status = "OPEN".to_string();
+        open_chop.committed_notional_usdc = 2_000.0;
+        open_chop.current_price = 94.0;
+        open_chop.filled_quantity = 2_000.0 / 94.0;
+        let mut open_non_chop = s1_sl.clone();
+        open_non_chop.id = 999;
+        open_non_chop.status = "OPEN".to_string();
+        open_non_chop.committed_notional_usdc = 2_000.0;
+        open_non_chop.current_price = 106.0;
+        open_non_chop.filled_quantity = 2_000.0 / 106.0;
+        let ctxs =
+            build_held_position_contexts(&[open_chop.clone(), open_non_chop], &chop_pids, 10_000.0);
+        assert!(ctxs[&1].is_chop_pair);
+        assert_eq!(ctxs[&1].opened_at_ms, open_chop.opened_at_ms.unwrap());
+        assert!(!ctxs[&3].is_chop_pair);
+    }
+
+    #[test]
+    fn test_chop_carry_rv_pair_settlement_hedge_bypass_ioc_early_loser_and_stagnation() {
+        use crate::settlement::{
+            fill_working_orders_with_config, process_intrabar_stops_and_funding,
+        };
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput, SleeveSignalInput};
+
+        let (mut assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let mk_asset =
+            |base: &ExchangeAsset, id: i64, sym: &str, px: f64, funding: f64, vol: f64| {
+                let mut a = base.clone();
+                a.id = id;
+                a.symbol = format!("{sym}-USDC");
+                a.coin = sym.to_string();
+                a.mark_price = px;
+                a.mid_price = px;
+                a.oracle_price = px;
+                a.tick_size = 0.01;
+                a.lot_step_size = 0.01;
+                a.funding_rate_hourly = funding;
+                a.day_volume_usdc = vol;
+                a
+            };
+        let a1 = mk_asset(&assets[0], 1, "CHOP1", 100.0, -0.00030, 50_000_000.0);
+        // Adverse funding (+0.00020 when Short -> (-1)*(-0.00020) > 0) triggers N6 for non-hedge, bypassed by hedge leg!
+        let a2 = mk_asset(&assets[0], 2, "CHOP2", 100.0, -0.00020, 40_000_000.0);
+        let a3 = mk_asset(&assets[0], 3, "CHOP3", 100.0, 0.0, 30_000_000.0);
+        assets = vec![a1.clone(), a2.clone(), a3.clone()];
+
+        // Build high-ATR 1m bars (~10% range per bar) so standard ATR SL/TP would diverge sharply from 2.6%/2.0%
+        let pre_hour_ts = 1_700_002_500_000i64; // 300s before UTC hour boundary (inside 900s N6 window)
+        let mut high_atr_bars: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        for &aid in &[1i64, 2, 3] {
+            let mut v = Vec::with_capacity(20);
+            for i in 0..20usize {
+                let ts = pre_hour_ts - (19 - i as i64) * 60_000;
+                v.push(OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: aid,
+                    timeframe: "1m".to_string(),
+                    timestamp_ms: ts,
+                    open: 100.0,
+                    high: 105.0,
+                    low: 95.0,
+                    close: 100.0,
+                    volume: 10_000_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                });
+            }
+            high_atr_bars.insert(aid, v);
+        }
+        let point_bars: HashMap<i64, &[OhlcvBar]> = high_atr_bars
+            .iter()
+            .map(|(&id, v)| (id, v.as_slice()))
+            .collect();
+
+        let cfg = BacktestConfig {
+            timeframe: "1m".to_string(),
+            min_entry_interval_sec: 150, // > 60s 1m bar duration!
+            min_position_hold_sec: 900,
+            maker_first_low_urgency_entries: true,
+            maker_only_rest_ttl_ms: 60_000,
+            funding_entry_timing_enabled: true,
+            funding_entry_defer_min_rate_hourly: 0.0001,
+            funding_entry_defer_window_sec: 900,
+            max_alo_chase_ticks: 2,
+            slippage_bps: 0.0,
+            ..BacktestConfig::default()
+        };
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+        let mut state = SimulationState::new(10_000.0);
+        let ledger = risk_engine.evaluate_ledger(10_000.0, &[]);
+
+        let mk_chop_sig = |asset: &ExchangeAsset, w: f64, action: &str| SleeveSignalInput {
+            asset_id: asset.id,
+            symbol: asset.symbol.clone(),
+            coin: asset.coin.clone(),
+            mark_price: asset.mark_price,
+            day_volume_usdc: asset.day_volume_usdc,
+            funding_rate_hourly: asset.funding_rate_hourly,
+            annualized_vol: 0.5,
+            market_beta: 1.0,
+            s1_mom_score: 0.0,
+            s1_carry_score: 0.0,
+            s2_trend_alignment: 0,
+            s2_vol_surge_ratio: 1.0,
+            s3_funding_zscore: 0.0,
+            s3_flush_atr_mult: 0.0,
+            w_s1_carry_mom: 0.0,
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: w / 1.85,
+            raw_combined_weight: w / 1.85,
+            target_weight: w,
+            current_weight: 0.0,
+            delta_weight: w,
+            event_trigger: Some(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
+            rebalance_action: action.to_string(),
+        };
+
+        let cycle_entries = SignalCycleOutput {
+            signals: vec![
+                mk_chop_sig(&a1, 0.20, "OPEN_LONG"),
+                mk_chop_sig(&a2, -0.20, "OPEN_SHORT"),
+                mk_chop_sig(&a3, 0.20, "OPEN_LONG"),
+            ],
+            breadth: aegis_signals::MarketBreadthSnapshot {
+                market_regime_label: "ROTATIONAL_CHOP".to_string(),
+                ..MarketBreadthSnapshot::default()
+            },
+            risk_tier: aegis_core::RiskTier::Extreme,
+            leverage_multiplier: 1.85,
+            s1_gross_weight: 0.0,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.60,
+            total_gross_weight: 0.60,
+            total_net_weight: 0.20,
+        };
+
+        // 1. Place Leg 1 (Long a1), Leg 2 hedge (Short a2), and unpaired Leg 3 (Long a3) in one 1m bar
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle_entries,
+            &ledger,
+            pre_hour_ts,
+            60_000,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+
+        assert!(state.active_positions.contains_key(&1), "Leg 1 must enter");
+        assert!(
+            state.active_positions.contains_key(&2),
+            "Leg 2 hedge must bypass 150s interval_ms and N6 adverse-funding defer on 1m bar"
+        );
+        assert!(
+            !state.active_positions.contains_key(&3),
+            "Unpaired Leg 3 after balanced hedge must be blocked by 150s interval_ms on 1m bar"
+        );
+        assert_eq!(state.entry_interval_blocks, 1);
+        assert_eq!(state.funding_defer_blocks, 0);
+
+        let p1 = &state.active_positions[&1];
+        let p2 = &state.active_positions[&2];
+        let p1_id = p1.id;
+        let p2_id = p2.id;
+        assert!(state.chop_position_pids.contains(&p1_id));
+        assert!(state.chop_position_pids.contains(&p2_id));
+        assert!(
+            state.maker_only_pids.contains(&p1_id),
+            "Leg 1 remains MakerOnly when maker_first_low_urgency_entries=true"
+        );
+        assert!(
+            !state.maker_only_pids.contains(&p2_id),
+            "Leg 2 hedge must be exempt from MakerOnly so it escalates to IOC"
+        );
+        assert!(
+            (p1.take_profit_px - p1.entry_price * 1.020).abs() <= 0.02,
+            "Chop sizing must preserve 2.0% TP despite high ATR, got {}",
+            p1.take_profit_px
+        );
+        assert!(
+            (p1.protective_stop_px - p1.entry_price * 0.974).abs() <= 0.02,
+            "Chop sizing must preserve 2.6% SL despite high ATR, got {}",
+            p1.protective_stop_px
+        );
+
+        // 2. Fill Leg 1 passively; keep Leg 2 resting for max_alo_chase_ticks so Leg 2 escalates to IOC with 2.0%/2.6% TP/SL
+        let fill_bar_1 = OhlcvBar {
+            high: p1.entry_price + 0.01,
+            low: p1.entry_price - 0.01,
+            ..high_atr_bars[&1][19].clone()
+        };
+        let mut cur_bars_fill = HashMap::new();
+        cur_bars_fill.insert(1i64, &fill_bar_1);
+        let opened = fill_working_orders_with_config(
+            std::slice::from_ref(&a1),
+            &point_bars,
+            &cur_bars_fill,
+            pre_hour_ts + 60_000,
+            60_000,
+            cfg.maker_fee_bps,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(opened.contains(&1));
+        assert_eq!(state.active_positions[&1].status, "OPEN");
+        assert!(
+            (state.active_positions[&1].take_profit_px
+                - state.active_positions[&1].entry_price * 1.020)
+                .abs()
+                <= 0.02
+        );
+        assert!(
+            (state.active_positions[&1].protective_stop_px
+                - state.active_positions[&1].entry_price * 0.974)
+                .abs()
+                <= 0.02
+        );
+
+        state.active_positions.get_mut(&2).unwrap().chase_count = 2;
+        let hold_s2 = SignalCycleOutput {
+            signals: vec![mk_chop_sig(&a2, -0.20, "HOLD")],
+            ..cycle_entries.clone()
+        };
+        let cur_ledger = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            std::slice::from_ref(&a2),
+            &point_bars,
+            &hold_s2,
+            &cur_ledger,
+            pre_hour_ts + 60_000,
+            60_000,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.ioc_escalations, 1);
+        let p2_open = &state.active_positions[&2];
+        assert_eq!(p2_open.status, "OPEN");
+        assert!(
+            (p2_open.take_profit_px - p2_open.entry_price * 0.980).abs() <= 0.02,
+            "IOC-escalated chop leg must preserve 2.0% TP, got {}",
+            p2_open.take_profit_px
+        );
+        assert!(
+            (p2_open.protective_stop_px - p2_open.entry_price * 1.026).abs() <= 0.02,
+            "IOC-escalated chop leg must preserve 2.6% SL, got {}",
+            p2_open.protective_stop_px
+        );
+
+        // 3. Early-loser hold bypass must be disabled for chop positions within min_position_hold_sec (900s)
+        let mut stressed_a1 = a1.clone();
+        stressed_a1.mark_price = state.active_positions[&1].entry_price * 0.97;
+        let close_a1 = SignalCycleOutput {
+            signals: vec![mk_chop_sig(&stressed_a1, 0.0, "CLOSE")],
+            ..cycle_entries.clone()
+        };
+        execute_rebalance_actions_with_duration(
+            &[stressed_a1],
+            &point_bars,
+            &close_a1,
+            &cur_ledger,
+            pre_hour_ts + 240_000,
+            60_000,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            state.active_positions.contains_key(&1),
+            "Chop leg must not be early-loser invalidated inside min_position_hold_sec"
+        );
+
+        // 4. Stagnation time-stop after 19h (> 18h): carry-earning a1 (-0.00030) stays OPEN, non-carry a2 (0.0) exits & cleans pid
+        let mut flat_a1 = a1.clone();
+        flat_a1.mark_price = state.active_positions[&1].entry_price;
+        flat_a1.funding_rate_hourly = -0.00030;
+        let mut flat_a2 = a2.clone();
+        flat_a2.mark_price = state.active_positions[&2].entry_price;
+        flat_a2.funding_rate_hourly = 0.0;
+        let stag_bar_1 = OhlcvBar {
+            open: flat_a1.mark_price,
+            high: flat_a1.mark_price + 0.01,
+            low: flat_a1.mark_price - 0.01,
+            close: flat_a1.mark_price,
+            ..high_atr_bars[&1][19].clone()
+        };
+        let stag_bar_2 = OhlcvBar {
+            open: flat_a2.mark_price,
+            high: flat_a2.mark_price + 0.01,
+            low: flat_a2.mark_price - 0.01,
+            close: flat_a2.mark_price,
+            ..high_atr_bars[&2][19].clone()
+        };
+        let mut cur_stag_bars = HashMap::new();
+        cur_stag_bars.insert(1i64, &stag_bar_1);
+        cur_stag_bars.insert(2i64, &stag_bar_2);
+        process_intrabar_stops_and_funding(
+            &[flat_a1, flat_a2],
+            &point_bars,
+            &cur_stag_bars,
+            &HashSet::new(),
+            pre_hour_ts + 60_000 + 19 * 3_600_000,
+            60_000,
+            1.0,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            state.active_positions.contains_key(&1) && state.chop_position_pids.contains(&p1_id),
+            "Carry-earning chop leg must be exempt from 18h stagnation time-stop"
+        );
+        assert!(
+            !state.active_positions.contains_key(&2) && !state.chop_position_pids.contains(&p2_id),
+            "Non-carry chop leg must trigger stagnation time-stop at >=18h and remove pid"
+        );
+        assert_eq!(state.stagnation_stop_count, 1);
+
+        // 5. Working MakerOnly expiry cleans up chop_position_pids
+        let exp_ts = pre_hour_ts + 20 * 3_600_000;
+        let open_a3 = SignalCycleOutput {
+            signals: vec![mk_chop_sig(&a3, 0.20, "OPEN_LONG")],
+            ..cycle_entries.clone()
+        };
+        execute_rebalance_actions_with_duration(
+            std::slice::from_ref(&a3),
+            &point_bars,
+            &open_a3,
+            &risk_engine.evaluate_ledger(
+                state.realized_cash_equity,
+                &state.active_positions_snapshot(),
+            ),
+            exp_ts,
+            60_000,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        let p3_id = state.active_positions[&3].id;
+        assert!(state.chop_position_pids.contains(&p3_id));
+        let hold_a3 = SignalCycleOutput {
+            signals: vec![mk_chop_sig(&a3, 0.20, "HOLD")],
+            ..cycle_entries
+        };
+        execute_rebalance_actions_with_duration(
+            &[a3],
+            &point_bars,
+            &hold_a3,
+            &risk_engine.evaluate_ledger(
+                state.realized_cash_equity,
+                &state.active_positions_snapshot(),
+            ),
+            exp_ts + cfg.maker_only_rest_ttl_ms,
+            60_000,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(!state.active_positions.contains_key(&3));
+        assert!(!state.chop_position_pids.contains(&p3_id));
     }
 }

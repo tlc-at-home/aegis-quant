@@ -25,7 +25,8 @@ use aegis_core::{
     ExchangeAsset, HeldAssetView, OrderSide, PriorityMonitorHealth, Result,
 };
 use aegis_db::DatabaseManager;
-use aegis_risk::{RiskEngine, StopEvaluationInput};
+use aegis_risk::{is_earning_chop_carry, RiskEngine, StopEvaluationInput};
+use aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -619,6 +620,15 @@ impl PriorityMonitor {
                 }
             }
             report.open_holdings_checked = held.len();
+            let chop_pids = if held.is_empty() {
+                HashSet::new()
+            } else {
+                self.db
+                    .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
+                    .unwrap_or_default()
+            };
+            let chop_risk =
+                (!chop_pids.is_empty()).then(|| RiskEngine::new(risk.limits.for_chop_carry_rv()));
             for h in &held {
                 active_open_ids.insert(h.position_id);
                 if let Some(pending) = self.passive_closes.get(h.position_id) {
@@ -713,17 +723,40 @@ impl PriorityMonitor {
                     live_mark,
                     trigger_oracle_fallback_basis_bps,
                 );
-                let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
-                    &self.db,
-                    h.asset_id,
-                    &cfg,
-                    surveillance_ref_px,
-                    risk.limits.protective_stop_default_pct,
-                );
-                let held_duration_ms = ts
+                let is_chop = chop_pids.contains(&h.position_id);
+                let eff_risk = if is_chop {
+                    chop_risk.as_ref().unwrap_or(&risk)
+                } else {
+                    &risk
+                };
+                let atr_opt = if is_chop {
+                    None
+                } else {
+                    crate::engine::resolve_signal_matched_atr_from_db(
+                        &self.db,
+                        h.asset_id,
+                        &cfg,
+                        surveillance_ref_px,
+                        eff_risk.limits.protective_stop_default_pct,
+                    )
+                };
+                let raw_held_duration_ms = ts
                     .saturating_sub(h.opened_at_ms.unwrap_or(h.created_at_ms))
                     .max(0);
-                let eval = risk.evaluate_1s_position_lifecycle(&StopEvaluationInput {
+                let held_duration_ms = if is_chop
+                    && is_earning_chop_carry(
+                        side,
+                        asset_opt
+                            .as_ref()
+                            .map(|a| a.funding_rate_hourly)
+                            .unwrap_or(0.0),
+                        eff_risk.limits.chop_carry_hold_min_rate_hourly,
+                    ) {
+                    None
+                } else {
+                    Some(raw_held_duration_ms)
+                };
+                let eval = eff_risk.evaluate_1s_position_lifecycle(&StopEvaluationInput {
                     side,
                     entry_price: h.entry_price,
                     mark_price: surveillance_ref_px,
@@ -735,7 +768,7 @@ impl PriorityMonitor {
                     atr_opt,
                     tick_size,
                     check_tp: true,
-                    held_duration_ms: Some(held_duration_ms),
+                    held_duration_ms,
                     entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
                 });
 

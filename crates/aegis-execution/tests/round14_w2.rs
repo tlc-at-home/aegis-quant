@@ -705,6 +705,7 @@ fn test_w2_doge_174622_churn_reproduction_hysteresis_cooldown_and_scale_in_spaci
             current_weight: 0.10,
             unrealized_pnl_pct: (0.056641 - merged_pos.entry_price) / merged_pos.entry_price,
             entry_r0_pct: 0.036,
+            ..Default::default()
         },
     );
     // Even if raw target drops to 0.055, allocator holds 0.10 because +89 bps vs avg entry is checked,
@@ -716,6 +717,7 @@ fn test_w2_doge_174622_churn_reproduction_hysteresis_cooldown_and_scale_in_spaci
             current_weight: 0.10,
             unrealized_pnl_pct: (0.056641 - 0.056656) / 0.056656,
             entry_r0_pct: 0.036,
+            ..Default::default()
         },
     );
     let mut s1_map = HashMap::new();
