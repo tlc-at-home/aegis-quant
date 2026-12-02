@@ -468,6 +468,25 @@ pub fn default_v2_system_config_seeds(
         ("s1_carry_mom_budget", "0.45", "float", "Sleeve 1 (Cross-Sectional Carry-Momentum & Beta Hedge) base portfolio weight budget"),
         ("s2_trend_breakout_budget", "0.40", "float", "Sleeve 2 (Breadth-Confirmed Multi-Speed Trend & Live 3s Breakout) base portfolio weight budget"),
         ("s3_event_reversion_budget", "0.10", "float", "Sleeve 3 (Live Capitulation Flush & Funding Dislocation) base portfolio weight budget"),
+        ("enable_chop_carry_rv", "true", "bool", "Enable RotationalChop regime detection and Sleeve 3 market-neutral EMA24 dispersion + carry pairs"),
+        ("chop_er_enter_threshold", "0.34", "float", "Universe 12h Kaufman Efficiency Ratio threshold at or below which RotationalChop activates"),
+        ("chop_er_exit_threshold", "0.42", "float", "Universe 12h Kaufman Efficiency Ratio threshold above which RotationalChop exits (hysteresis)"),
+        ("chop_coin_er24_max", "0.34", "float", "Maximum per-coin 24h Efficiency Ratio allowed for new CHOP_CARRY_RV_PAIR legs"),
+        ("chop_carry_rv_budget", "0.80", "float", "Maximum post-leverage gross portfolio weight budget across CHOP_CARRY_RV_PAIR legs"),
+        ("chop_leg_weight", "0.20", "float", "Target post-leverage portfolio weight magnitude per leg in CHOP_CARRY_RV_PAIR"),
+        ("chop_disp_weight", "0.85", "float", "Weight on demeaned 24h EMA ATR-dispersion term in CHOP_CARRY_RV_PAIR alpha"),
+        ("chop_carry_bonus_mult", "2.20", "float", "Multiplier on tanh(-demeaned_funding / 0.00025) carry bonus in CHOP_CARRY_RV_PAIR alpha"),
+        ("chop_min_leg_score", "0.90", "float", "Minimum single-leg directional alpha score required for CHOP_CARRY_RV_PAIR selection"),
+        ("chop_min_pair_score", "2.10", "float", "Minimum combined (alpha_long - alpha_short) spread required to open a matched CHOP_CARRY_RV_PAIR"),
+        ("chop_max_pairs", "2", "int", "Maximum simultaneous matched Long/Short pairs in RotationalChop (1-6)"),
+        ("chop_tp_pct", "0.020", "float", "Fixed fractional take-profit distance for CHOP_CARRY_RV_PAIR legs (2.0% default)"),
+        ("chop_sl_pct", "0.026", "float", "Fixed fractional protective stop-loss distance for CHOP_CARRY_RV_PAIR legs (2.6% default)"),
+        ("chop_max_adverse_funding_hourly", "0.00025", "float", "Maximum adverse hourly funding rate tolerated on a CHOP_CARRY_RV_PAIR leg (2.5 bps/hr)"),
+        ("chop_mainnet_max_abs_funding_hourly", "0.00060", "float", "Mainnet distress filter: max absolute hourly funding rate allowed on LIVE chop pair candidates (6.0 bps/hr)"),
+        ("chop_mainnet_min_oi_usdc", "15000000.0", "float", "Minimum open interest in USDC required for LIVE Mainnet Tier-1 chop pair candidates ($15M)"),
+        ("chop_testnet_min_oi_usdc", "50000.0", "float", "Minimum open interest in USDC required for TESTNET/PAPER chop pair candidates ($50k)"),
+        ("chop_min_max_leverage", "10.0", "float", "Minimum exchange max_leverage required for Tier-1 chop pair candidates (10x)"),
+        ("chop_max_hold_hours", "18.0", "float", "Maximum hold hours before recycling non-carry-earning CHOP_CARRY_RV_PAIR legs"),
         ("enable_breadth_regime_gate", "true", "bool", "Gate counter-regime short/long entries when market breadth signals strong expansion/contraction"),
         ("breadth_bull_block_shorts_threshold", "0.68", "float", "Bullish breadth threshold above which counter-regime short entries are blocked"),
         ("breadth_bear_block_longs_threshold", "0.32", "float", "Bearish breadth threshold below which counter-regime long entries are blocked"),
@@ -687,7 +706,8 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "enable_regime_budget_multipliers"
         | "suppress_direct_flips"
         | "maker_first_low_urgency_entries"
-        | "funding_entry_timing_enabled" => {
+        | "funding_entry_timing_enabled"
+        | "enable_chop_carry_rv" => {
             parse_bool_strict(clean_key, clean_val)?;
         }
         "signal_timeframe" => {
@@ -827,6 +847,54 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         }
         "s1_carry_mom_budget" | "s2_trend_breakout_budget" | "s3_event_reversion_budget" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 1.50)?;
+        }
+        "chop_er_enter_threshold" => {
+            parse_f64_bounded(clean_key, clean_val, 0.05, 0.95)?;
+        }
+        "chop_er_exit_threshold" | "chop_coin_er24_max" => {
+            parse_f64_bounded(clean_key, clean_val, 0.05, 1.00)?;
+        }
+        "chop_carry_rv_budget" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 2.50)?;
+        }
+        "chop_leg_weight" => {
+            parse_f64_bounded(clean_key, clean_val, 0.01, 0.50)?;
+        }
+        "chop_disp_weight" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 5.0)?;
+        }
+        "chop_carry_bonus_mult" | "chop_min_leg_score" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 10.0)?;
+        }
+        "chop_min_pair_score" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 20.0)?;
+        }
+        "chop_max_pairs" => {
+            parse_i64_bounded(clean_key, clean_val, 1, 6)?;
+        }
+        "chop_tp_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.004, 0.10)?;
+        }
+        "chop_sl_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.006, 0.15)?;
+        }
+        "chop_max_adverse_funding_hourly" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.01)?;
+        }
+        "chop_mainnet_max_abs_funding_hourly" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.05)?;
+        }
+        "chop_mainnet_min_oi_usdc" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1_000_000_000.0)?;
+        }
+        "chop_testnet_min_oi_usdc" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 100_000_000.0)?;
+        }
+        "chop_min_max_leverage" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 100.0)?;
+        }
+        "chop_max_hold_hours" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 72.0)?;
         }
         "protective_stop_atr_mult" => {
             parse_f64_bounded(clean_key, clean_val, 0.5, 15.0)?;
@@ -1131,6 +1199,25 @@ mod tests {
         assert_eq!(find("signal_exit_min_net_profit_pct"), Some("0.0025"));
         assert_eq!(find("max_entry_spread_bps"), Some("10.0"));
         assert_eq!(find("s3_event_reversion_budget"), Some("0.10"));
+        assert_eq!(find("enable_chop_carry_rv"), Some("true"));
+        assert_eq!(find("chop_er_enter_threshold"), Some("0.34"));
+        assert_eq!(find("chop_er_exit_threshold"), Some("0.42"));
+        assert_eq!(find("chop_coin_er24_max"), Some("0.34"));
+        assert_eq!(find("chop_carry_rv_budget"), Some("0.80"));
+        assert_eq!(find("chop_leg_weight"), Some("0.20"));
+        assert_eq!(find("chop_disp_weight"), Some("0.85"));
+        assert_eq!(find("chop_carry_bonus_mult"), Some("2.20"));
+        assert_eq!(find("chop_min_leg_score"), Some("0.90"));
+        assert_eq!(find("chop_min_pair_score"), Some("2.10"));
+        assert_eq!(find("chop_max_pairs"), Some("2"));
+        assert_eq!(find("chop_tp_pct"), Some("0.020"));
+        assert_eq!(find("chop_sl_pct"), Some("0.026"));
+        assert_eq!(find("chop_max_adverse_funding_hourly"), Some("0.00025"));
+        assert_eq!(find("chop_mainnet_max_abs_funding_hourly"), Some("0.00060"));
+        assert_eq!(find("chop_mainnet_min_oi_usdc"), Some("15000000.0"));
+        assert_eq!(find("chop_testnet_min_oi_usdc"), Some("50000.0"));
+        assert_eq!(find("chop_min_max_leverage"), Some("10.0"));
+        assert_eq!(find("chop_max_hold_hours"), Some("18.0"));
         assert_eq!(find("max_alo_chase_ticks"), Some("3"));
         assert_eq!(find("alo_chase_threshold_bps"), Some("8.0"));
 
@@ -1388,6 +1475,80 @@ mod tests {
             validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.051")
                 .is_err()
         );
+
+        // RotationalChop & Sleeve 3 CHOP_CARRY_RV_PAIR config keys
+        assert!(validate_core_config_key_value("enable_chop_carry_rv", "true").is_ok());
+        assert!(validate_core_config_key_value("enable_chop_carry_rv", "false").is_ok());
+        assert!(validate_core_config_key_value("enable_chop_carry_rv", "maybe").is_err());
+
+        assert!(validate_core_config_key_value("chop_max_pairs", "1").is_ok());
+        assert!(validate_core_config_key_value("chop_max_pairs", "6").is_ok());
+        assert!(validate_core_config_key_value("chop_max_pairs", "0").is_err());
+        assert!(validate_core_config_key_value("chop_max_pairs", "7").is_err());
+
+        assert!(validate_core_config_key_value("chop_er_enter_threshold", "0.34").is_ok());
+        assert!(validate_core_config_key_value("chop_er_enter_threshold", "0.04").is_err());
+        assert!(validate_core_config_key_value("chop_er_enter_threshold", "0.96").is_err());
+        assert!(validate_core_config_key_value("chop_er_enter_threshold", "NaN").is_err());
+
+        assert!(validate_core_config_key_value("chop_er_exit_threshold", "0.42").is_ok());
+        assert!(validate_core_config_key_value("chop_er_exit_threshold", "1.01").is_err());
+        assert!(validate_core_config_key_value("chop_coin_er24_max", "0.34").is_ok());
+        assert!(validate_core_config_key_value("chop_coin_er24_max", "0.04").is_err());
+        assert!(validate_core_config_key_value("chop_coin_er24_max", "1.01").is_err());
+
+        assert!(validate_core_config_key_value("chop_carry_rv_budget", "0.80").is_ok());
+        assert!(validate_core_config_key_value("chop_carry_rv_budget", "-0.01").is_err());
+        assert!(validate_core_config_key_value("chop_carry_rv_budget", "2.51").is_err());
+        assert!(validate_core_config_key_value("chop_leg_weight", "0.20").is_ok());
+        assert!(validate_core_config_key_value("chop_leg_weight", "0.005").is_err());
+        assert!(validate_core_config_key_value("chop_leg_weight", "0.51").is_err());
+        assert!(validate_core_config_key_value("chop_disp_weight", "0.85").is_ok());
+        assert!(validate_core_config_key_value("chop_disp_weight", "5.1").is_err());
+        assert!(validate_core_config_key_value("chop_carry_bonus_mult", "2.20").is_ok());
+        assert!(validate_core_config_key_value("chop_carry_bonus_mult", "10.1").is_err());
+        assert!(validate_core_config_key_value("chop_min_leg_score", "0.90").is_ok());
+        assert!(validate_core_config_key_value("chop_min_leg_score", "10.1").is_err());
+        assert!(validate_core_config_key_value("chop_min_pair_score", "2.10").is_ok());
+        assert!(validate_core_config_key_value("chop_min_pair_score", "20.1").is_err());
+
+        assert!(validate_core_config_key_value("chop_tp_pct", "0.004").is_ok());
+        assert!(validate_core_config_key_value("chop_tp_pct", "0.10").is_ok());
+        assert!(validate_core_config_key_value("chop_tp_pct", "0.0039").is_err());
+        assert!(validate_core_config_key_value("chop_tp_pct", "0.101").is_err());
+
+        assert!(validate_core_config_key_value("chop_sl_pct", "0.006").is_ok());
+        assert!(validate_core_config_key_value("chop_sl_pct", "0.15").is_ok());
+        assert!(validate_core_config_key_value("chop_sl_pct", "0.0059").is_err());
+        assert!(validate_core_config_key_value("chop_sl_pct", "0.151").is_err());
+
+        assert!(
+            validate_core_config_key_value("chop_max_adverse_funding_hourly", "0.00025").is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("chop_max_adverse_funding_hourly", "0.011").is_err()
+        );
+        assert!(
+            validate_core_config_key_value("chop_mainnet_max_abs_funding_hourly", "0.00060")
+                .is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("chop_mainnet_max_abs_funding_hourly", "0.051").is_err()
+        );
+
+        assert!(validate_core_config_key_value("chop_mainnet_min_oi_usdc", "15000000.0").is_ok());
+        assert!(validate_core_config_key_value("chop_mainnet_min_oi_usdc", "-1.0").is_err());
+        assert!(validate_core_config_key_value("chop_testnet_min_oi_usdc", "50000.0").is_ok());
+        assert!(validate_core_config_key_value("chop_testnet_min_oi_usdc", "-1.0").is_err());
+
+        assert!(validate_core_config_key_value("chop_min_max_leverage", "10.0").is_ok());
+        assert!(validate_core_config_key_value("chop_min_max_leverage", "0.9").is_err());
+        assert!(validate_core_config_key_value("chop_min_max_leverage", "101.0").is_err());
+
+        assert!(validate_core_config_key_value("chop_max_hold_hours", "1.0").is_ok());
+        assert!(validate_core_config_key_value("chop_max_hold_hours", "72.0").is_ok());
+        assert!(validate_core_config_key_value("chop_max_hold_hours", "0.9").is_err());
+        assert!(validate_core_config_key_value("chop_max_hold_hours", "72.1").is_err());
     }
 
     #[test]

@@ -67,6 +67,28 @@ pub fn compute_atr_from_bars(
     )
 }
 
+#[inline]
+fn resolve_fixed_fractional_distance(
+    ref_px: f64,
+    default_pct: f64,
+    fallback_pct: f64,
+    max_pct: f64,
+    min_tick_dist: f64,
+) -> f64 {
+    let pct = if default_pct.is_finite() && default_pct > 0.0 {
+        default_pct
+    } else {
+        fallback_pct
+    };
+    let fixed_dist = ref_px * pct;
+    let capped_dist = if max_pct.is_finite() && max_pct > 0.0 {
+        fixed_dist.min(ref_px * max_pct)
+    } else {
+        fixed_dist
+    };
+    capped_dist.max(min_tick_dist)
+}
+
 /// Computes the effective stop distance in price units given `entry_price`, optional `atr_value`, and `RiskLimitsConfig`.
 pub fn resolve_stop_distance(
     reference_price: f64,
@@ -80,6 +102,15 @@ pub fn resolve_stop_distance(
         1.0
     };
     let step = tick_step(tick_size);
+    if limits.allow_sub_1r_tp {
+        return resolve_fixed_fractional_distance(
+            ref_px,
+            limits.protective_stop_default_pct,
+            limits.chop_sl_pct,
+            limits.max_protective_stop_pct,
+            step * 2.0,
+        );
+    }
     let min_stop_dist = (ref_px * 0.008).max(step * 2.0);
     let raw_dist = match atr_opt.filter(|v| v.is_finite() && *v > 0.0) {
         Some(atr) => atr * limits.protective_stop_atr_mult,
@@ -107,6 +138,15 @@ pub fn resolve_take_profit_distance(
         1.0
     };
     let step = tick_step(tick_size);
+    if limits.allow_sub_1r_tp {
+        return resolve_fixed_fractional_distance(
+            ref_px,
+            limits.take_profit_default_pct,
+            limits.chop_tp_pct,
+            limits.max_take_profit_pct,
+            step * 4.0,
+        );
+    }
     let min_tp_dist = (ref_px * 0.012).max(step * 4.0);
     let stop_dist = resolve_stop_distance(ref_px, atr_opt, tick_size, limits);
     let stop_floor = stop_dist * 1.25;
@@ -1569,5 +1609,67 @@ mod tests {
             &capped_limits,
         );
         assert!(pullback_safe.new_protective_stop_px <= 100.55 - 0.375 + 1e-9);
+    }
+
+    #[test]
+    fn test_chop_carry_rv_fixed_sub_1r_tp_and_sl() {
+        let base = RiskLimitsConfig::default();
+        // Default limits preserve 1.25 * stop_dist floor when allow_sub_1r_tp == false
+        let default_sub_test = RiskLimitsConfig {
+            take_profit_default_pct: 0.020,
+            protective_stop_default_pct: 0.026,
+            allow_sub_1r_tp: false,
+            ..base.clone()
+        };
+        let default_sl = resolve_stop_distance(100.0, None, 0.01, &default_sub_test);
+        let default_tp = resolve_take_profit_distance(100.0, None, 0.01, &default_sub_test);
+        assert!((default_sl - 2.60).abs() < 1e-9, "got {default_sl}");
+        assert!(
+            (default_tp - 2.60 * 1.25).abs() < 1e-9,
+            "expected 1.25 * stop_dist (3.25), got {default_tp}"
+        );
+
+        // for_chop_carry_rv() honors exact 2.0% TP (0.77R) and 2.6% SL (1.0R) for atr_opt=None and Some(atr)
+        let chop_limits = base.for_chop_carry_rv();
+        assert!(chop_limits.allow_sub_1r_tp);
+        assert!((chop_limits.stagnation_time_stop_hours - 18.0).abs() < 1e-9);
+
+        for atr_opt in [None, Some(0.5), Some(5.0)] {
+            let sl_dist = resolve_stop_distance(100.0, atr_opt, 0.01, &chop_limits);
+            let tp_dist = resolve_take_profit_distance(100.0, atr_opt, 0.01, &chop_limits);
+            assert!(
+                (sl_dist - 2.60).abs() < 1e-9,
+                "expected 2.6% SL for atr={atr_opt:?}, got {sl_dist}"
+            );
+            assert!(
+                (tp_dist - 2.00).abs() < 1e-9,
+                "expected 2.0% TP for atr={atr_opt:?}, got {tp_dist}"
+            );
+        }
+
+        assert!(
+            (compute_initial_protective_stop(OrderSide::Long, 100.0, None, 0.01, &chop_limits)
+                - 97.40)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (compute_initial_take_profit(OrderSide::Long, 100.0, None, 0.01, &chop_limits)
+                - 102.00)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (compute_initial_protective_stop(OrderSide::Short, 100.0, None, 0.01, &chop_limits)
+                - 102.60)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (compute_initial_take_profit(OrderSide::Short, 100.0, None, 0.01, &chop_limits)
+                - 98.00)
+                .abs()
+                < 1e-9
+        );
     }
 }
