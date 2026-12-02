@@ -36,6 +36,12 @@ const PRIORITY_CONFIG_KEYS = [
   'max_alo_chase_ticks',
   'alo_chase_threshold_bps',
   's3_event_reversion_budget',
+  'enable_chop_carry_rv',
+  'chop_er_enter_threshold',
+  'chop_coin_er24_max',
+  'chop_carry_rv_budget',
+  'chop_tp_pct',
+  'chop_sl_pct',
   'risk_capital_cap_usdc',
   'max_daily_drawdown_pct',
   'min_equity_halt_usdc',
@@ -59,6 +65,9 @@ export function classifyConfigKeyCategory(key) {
     k === 'live_vault_info_json'
   ) {
     return 'wallet';
+  }
+  if (k === 'enable_chop_carry_rv' || k.startsWith('chop_')) {
+    return 'sleeves';
   }
   if (
     k === 'max_open_positions' ||
