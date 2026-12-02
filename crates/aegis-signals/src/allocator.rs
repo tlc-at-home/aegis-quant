@@ -7,6 +7,7 @@
 
 use crate::breadth::{MarketRegime, RegimeGateConfig, RegimeGateState};
 use crate::carry_momentum::CarryMomentumMetrics;
+use crate::chop_carry_rv::{ChopCarryRvConfig, TRIGGER_CHOP_CARRY_RV_PAIR};
 use crate::event_reversion::EventReversionMetrics;
 use crate::features::ExitConfirmState;
 use crate::liquidity::{compute_one_tick_bps, MAX_ONE_TICK_BPS, MIN_FALLBACK_DAY_VOLUME_USDC};
@@ -147,6 +148,12 @@ pub struct HeldPositionContext {
     /// Initial stop-loss distance as a fraction of entry price (`entry_r0 / entry_price`), 0.0 when unknown.
     #[serde(default)]
     pub entry_r0_pct: f64,
+    /// Epoch milliseconds when position opened (`0` when unknown).
+    #[serde(default)]
+    pub opened_at_ms: i64,
+    /// `true` when position originated from `CHOP_CARRY_RV_PAIR` (`RotationalChop` Sleeve 3 RV).
+    #[serde(default)]
+    pub is_chop_pair: bool,
 }
 
 /// Parameter bundle for 2-arg [`apply_held_exit_hysteresis`] (`R14-L21`).
@@ -160,6 +167,7 @@ struct HeldHysteresisInput {
     has_signal_eval: bool,
     is_downward_flush: bool,
     counter_regime_held: bool,
+    is_chop_leg: bool,
     s1_mom_score: f64,
     s1_carry_score: f64,
     s2_trend_alignment: i32,
@@ -207,6 +215,8 @@ pub struct AllocatorConfig {
     pub max_net_exposure_ratio_of_gross: f64,
     #[serde(default)]
     pub hysteresis: HysteresisConfig,
+    #[serde(default)]
+    pub chop_carry_rv: ChopCarryRvConfig,
 }
 
 fn default_true() -> bool {
@@ -270,6 +280,7 @@ impl Default for AllocatorConfig {
             suppress_direct_flips: false,
             max_net_exposure_ratio_of_gross: 1.0,
             hysteresis: HysteresisConfig::default(),
+            chop_carry_rv: ChopCarryRvConfig::default(),
         }
     }
 }
@@ -339,6 +350,7 @@ impl AllocatorConfig {
                     .get_f64("reduce_min_net_edge_bps", 8.0)
                     .clamp(0.0, 500.0),
             },
+            chop_carry_rv: ChopCarryRvConfig::from_config_map(cfg),
         }
     }
 
@@ -360,6 +372,9 @@ impl AllocatorConfig {
             chop_long_weight_mult: self.chop_long_weight_mult,
             chop_short_weight_mult: self.chop_short_weight_mult,
             neutral_long_weight_mult: self.neutral_long_weight_mult,
+            enable_chop_carry_rv: self.chop_carry_rv.enable_chop_carry_rv,
+            chop_er_enter_threshold: self.chop_carry_rv.chop_er_enter_threshold,
+            chop_er_exit_threshold: self.chop_carry_rv.chop_er_exit_threshold,
         }
     }
 }
@@ -553,10 +568,13 @@ fn apply_held_exit_hysteresis(
         cfg.early_loser_r0_mult,
         cfg.early_loser_max_loss_pct,
     );
-    let is_loser = cfg.early_loser_invalidation_enabled
+    let is_loser = !input.is_chop_leg
+        && cfg.early_loser_invalidation_enabled
         && input.unrealized_pnl_pct.is_finite()
         && input.unrealized_pnl_pct <= loser_thresh;
-    let is_winner = cfg.early_loser_invalidation_enabled
+    let chop_exit_flat = input.is_chop_leg && input.w_s3.abs() <= 1e-6;
+    let is_winner = !chop_exit_flat
+        && cfg.early_loser_invalidation_enabled
         && input.unrealized_pnl_pct.is_finite()
         && input.unrealized_pnl_pct >= 0.005;
 
@@ -613,12 +631,13 @@ fn apply_held_exit_hysteresis(
             return (input.unblocked_scaled_weight, false, base_emergency);
         }
 
-        let has_mild_long_support = input.raw_combined_weight > 0.0
-            || (input.s1_mom_score > 0.01 && s1_composite > 0.0)
-            || s1_composite > sup_thresh
-            || input.s2_trend_alignment > 0
-            || input.s3_flush_atr_mult <= -0.5
-            || input.s3_funding_zscore <= -0.8;
+        let has_mild_long_support = !chop_exit_flat
+            && (input.raw_combined_weight > 0.0
+                || (input.s1_mom_score > 0.01 && s1_composite > 0.0)
+                || s1_composite > sup_thresh
+                || input.s2_trend_alignment > 0
+                || input.s3_flush_atr_mult <= -0.5
+                || input.s3_funding_zscore <= -0.8);
 
         if has_mild_long_support {
             (input.cur_w, true, base_emergency)
@@ -667,16 +686,17 @@ fn apply_held_exit_hysteresis(
             return (input.unblocked_scaled_weight, false, base_emergency);
         }
 
-        let has_mild_short_support = input.raw_combined_weight < 0.0
-            || (input.s1_mom_score < -0.01 && s1_composite < 0.0)
-            || s1_composite < -sup_thresh
-            || input.s2_trend_alignment < 0
-            || input.s3_flush_atr_mult >= 0.5
-            || input.s3_funding_zscore >= 0.8
-            || (input.s3_flush_atr_mult > -2.0
-                && input.s3_flush_atr_mult < -0.1
-                && input.s1_mom_score <= 0.0
-                && input.s2_trend_alignment <= 0);
+        let has_mild_short_support = !chop_exit_flat
+            && (input.raw_combined_weight < 0.0
+                || (input.s1_mom_score < -0.01 && s1_composite < 0.0)
+                || s1_composite < -sup_thresh
+                || input.s2_trend_alignment < 0
+                || input.s3_flush_atr_mult >= 0.5
+                || input.s3_funding_zscore >= 0.8
+                || (input.s3_flush_atr_mult > -2.0
+                    && input.s3_flush_atr_mult < -0.1
+                    && input.s1_mom_score <= 0.0
+                    && input.s2_trend_alignment <= 0));
 
         if has_mild_short_support {
             (input.cur_w, true, base_emergency)
@@ -855,6 +875,11 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
             w_s2
         };
 
+        let s3_event_trigger = if quality_ok {
+            s3.and_then(|x| x.event_trigger.as_deref())
+        } else {
+            None
+        };
         let event_trigger = if quality_ok {
             s3.and_then(|x| x.event_trigger.clone())
                 .or_else(|| s2.and_then(|x| x.event_trigger.clone()))
@@ -863,13 +888,15 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
         };
 
         let ctx = held_contexts.get(&asset.id).copied().unwrap_or_default();
+        let is_chop_leg = ctx.is_chop_pair || s3_event_trigger == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
         let cur_w = round_dp(ctx.current_weight, 4);
         let loser_thresh = effective_early_loser_threshold(
             ctx.entry_r0_pct,
             cfg.hysteresis.early_loser_r0_mult,
             cfg.hysteresis.early_loser_max_loss_pct,
         );
-        let is_loser = cfg.hysteresis.early_loser_invalidation_enabled
+        let is_loser = !is_chop_leg
+            && cfg.hysteresis.early_loser_invalidation_enabled
             && ctx.unrealized_pnl_pct.is_finite()
             && ctx.unrealized_pnl_pct <= loser_thresh;
 
@@ -963,6 +990,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
             has_signal_eval: s1.is_some() || s2.is_some() || s3.is_some(),
             is_downward_flush,
             counter_regime_held,
+            is_chop_leg,
             s1_mom_score,
             s1_carry_score,
             s2_trend_alignment,
@@ -2554,6 +2582,7 @@ mod tests {
                 current_weight: 0.15,
                 unrealized_pnl_pct: -0.0055,
                 entry_r0_pct: 0.07,
+                ..Default::default()
             },
         );
         let out_noise = allocate_multi_sleeve_weights_with_context(
@@ -2575,6 +2604,7 @@ mod tests {
                 current_weight: 0.15,
                 unrealized_pnl_pct: -0.010, // <= -0.009 cap -> invalidated early loser!
                 entry_r0_pct: 0.07,
+                ..Default::default()
             },
         );
         let out_loss = allocate_multi_sleeve_weights_with_context(
@@ -2797,6 +2827,7 @@ mod tests {
                 current_weight: 0.20,
                 unrealized_pnl_pct: -0.000265,
                 entry_r0_pct: 0.04,
+                ..Default::default()
             },
         );
         let out_sub = allocate_multi_sleeve_weights_with_context(
@@ -2820,6 +2851,7 @@ mod tests {
                 current_weight: 0.20,
                 unrealized_pnl_pct: 0.0020,
                 entry_r0_pct: 0.04,
+                ..Default::default()
             },
         );
         let out_prof = allocate_multi_sleeve_weights_with_context(
@@ -2847,6 +2879,7 @@ mod tests {
                 current_weight: 0.22,
                 unrealized_pnl_pct: 0.0,
                 entry_r0_pct: 0.04,
+                ..Default::default()
             },
         );
         let out_capped = allocate_multi_sleeve_weights_with_context(
@@ -2887,6 +2920,7 @@ mod tests {
                 current_weight: 0.14,
                 unrealized_pnl_pct: -0.015,
                 entry_r0_pct: 0.055,
+                ..Default::default()
             },
         );
         held.insert(
@@ -2895,6 +2929,7 @@ mod tests {
                 current_weight: -0.14,
                 unrealized_pnl_pct: -0.015,
                 entry_r0_pct: 0.055,
+                ..Default::default()
             },
         );
 
@@ -3155,6 +3190,7 @@ mod tests {
                 current_weight: 0.0925,
                 unrealized_pnl_pct: 0.002,
                 entry_r0_pct: 0.05,
+                ..Default::default()
             },
         );
 
@@ -3216,5 +3252,184 @@ mod tests {
         let b_blend_l = bull_out.iter().find(|s| s.asset_id == 2).unwrap();
         assert!((b_solo_l.target_weight - 0.1850).abs() < 2e-4);
         assert!((b_blend_l.target_weight - 0.1850).abs() < 2e-4);
+    }
+
+    #[test]
+    fn test_chop_pair_hysteresis_bypasses_early_loser_and_mild_support_when_zero() {
+        let cfg = AllocatorConfig::default();
+        let a_long = test_asset(1, 20_000_000.0);
+        let a_short = test_asset(2, 20_000_000.0);
+        let assets = vec![a_long.clone(), a_short.clone()];
+
+        // Both legs look terrible on S1/S2 momentum and are underwater at -1.2% (inside 2.6% chop SL)
+        let mut s1 = HashMap::new();
+        s1.insert(
+            1,
+            CarryMomentumMetrics {
+                asset_id: 1,
+                symbol: a_long.symbol.clone(),
+                annualized_vol: 0.5,
+                market_beta: 1.0,
+                s1_mom_score: -0.30,
+                s1_carry_score: 0.25,
+                w_s1_carry_mom: 0.0,
+                passes_quality: true,
+            },
+        );
+        s1.insert(
+            2,
+            CarryMomentumMetrics {
+                asset_id: 2,
+                symbol: a_short.symbol.clone(),
+                annualized_vol: 0.5,
+                market_beta: 1.0,
+                s1_mom_score: 0.30,
+                s1_carry_score: -0.25,
+                w_s1_carry_mom: 0.0,
+                passes_quality: true,
+            },
+        );
+        let mut s2 = HashMap::new();
+        s2.insert(
+            1,
+            TrendBreakoutMetrics {
+                asset_id: 1,
+                symbol: a_long.symbol.clone(),
+                s2_trend_alignment: -1,
+                s2_vol_surge_ratio: 1.0,
+                w_s2_trend_breakout: 0.0,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        );
+        s2.insert(
+            2,
+            TrendBreakoutMetrics {
+                asset_id: 2,
+                symbol: a_short.symbol.clone(),
+                s2_trend_alignment: 1,
+                s2_vol_surge_ratio: 1.0,
+                w_s2_trend_breakout: 0.0,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        );
+
+        // 1. Active chop legs retained with w_s3 != 0 -> MUST NOT early-loser close on negative S1/S2
+        let mut s3_active = HashMap::new();
+        s3_active.insert(
+            1,
+            EventReversionMetrics {
+                asset_id: 1,
+                symbol: a_long.symbol.clone(),
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: 0.0,
+                w_s3_event_reversion: 0.20 / 1.85,
+                event_trigger: Some(TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
+                passes_quality: true,
+            },
+        );
+        s3_active.insert(
+            2,
+            EventReversionMetrics {
+                asset_id: 2,
+                symbol: a_short.symbol.clone(),
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: 0.0,
+                w_s3_event_reversion: -0.20 / 1.85,
+                event_trigger: Some(TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
+                passes_quality: true,
+            },
+        );
+        let mut held = HashMap::new();
+        held.insert(
+            1,
+            HeldPositionContext {
+                current_weight: 0.20,
+                unrealized_pnl_pct: -0.012,
+                entry_r0_pct: 0.026,
+                opened_at_ms: 1_700_000_000_000,
+                is_chop_pair: true,
+            },
+        );
+        held.insert(
+            2,
+            HeldPositionContext {
+                current_weight: -0.20,
+                unrealized_pnl_pct: -0.012,
+                entry_r0_pct: 0.026,
+                opened_at_ms: 1_700_000_000_000,
+                is_chop_pair: true,
+            },
+        );
+        let chop_gate = RegimeGateState {
+            regime: MarketRegime::RotationalChop,
+            regime_label: "ROTATIONAL_CHOP".to_string(),
+            eligible_coin_count: 4,
+            ..RegimeGateState::default()
+        };
+        let retained_out = allocate_multi_sleeve_weights_with_context(
+            &assets,
+            &s1,
+            &s2,
+            &s3_active,
+            &held,
+            &[],
+            &chop_gate,
+            &cfg,
+        );
+        assert_eq!(retained_out[0].rebalance_action, ACTION_HOLD);
+        assert_eq!(retained_out[1].rebalance_action, ACTION_HOLD);
+
+        // 2. When w_s3 == 0.0 for held chop legs, mild S1/S2/S3 support MUST NOT trap them in HOLD
+        s1.get_mut(&1).unwrap().s1_mom_score = 0.04;
+        s1.get_mut(&1).unwrap().s1_carry_score = 0.25;
+        s2.get_mut(&1).unwrap().s2_trend_alignment = 1;
+        s1.get_mut(&2).unwrap().s1_mom_score = -0.04;
+        s1.get_mut(&2).unwrap().s1_carry_score = -0.25;
+        s2.get_mut(&2).unwrap().s2_trend_alignment = -1;
+        let s3_zero = HashMap::from([
+            (
+                1,
+                EventReversionMetrics {
+                    asset_id: 1,
+                    symbol: a_long.symbol.clone(),
+                    s3_funding_zscore: -1.5,
+                    s3_flush_atr_mult: -0.8,
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            ),
+            (
+                2,
+                EventReversionMetrics {
+                    asset_id: 2,
+                    symbol: a_short.symbol.clone(),
+                    s3_funding_zscore: 1.5,
+                    s3_flush_atr_mult: 0.8,
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        // Even with neutral or positive PnL, chop leg with w_s3 == 0.0 must emit ACTION_CLOSE
+        held.get_mut(&1).unwrap().unrealized_pnl_pct = 0.0;
+        held.get_mut(&2).unwrap().unrealized_pnl_pct = 0.008;
+        let close_out = allocate_multi_sleeve_weights_with_context(
+            &assets,
+            &s1,
+            &s2,
+            &s3_zero,
+            &held,
+            &[],
+            &chop_gate,
+            &cfg,
+        );
+        for sig in &close_out {
+            assert_eq!(sig.rebalance_action, ACTION_CLOSE);
+            assert_eq!(sig.target_weight, 0.0);
+        }
     }
 }
