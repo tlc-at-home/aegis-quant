@@ -5019,3 +5019,157 @@ fn test_v21_sync_open_position_clamps_stale_opened_at_ms_and_closed_dedup_preser
         .iter()
         .any(|a| a.position_id == adopted_pid && a.reason == "DUP_CLOSED_AUDIT_TRAIL"));
 }
+
+#[test]
+fn test_chop_carry_rv_entry_reason_and_active_position_id_queries() {
+    let db = DatabaseManager::new_isolated_test(None).expect("isolated test DB");
+    let sol_id = seed_test_asset(&db, "SOL", 5, 100.0);
+    let eth_id = seed_test_asset(&db, "ETH", 1, 2000.0);
+    let btc_id = seed_test_asset(&db, "BTC", 0, 60000.0);
+    let avax_id = seed_test_asset(&db, "AVAX", 6, 30.0);
+
+    // 1. Active WORKING chop leg
+    let working_chop_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: sol_id,
+            client_order_id: "v2-chop-sol-1".to_string(),
+            side: OrderSide::Long,
+            limit_price: 100.0,
+            requested_quantity: 5.0,
+            reserved_margin_usdc: 250.0,
+            portfolio_weight: 0.20,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.20,
+            protective_stop_px: 97.4,
+            take_profit_px: Some(102.0),
+            exchange_order_id: Some("hl-chop-sol-1".to_string()),
+            reason: "CHOP_CARRY_RV_PAIR".to_string(),
+        })
+        .unwrap();
+
+    // 2. Active OPEN chop leg
+    let open_chop_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: eth_id,
+            client_order_id: "v2-chop-eth-1".to_string(),
+            side: OrderSide::Short,
+            limit_price: 2000.0,
+            requested_quantity: 0.25,
+            reserved_margin_usdc: 250.0,
+            portfolio_weight: -0.20,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: -0.20,
+            protective_stop_px: 2052.0,
+            take_profit_px: Some(1960.0),
+            exchange_order_id: Some("hl-chop-eth-1".to_string()),
+            reason: "CHOP_CARRY_RV_PAIR".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(
+        open_chop_pid,
+        2000.0,
+        0.25,
+        0.25,
+        2052.0,
+        Some(1960.0),
+        None,
+        "FILLED_OPEN",
+    )
+    .unwrap();
+
+    // 3. Active non-chop OPEN position
+    let open_s1_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: btc_id,
+            client_order_id: "v2-s1-btc-1".to_string(),
+            side: OrderSide::Long,
+            limit_price: 60000.0,
+            requested_quantity: 0.01,
+            reserved_margin_usdc: 300.0,
+            portfolio_weight: 0.15,
+            s1_weight_contrib: 0.15,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            protective_stop_px: 58000.0,
+            take_profit_px: Some(63000.0),
+            exchange_order_id: Some("hl-s1-btc-1".to_string()),
+            reason: "S1_TREND_CARRY".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(
+        open_s1_pid,
+        60000.0,
+        0.01,
+        0.2,
+        58000.0,
+        Some(63000.0),
+        None,
+        "FILLED_OPEN",
+    )
+    .unwrap();
+
+    // 4. Closed chop leg (must NOT be returned by list_active_chop_position_ids)
+    let closed_chop_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: avax_id,
+            client_order_id: "v2-chop-avax-1".to_string(),
+            side: OrderSide::Long,
+            limit_price: 30.0,
+            requested_quantity: 10.0,
+            reserved_margin_usdc: 150.0,
+            portfolio_weight: 0.20,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.20,
+            protective_stop_px: 29.22,
+            take_profit_px: Some(30.60),
+            exchange_order_id: Some("hl-chop-avax-1".to_string()),
+            reason: "CHOP_CARRY_RV_PAIR".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(
+        closed_chop_pid,
+        30.0,
+        10.0,
+        0.1,
+        29.22,
+        Some(30.60),
+        None,
+        "FILLED_OPEN",
+    )
+    .unwrap();
+    db.close_position(closed_chop_pid, 30.60, 0.1, "TAKE_PROFIT_LONG")
+        .unwrap();
+
+    assert_eq!(
+        db.get_position_entry_reason(working_chop_pid)
+            .unwrap()
+            .as_deref(),
+        Some("CHOP_CARRY_RV_PAIR")
+    );
+    assert_eq!(
+        db.get_position_entry_reason(open_chop_pid)
+            .unwrap()
+            .as_deref(),
+        Some("CHOP_CARRY_RV_PAIR")
+    );
+    assert_eq!(
+        db.get_position_entry_reason(open_s1_pid)
+            .unwrap()
+            .as_deref(),
+        Some("S1_TREND_CARRY")
+    );
+    assert_eq!(db.get_position_entry_reason(999_999).unwrap(), None);
+
+    let active_chop = db
+        .list_active_chop_position_ids("CHOP_CARRY_RV_PAIR")
+        .unwrap();
+    assert_eq!(active_chop.len(), 2);
+    assert!(active_chop.contains(&working_chop_pid));
+    assert!(active_chop.contains(&open_chop_pid));
+    assert!(!active_chop.contains(&open_s1_pid));
+    assert!(!active_chop.contains(&closed_chop_pid));
+    assert!(db.list_active_chop_position_ids("").unwrap().is_empty());
+}

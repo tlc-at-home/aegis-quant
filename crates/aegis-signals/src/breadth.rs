@@ -22,6 +22,7 @@ pub enum MarketRegime {
     #[default]
     NeutralRotation,
     DefensiveChop,
+    RotationalChop,
     BearContraction,
 }
 
@@ -35,6 +36,7 @@ impl MarketRegime {
             Self::BullTrend => "BULL_TREND",
             Self::NeutralRotation => "NEUTRAL_ROTATION",
             Self::DefensiveChop => "DEFENSIVE_CHOP",
+            Self::RotationalChop => "ROTATIONAL_CHOP",
             Self::BearContraction => "BEAR_CONTRACTION",
         }
     }
@@ -74,6 +76,12 @@ pub struct RegimeGateConfig {
     pub chop_short_weight_mult: f64,
     #[serde(default = "default_neutral_long_weight_mult")]
     pub neutral_long_weight_mult: f64,
+    #[serde(default = "default_true")]
+    pub enable_chop_carry_rv: bool,
+    #[serde(default = "default_chop_er_enter")]
+    pub chop_er_enter_threshold: f64,
+    #[serde(default = "default_chop_er_exit")]
+    pub chop_er_exit_threshold: f64,
 }
 
 fn default_chop_long_weight_mult() -> f64 {
@@ -86,6 +94,18 @@ fn default_chop_short_weight_mult() -> f64 {
 
 fn default_neutral_long_weight_mult() -> f64 {
     0.65
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_chop_er_enter() -> f64 {
+    0.34
+}
+
+fn default_chop_er_exit() -> f64 {
+    0.42
 }
 
 fn default_one() -> f64 {
@@ -102,6 +122,9 @@ impl Default for RegimeGateConfig {
             chop_long_weight_mult: 0.50,
             chop_short_weight_mult: 0.65,
             neutral_long_weight_mult: 0.65,
+            enable_chop_carry_rv: true,
+            chop_er_enter_threshold: 0.34,
+            chop_er_exit_threshold: 0.42,
         }
     }
 }
@@ -120,6 +143,8 @@ pub struct RegimeGateState {
     pub long_weight_mult: f64,
     #[serde(default = "default_one")]
     pub short_weight_mult: f64,
+    #[serde(default = "default_one")]
+    pub univ_er_12h: f64,
 }
 
 impl Default for RegimeGateState {
@@ -133,16 +158,20 @@ impl Default for RegimeGateState {
             block_new_longs: false,
             long_weight_mult: 1.0,
             short_weight_mult: 1.0,
+            univ_er_12h: 1.0,
         }
     }
 }
 
-/// Computes `RegimeGateState` from cross-sectional breadth, eligible count, average funding, and capitulation count.
-pub fn compute_regime_gate_state(
+/// Computes `RegimeGateState` from cross-sectional breadth, eligible count, average funding, capitulation count,
+/// and optional universe 12h Kaufman Efficiency Ratio with hysteresis (`RotationalChop`).
+pub fn compute_regime_gate_state_with_chop(
     breadth_bull: f64,
     eligible_coin_count: i32,
     avg_funding_hourly: f64,
     capitulation_count: usize,
+    univ_er_12h: Option<f64>,
+    prev_in_chop: bool,
     cfg: &RegimeGateConfig,
 ) -> RegimeGateState {
     let eff_breadth = if breadth_bull.is_finite() {
@@ -155,8 +184,55 @@ pub fn compute_regime_gate_state(
     } else {
         0.0
     };
-    let regime = classify_market_regime_enum(eff_breadth, eff_funding, capitulation_count);
+    let eff_univ_er_12h = univ_er_12h
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let chop_enter = if cfg.chop_er_enter_threshold.is_finite() {
+        cfg.chop_er_enter_threshold.clamp(0.0, 1.0)
+    } else {
+        0.34
+    };
+    let chop_exit = if cfg.chop_er_exit_threshold.is_finite() {
+        cfg.chop_er_exit_threshold.clamp(chop_enter, 1.0)
+    } else {
+        0.42_f64.max(chop_enter)
+    };
+
+    let base_regime = classify_market_regime_enum(eff_breadth, eff_funding, capitulation_count);
+    let in_chop = if base_regime == MarketRegime::CapitulationShock {
+        false
+    } else if cfg.enable_chop_carry_rv && eligible_coin_count >= MIN_REGIME_GATE_COINS {
+        if let Some(er) = univ_er_12h.filter(|v| v.is_finite()) {
+            let er_clamped = er.clamp(0.0, 1.0);
+            er_clamped <= chop_enter || (prev_in_chop && er_clamped <= chop_exit)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let regime = if in_chop {
+        MarketRegime::RotationalChop
+    } else {
+        base_regime
+    };
     let regime_label = regime.as_str().to_string();
+
+    if regime == MarketRegime::RotationalChop {
+        return RegimeGateState {
+            breadth_bull: eff_breadth,
+            eligible_coin_count,
+            regime_label,
+            regime,
+            block_new_shorts: false,
+            block_new_longs: false,
+            long_weight_mult: 1.0,
+            short_weight_mult: 1.0,
+            univ_er_12h: eff_univ_er_12h,
+        };
+    }
+
     let gate_active =
         cfg.enable_breadth_regime_gate && eligible_coin_count >= MIN_REGIME_GATE_COINS;
     let bull_thresh = if cfg.bull_block_shorts_threshold.is_finite() {
@@ -200,6 +276,7 @@ pub fn compute_regime_gate_state(
                 MarketRegime::BullCarry | MarketRegime::BullTrend => (1.0, 1.0),
                 MarketRegime::NeutralRotation => (neutral_long, 1.0),
                 MarketRegime::DefensiveChop => (chop_long, chop_short),
+                MarketRegime::RotationalChop => (1.0, 1.0),
                 MarketRegime::BearContraction | MarketRegime::CapitulationShock => (0.0, 1.0),
             }
         } else {
@@ -223,7 +300,27 @@ pub fn compute_regime_gate_state(
         block_new_longs,
         long_weight_mult,
         short_weight_mult,
+        univ_er_12h: eff_univ_er_12h,
     }
+}
+
+/// Computes `RegimeGateState` from cross-sectional breadth, eligible count, average funding, and capitulation count.
+pub fn compute_regime_gate_state(
+    breadth_bull: f64,
+    eligible_coin_count: i32,
+    avg_funding_hourly: f64,
+    capitulation_count: usize,
+    cfg: &RegimeGateConfig,
+) -> RegimeGateState {
+    compute_regime_gate_state_with_chop(
+        breadth_bull,
+        eligible_coin_count,
+        avg_funding_hourly,
+        capitulation_count,
+        None,
+        false,
+        cfg,
+    )
 }
 
 /// Anchors 24h breadth on closed-bar price unless live `mark_price` diverged `>= 3.5%` intra-bar.
@@ -717,5 +814,79 @@ mod tests {
         let feat_crash =
             CycleFeatureCache::build_with_options(&[a_crash], &map_crash, &mut bar_cache, true);
         assert!((feat_crash.prelim_breadth_bull - b_crash).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_rotational_chop_regime_hysteresis_and_capitulation_priority() {
+        assert_eq!(MarketRegime::RotationalChop.as_str(), "ROTATIONAL_CHOP");
+        let cfg = RegimeGateConfig {
+            enable_regime_budget_multipliers: true,
+            ..RegimeGateConfig::default()
+        };
+        assert!(cfg.enable_chop_carry_rv);
+        assert!((cfg.chop_er_enter_threshold - 0.34).abs() < 1e-12);
+        assert!((cfg.chop_er_exit_threshold - 0.42).abs() < 1e-12);
+        assert!((RegimeGateState::default().univ_er_12h - 1.0).abs() < 1e-12);
+
+        // 1. Entry at exact threshold 0.34 (overrides BullExpansion / BearContraction breadth)
+        let entered_bull =
+            compute_regime_gate_state_with_chop(0.80, 10, 0.0001, 0, Some(0.34), false, &cfg);
+        assert_eq!(entered_bull.regime, MarketRegime::RotationalChop);
+        assert_eq!(entered_bull.regime_label, "ROTATIONAL_CHOP");
+        assert!(!entered_bull.block_new_shorts);
+        assert!(!entered_bull.block_new_longs);
+        assert!((entered_bull.long_weight_mult - 1.0).abs() < 1e-12);
+        assert!((entered_bull.short_weight_mult - 1.0).abs() < 1e-12);
+        assert!((entered_bull.univ_er_12h - 0.34).abs() < 1e-12);
+
+        // 2. Hysteresis deadband (0.34 < 0.38 <= 0.42): stays out if prev_in_chop=false, stays in if true
+        let out_mid =
+            compute_regime_gate_state_with_chop(0.80, 10, 0.0, 0, Some(0.38), false, &cfg);
+        assert_eq!(out_mid.regime, MarketRegime::BullExpansion);
+        assert!(out_mid.block_new_shorts);
+
+        let stay_mid =
+            compute_regime_gate_state_with_chop(0.80, 10, 0.0, 0, Some(0.38), true, &cfg);
+        assert_eq!(stay_mid.regime, MarketRegime::RotationalChop);
+        assert!(!stay_mid.block_new_shorts);
+
+        let stay_edge =
+            compute_regime_gate_state_with_chop(0.25, 10, 0.0, 0, Some(0.42), true, &cfg);
+        assert_eq!(stay_edge.regime, MarketRegime::RotationalChop);
+
+        let exit_above =
+            compute_regime_gate_state_with_chop(0.25, 10, 0.0, 0, Some(0.4201), true, &cfg);
+        assert_eq!(exit_above.regime, MarketRegime::BearContraction);
+        assert!(exit_above.block_new_longs);
+
+        // 3. CapitulationShock (capitulation_count >= 2 && breadth < 0.30) takes priority over RotationalChop
+        let shock = compute_regime_gate_state_with_chop(0.25, 10, 0.0, 2, Some(0.20), true, &cfg);
+        assert_eq!(shock.regime, MarketRegime::CapitulationShock);
+        assert_eq!(shock.regime_label, "CAPITULATION_SHOCK");
+        assert!(shock.block_new_longs);
+
+        // 4. Guards: eligible_coin_count < 3, None/NaN ER, or enable_chop_carry_rv=false never enter chop
+        let small_univ =
+            compute_regime_gate_state_with_chop(0.50, 2, 0.0, 0, Some(0.20), true, &cfg);
+        assert_eq!(small_univ.regime, MarketRegime::NeutralRotation);
+
+        let nan_er =
+            compute_regime_gate_state_with_chop(0.50, 10, 0.0, 0, Some(f64::NAN), true, &cfg);
+        assert_eq!(nan_er.regime, MarketRegime::NeutralRotation);
+        assert!((nan_er.univ_er_12h - 1.0).abs() < 1e-12);
+
+        let disabled = compute_regime_gate_state_with_chop(
+            0.50,
+            10,
+            0.0,
+            0,
+            Some(0.20),
+            true,
+            &RegimeGateConfig {
+                enable_chop_carry_rv: false,
+                ..cfg
+            },
+        );
+        assert_eq!(disabled.regime, MarketRegime::NeutralRotation);
     }
 }

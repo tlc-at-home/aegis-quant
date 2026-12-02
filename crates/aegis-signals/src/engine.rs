@@ -7,8 +7,9 @@ use crate::allocator::{
     allocate_multi_sleeve_weights_with_exit_confirm, AllocatorConfig, HeldPositionContext,
     RiskTierLeverageExt, SleeveSignalInput,
 };
-use crate::breadth::{compute_regime_gate_state, MarketBreadthSnapshot};
+use crate::breadth::{compute_regime_gate_state_with_chop, MarketBreadthSnapshot, MarketRegime};
 use crate::carry_momentum::evaluate_sleeve_s1_with_features;
+use crate::chop_carry_rv::evaluate_chop_carry_rv_pairs;
 use crate::event_reversion::{evaluate_sleeve_s3_with_features, TRIGGER_CAPITULATION_FLUSH};
 use crate::features::{BarCloseCache, CycleFeatureCache};
 use crate::trend_breakout::evaluate_sleeve_s2_with_features;
@@ -125,10 +126,12 @@ impl SignalEngine {
             self.config.wall_clock_normalize_indicators,
         );
         let gate_cfg = self.config.regime_gate_config();
-        let mut regime_gate = features.initial_regime_gate(&gate_cfg);
+        let initial_gate =
+            features.initial_regime_gate_with_chop(bar_cache.in_rotational_chop, &gate_cfg);
+        let mut regime_gate = initial_gate.clone();
         let sleeve_top_k = self.config.max_open_positions.max(8);
 
-        let s1_map = evaluate_sleeve_s1_with_features(
+        let mut s1_map = evaluate_sleeve_s1_with_features(
             assets,
             bars_by_asset,
             &features,
@@ -136,7 +139,7 @@ impl SignalEngine {
             self.config.s1_carry_mom_budget,
             sleeve_top_k,
         );
-        let s2_map = evaluate_sleeve_s2_with_features(
+        let mut s2_map = evaluate_sleeve_s2_with_features(
             assets,
             bars_by_asset,
             &features,
@@ -145,7 +148,7 @@ impl SignalEngine {
             self.config.s2_trend_breakout_budget,
             sleeve_top_k,
         );
-        let s3_map = evaluate_sleeve_s3_with_features(
+        let mut s3_map = evaluate_sleeve_s3_with_features(
             assets,
             bars_by_asset,
             &features,
@@ -158,13 +161,89 @@ impl SignalEngine {
             .values()
             .filter(|m| m.event_trigger.as_deref() == Some(TRIGGER_CAPITULATION_FLUSH))
             .count();
-        regime_gate = compute_regime_gate_state(
+        regime_gate = compute_regime_gate_state_with_chop(
             features.prelim_breadth_bull,
             features.eligible_coin_count,
             features.avg_eligible_funding,
             capitulation_count,
+            features.univ_er_12h,
+            bar_cache.in_rotational_chop,
             &gate_cfg,
         );
+        bar_cache.in_rotational_chop = regime_gate.regime == MarketRegime::RotationalChop;
+
+        if regime_gate.regime == MarketRegime::CapitulationShock
+            && initial_gate.regime != MarketRegime::CapitulationShock
+            && (initial_gate.block_new_longs != regime_gate.block_new_longs
+                || initial_gate.block_new_shorts != regime_gate.block_new_shorts)
+        {
+            s1_map = evaluate_sleeve_s1_with_features(
+                assets,
+                bars_by_asset,
+                &features,
+                &regime_gate,
+                self.config.s1_carry_mom_budget,
+                sleeve_top_k,
+            );
+            s2_map = evaluate_sleeve_s2_with_features(
+                assets,
+                bars_by_asset,
+                &features,
+                &regime_gate,
+                features.prelim_breadth_bull,
+                self.config.s2_trend_breakout_budget,
+                sleeve_top_k,
+            );
+            s3_map = evaluate_sleeve_s3_with_features(
+                assets,
+                bars_by_asset,
+                &features,
+                &regime_gate,
+                self.config.s3_event_reversion_budget,
+                self.config.s3_strict_admission_enabled,
+            );
+        }
+
+        let lev_mult = self.config.effective_leverage_multiplier();
+        if regime_gate.regime == MarketRegime::RotationalChop {
+            for m in s1_map.values_mut() {
+                m.w_s1_carry_mom = 0.0;
+            }
+            for m in s2_map.values_mut() {
+                m.w_s2_trend_breakout = 0.0;
+                m.event_trigger = None;
+            }
+            let cycle_now_ms = features
+                .per_asset
+                .values()
+                .filter(|f| f.last_bar_ts_ms > 0)
+                .map(|f| {
+                    f.last_bar_ts_ms
+                        .saturating_add((f.bar_hours * 3_600_000.0).round() as i64)
+                })
+                .max()
+                .unwrap_or_else(aegis_core::now_ms);
+            let chop_map = evaluate_chop_carry_rv_pairs(
+                assets,
+                &features,
+                held_contexts,
+                active_cooldowns,
+                &self.config.chop_carry_rv,
+                lev_mult,
+                self.config.max_single_asset_weight,
+                self.config.max_open_positions,
+                cycle_now_ms,
+            );
+            for (aid, chop_m) in chop_map {
+                if let Some(existing) = s3_map.get_mut(&aid) {
+                    existing.w_s3_event_reversion = chop_m.w_s3_event_reversion;
+                    existing.event_trigger = chop_m.event_trigger;
+                    existing.passes_quality = chop_m.passes_quality;
+                } else {
+                    s3_map.insert(aid, chop_m);
+                }
+            }
+        }
 
         let bar_ts_by_asset: HashMap<i64, i64> = features
             .per_asset
@@ -194,13 +273,13 @@ impl SignalEngine {
             .map(|(&aid, ctx)| (aid, ctx.current_weight))
             .collect();
 
-        let breadth = features.finalize_breadth_snapshot(
+        let mut breadth = features.finalize_breadth_snapshot(
             &beta_by_asset,
             &current_weights,
             capitulation_count,
         );
+        breadth.market_regime_label = regime_gate.regime_label.clone();
 
-        let lev_mult = self.config.effective_leverage_multiplier();
         let mut s1_gross = 0.0;
         let mut s2_gross = 0.0;
         let mut s3_gross = 0.0;
@@ -242,6 +321,7 @@ impl SignalEngine {
         let mut weight_by_asset: HashMap<i64, f64> = HashMap::new();
         let mut open_pnl_acc: HashMap<i64, (f64, f64)> = HashMap::new();
         let mut open_r0_acc: HashMap<i64, (f64, f64)> = HashMap::new();
+        let mut opened_at_by_asset: HashMap<i64, i64> = HashMap::new();
 
         for pos in active_positions {
             let status = PositionStatus::parse(&pos.status);
@@ -256,6 +336,17 @@ impl SignalEngine {
                 );
                 continue;
             };
+            let pos_open_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
+            if pos_open_ts > 0 {
+                opened_at_by_asset
+                    .entry(pos.asset_id)
+                    .and_modify(|prev| {
+                        if pos_open_ts < *prev {
+                            *prev = pos_open_ts;
+                        }
+                    })
+                    .or_insert(pos_open_ts);
+            }
             let notional = if status == PositionStatus::Open {
                 if pos.current_price.is_finite()
                     && pos.current_price > 0.0
@@ -341,6 +432,8 @@ impl SignalEngine {
                     current_weight,
                     unrealized_pnl_pct,
                     entry_r0_pct,
+                    opened_at_ms: opened_at_by_asset.get(&asset_id).copied().unwrap_or(0),
+                    is_chop_pair: false,
                 },
             );
         }
@@ -1604,5 +1697,214 @@ mod tests {
             r5d.signals[0].rebalance_action
         );
         let _ = &mut bull_bars;
+    }
+
+    fn build_1h_chop_bars(asset_id: i64, last_close: f64) -> Vec<OhlcvBar> {
+        let base_ts = 1_700_000_000_000i64;
+        let mut bars: Vec<OhlcvBar> = Vec::with_capacity(26);
+        for i in 0..26usize {
+            let c = if i == 25 {
+                last_close
+            } else if i % 2 == 0 {
+                99.0
+            } else {
+                101.0
+            };
+            let prev = if i == 0 { 100.0 } else { bars[i - 1].close };
+            bars.push(OhlcvBar {
+                id: (i + 1) as i64,
+                asset_id,
+                timeframe: "1h".to_string(),
+                timestamp_ms: base_ts + (i as i64) * 3_600_000,
+                open: prev,
+                high: prev.max(c) * 1.008,
+                low: prev.min(c) * 0.992,
+                close: c,
+                volume: 100_000.0,
+                funding_rate: 0.0,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+        }
+        bars
+    }
+
+    #[test]
+    fn test_engine_rotational_chop_pairs_hysteresis_and_capitulation_override() {
+        use aegis_core::ConfigMap;
+
+        // 1. ConfigMap propagation into AllocatorConfig + RegimeGateConfig
+        let mut cm = ConfigMap::new();
+        cm.insert("execution_mode", "TESTNET");
+        cm.insert("chop_er_enter_threshold", "0.35");
+        cm.insert("chop_er_exit_threshold", "0.45");
+        cm.insert("chop_max_pairs", "2");
+        let engine = SignalEngine::from_config_map(&cm);
+        let gate_cfg = engine.config.regime_gate_config();
+        assert!(gate_cfg.enable_chop_carry_rv);
+        assert!((gate_cfg.chop_er_enter_threshold - 0.35).abs() < 1e-12);
+        assert!((gate_cfg.chop_er_exit_threshold - 0.45).abs() < 1e-12);
+
+        // 2. End-to-end RotationalChop on 4 Tier-1 choppy 1h assets (2 pairs = 4 legs)
+        let a1 = sample_asset(1, "L1", 95.5, 100.0, -0.00025, 25_000_000.0);
+        let a2 = sample_asset(2, "L2", 96.5, 100.0, -0.00020, 25_000_000.0);
+        let a3 = sample_asset(3, "S1", 104.5, 100.0, 0.00025, 25_000_000.0);
+        let a4 = sample_asset(4, "S2", 103.5, 100.0, 0.00020, 25_000_000.0);
+        let assets = vec![a1, a2, a3, a4];
+        let mut bars = HashMap::new();
+        bars.insert(1, build_1h_chop_bars(1, 95.5));
+        bars.insert(2, build_1h_chop_bars(2, 96.5));
+        bars.insert(3, build_1h_chop_bars(3, 104.5));
+        bars.insert(4, build_1h_chop_bars(4, 103.5));
+
+        let mut cache = BarCloseCache::new();
+        let out =
+            engine.evaluate_universe_with_cache(&assets, &bars, &HashMap::new(), &[], &mut cache);
+        assert_eq!(out.breadth.market_regime_label, "ROTATIONAL_CHOP");
+        assert!(cache.in_rotational_chop);
+        assert_eq!(out.s1_gross_weight, 0.0);
+        assert_eq!(out.s2_gross_weight, 0.0);
+        assert!((out.s3_gross_weight - 0.80).abs() < 1e-3);
+        assert!((out.total_net_weight - 0.0).abs() < 1e-4);
+
+        for sig in &out.signals {
+            assert_eq!(sig.w_s1_carry_mom, 0.0);
+            assert_eq!(sig.w_s2_trend_breakout, 0.0);
+            assert_eq!(
+                sig.event_trigger.as_deref(),
+                Some(crate::chop_carry_rv::TRIGGER_CHOP_CARRY_RV_PAIR)
+            );
+            assert!(
+                sig.s3_flush_atr_mult.abs() > 0.1,
+                "s3_flush_atr_mult must be preserved"
+            );
+        }
+        assert!(
+            out.signals
+                .iter()
+                .find(|s| s.asset_id == 1)
+                .unwrap()
+                .target_weight
+                > 0.19
+        );
+        assert!(
+            out.signals
+                .iter()
+                .find(|s| s.asset_id == 3)
+                .unwrap()
+                .target_weight
+                < -0.19
+        );
+
+        // 3. Hysteresis: trend 2 coins so univ_er_12h rises to ~0.40 (between 0.35 enter & 0.45 exit):
+        //    cache.in_rotational_chop == true keeps ROTATIONAL_CHOP active!
+        let mut trend_1h = Vec::with_capacity(26);
+        let base_ts = 1_700_000_000_000i64;
+        for i in 0..26usize {
+            let c = 100.0 + (i as f64) * 0.4;
+            trend_1h.push(OhlcvBar {
+                id: (i + 1) as i64,
+                asset_id: 2,
+                timeframe: "1h".to_string(),
+                timestamp_ms: base_ts + (i as i64) * 3_600_000,
+                open: c - 0.4,
+                high: c + 0.2,
+                low: c - 0.6,
+                close: c,
+                volume: 100_000.0,
+                funding_rate: 0.0,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+        }
+        // Replace 2 of 4 coins with trending ER=1.0 -> univ_er_12h ~ 0.50 (> 0.45 exit) -> exits chop!
+        let mut bars_exit = bars.clone();
+        bars_exit.insert(2, trend_1h.clone());
+        let mut t4 = trend_1h.clone();
+        for b in &mut t4 {
+            b.asset_id = 4;
+        }
+        bars_exit.insert(4, t4);
+        let mut assets_exit = assets.clone();
+        assets_exit[1].mark_price = trend_1h.last().unwrap().close;
+        assets_exit[3].mark_price = trend_1h.last().unwrap().close;
+        let out_exit = engine.evaluate_universe_with_cache(
+            &assets_exit,
+            &bars_exit,
+            &HashMap::new(),
+            &[],
+            &mut cache,
+        );
+        assert_ne!(out_exit.breadth.market_regime_label, "ROTATIONAL_CHOP");
+        assert!(!cache.in_rotational_chop);
+
+        // 4. CapitulationShock override: when >= 2 coins capitulation-flush and breadth < 0.30,
+        //    CapitulationShock overrides RotationalChop even when univ_er_12h <= 0.34!
+        let mut crash_bars = HashMap::new();
+        let mut crash_assets = Vec::new();
+        for id in 1..=4i64 {
+            // Wide choppy 4h oscillation followed by a sharp drop on the final bar so ER12 <= 0.34,
+            // s3_flush_atr_mult <= -2.0, and breadth < 0.30 simultaneously.
+            let mut b: Vec<OhlcvBar> = Vec::with_capacity(26);
+            for i in 0..25usize {
+                let c = if i % 2 == 0 { 104.0 } else { 96.0 };
+                let prev = if i == 0 { 100.0 } else { b[i - 1].close };
+                b.push(OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: id,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: base_ts + (i as i64) * 14_400_000,
+                    open: prev,
+                    high: prev.max(c),
+                    low: prev.min(c),
+                    close: c,
+                    volume: 100_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                });
+            }
+            let prev = b.last().unwrap().close;
+            let flush = 72.0;
+            b.push(OhlcvBar {
+                id: 26,
+                asset_id: id,
+                timeframe: "4h".to_string(),
+                timestamp_ms: base_ts + 25 * 14_400_000,
+                open: prev,
+                high: prev,
+                low: flush,
+                close: flush,
+                volume: 300_000.0,
+                funding_rate: 0.0,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+            crash_assets.push(sample_asset(
+                id,
+                &format!("C{id}"),
+                flush,
+                100.0,
+                0.0,
+                25_000_000.0,
+            ));
+            crash_bars.insert(id, b);
+        }
+        let mut crash_cache = BarCloseCache::new();
+        let crash_fc = CycleFeatureCache::build(&crash_assets, &crash_bars, &mut crash_cache);
+        assert!(
+            crash_fc.univ_er_12h.unwrap() <= 0.35,
+            "Fixture must have univ_er_12h <= 0.35, got {:?}",
+            crash_fc.univ_er_12h
+        );
+        let crash_out = engine.evaluate_universe_with_cache(
+            &crash_assets,
+            &crash_bars,
+            &HashMap::new(),
+            &[],
+            &mut crash_cache,
+        );
+        assert_eq!(crash_out.breadth.market_regime_label, "CAPITULATION_SHOCK");
+        assert!(!crash_cache.in_rotational_chop);
     }
 }

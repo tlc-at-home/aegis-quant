@@ -48,6 +48,16 @@ pub struct RiskLimitsConfig {
     pub breakeven_trigger_max_pct: f64,
     #[serde(default)]
     pub breakeven_min_lock_pct: f64,
+    #[serde(default = "default_chop_tp_pct")]
+    pub chop_tp_pct: f64,
+    #[serde(default = "default_chop_sl_pct")]
+    pub chop_sl_pct: f64,
+    #[serde(default = "default_chop_max_hold_hours")]
+    pub chop_max_hold_hours: f64,
+    #[serde(default = "default_chop_carry_hold_min_rate_hourly")]
+    pub chop_carry_hold_min_rate_hourly: f64,
+    #[serde(default)]
+    pub allow_sub_1r_tp: bool,
 }
 
 fn default_breakeven_trigger_r() -> f64 {
@@ -78,6 +88,22 @@ fn default_min_equity_halt_usdc() -> f64 {
     50.0
 }
 
+fn default_chop_tp_pct() -> f64 {
+    0.020
+}
+
+fn default_chop_sl_pct() -> f64 {
+    0.026
+}
+
+fn default_chop_max_hold_hours() -> f64 {
+    18.0
+}
+
+fn default_chop_carry_hold_min_rate_hourly() -> f64 {
+    0.00025
+}
+
 impl Default for RiskLimitsConfig {
     fn default() -> Self {
         Self {
@@ -105,6 +131,11 @@ impl Default for RiskLimitsConfig {
             max_take_profit_pct: 0.0,
             breakeven_trigger_max_pct: 0.0,
             breakeven_min_lock_pct: 0.0,
+            chop_tp_pct: 0.020,
+            chop_sl_pct: 0.026,
+            chop_max_hold_hours: 18.0,
+            chop_carry_hold_min_rate_hourly: 0.00025,
+            allow_sub_1r_tp: false,
         }
     }
 }
@@ -162,8 +193,57 @@ impl RiskLimitsConfig {
                 .get_f64("breakeven_trigger_max_pct", 0.0)
                 .clamp(0.0, 0.15),
             breakeven_min_lock_pct: cfg.get_f64("breakeven_min_lock_pct", 0.0).clamp(0.0, 0.05),
+            chop_tp_pct: cfg.get_f64("chop_tp_pct", 0.020).clamp(0.004, 0.10),
+            chop_sl_pct: cfg.get_f64("chop_sl_pct", 0.026).clamp(0.006, 0.15),
+            chop_max_hold_hours: cfg.get_f64("chop_max_hold_hours", 18.0).clamp(1.0, 72.0),
+            chop_carry_hold_min_rate_hourly: cfg
+                .get_f64("chop_max_adverse_funding_hourly", 0.00025)
+                .clamp(0.0, 0.01),
+            allow_sub_1r_tp: false,
         }
     }
+
+    /// Returns a cloned [`RiskLimitsConfig`] scoped to `CHOP_CARRY_RV_PAIR` legs:
+    /// fixed fractional SL (`chop_sl_pct`), sub-1R TP (`chop_tp_pct`), and `chop_max_hold_hours`.
+    pub fn for_chop_carry_rv(&self) -> Self {
+        let sl_pct = if self.chop_sl_pct.is_finite() {
+            self.chop_sl_pct.clamp(0.006, 0.15)
+        } else {
+            0.026
+        };
+        let tp_pct = if self.chop_tp_pct.is_finite() {
+            self.chop_tp_pct.clamp(0.004, 0.10)
+        } else {
+            0.020
+        };
+        let hold_hours = if self.chop_max_hold_hours.is_finite() {
+            self.chop_max_hold_hours.clamp(1.0, 72.0)
+        } else {
+            18.0
+        };
+        Self {
+            allow_sub_1r_tp: true,
+            protective_stop_default_pct: sl_pct,
+            max_protective_stop_pct: sl_pct,
+            take_profit_default_pct: tp_pct,
+            max_take_profit_pct: tp_pct,
+            stagnation_time_stop_hours: hold_hours,
+            ..self.clone()
+        }
+    }
+}
+
+/// Returns `true` when an active `CHOP_CARRY_RV_PAIR` leg is earning at least `min_rate_hourly`
+/// from hourly funding (`-side.sign() * funding_rate_hourly >= min_rate_hourly.max(0.0)`).
+#[inline]
+pub fn is_earning_chop_carry(
+    side: OrderSide,
+    funding_rate_hourly: f64,
+    min_rate_hourly: f64,
+) -> bool {
+    min_rate_hourly.is_finite()
+        && funding_rate_hourly.is_finite()
+        && (-side.sign() * funding_rate_hourly) >= min_rate_hourly.max(0.0)
 }
 
 /// Real-time capital accounting snapshot enforcing the Order-to-Open Capital Lifecycle.
@@ -510,6 +590,11 @@ mod tests {
         assert_eq!(defaults.max_take_profit_pct, 0.0);
         assert_eq!(defaults.breakeven_trigger_max_pct, 0.0);
         assert_eq!(defaults.breakeven_min_lock_pct, 0.0);
+        assert!((defaults.chop_tp_pct - 0.020).abs() < 1e-9);
+        assert!((defaults.chop_sl_pct - 0.026).abs() < 1e-9);
+        assert!((defaults.chop_max_hold_hours - 18.0).abs() < 1e-9);
+        assert!((defaults.chop_carry_hold_min_rate_hourly - 0.00025).abs() < 1e-9);
+        assert!(!defaults.allow_sub_1r_tp);
 
         let empty_cfg = ConfigMap::new();
         let from_empty = RiskLimitsConfig::from_config_map(&empty_cfg);
@@ -585,6 +670,51 @@ mod tests {
         assert!((prod_lim.max_take_profit_pct - 0.085).abs() < 1e-9);
         assert!((prod_lim.breakeven_trigger_max_pct - 0.018).abs() < 1e-9);
         assert!((prod_lim.breakeven_min_lock_pct - 0.0035).abs() < 1e-9);
+
+        // Chop Carry RV config clamping & for_chop_carry_rv()
+        let mut chop_bounds = ConfigMap::new();
+        chop_bounds.insert("chop_tp_pct", "0.001");
+        chop_bounds.insert("chop_sl_pct", "0.99");
+        chop_bounds.insert("chop_max_hold_hours", "100.0");
+        chop_bounds.insert("chop_max_adverse_funding_hourly", "0.05");
+        let chop_clamped = RiskLimitsConfig::from_config_map(&chop_bounds);
+        assert!((chop_clamped.chop_tp_pct - 0.004).abs() < 1e-9);
+        assert!((chop_clamped.chop_sl_pct - 0.15).abs() < 1e-9);
+        assert!((chop_clamped.chop_max_hold_hours - 72.0).abs() < 1e-9);
+        assert!((chop_clamped.chop_carry_hold_min_rate_hourly - 0.01).abs() < 1e-9);
+        assert!(!chop_clamped.allow_sub_1r_tp);
+
+        let chop_scoped = defaults.for_chop_carry_rv();
+        assert!(chop_scoped.allow_sub_1r_tp);
+        assert!((chop_scoped.protective_stop_default_pct - 0.026).abs() < 1e-9);
+        assert!((chop_scoped.max_protective_stop_pct - 0.026).abs() < 1e-9);
+        assert!((chop_scoped.take_profit_default_pct - 0.020).abs() < 1e-9);
+        assert!((chop_scoped.max_take_profit_pct - 0.020).abs() < 1e-9);
+        assert!((chop_scoped.stagnation_time_stop_hours - 18.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_is_earning_chop_carry() {
+        // Long earns when funding <= -min_rate_hourly
+        assert!(is_earning_chop_carry(OrderSide::Long, -0.00025, 0.00025));
+        assert!(is_earning_chop_carry(OrderSide::Long, -0.00050, 0.00025));
+        assert!(!is_earning_chop_carry(OrderSide::Long, -0.00024, 0.00025));
+        assert!(!is_earning_chop_carry(OrderSide::Long, 0.00030, 0.00025));
+
+        // Short earns when funding >= min_rate_hourly
+        assert!(is_earning_chop_carry(OrderSide::Short, 0.00025, 0.00025));
+        assert!(is_earning_chop_carry(OrderSide::Short, 0.00050, 0.00025));
+        assert!(!is_earning_chop_carry(OrderSide::Short, 0.00024, 0.00025));
+        assert!(!is_earning_chop_carry(OrderSide::Short, -0.00030, 0.00025));
+
+        // Negative min_rate clamped to 0.0; non-finite rejected
+        assert!(is_earning_chop_carry(OrderSide::Long, 0.0, -0.001));
+        assert!(!is_earning_chop_carry(OrderSide::Long, f64::NAN, 0.00025));
+        assert!(!is_earning_chop_carry(
+            OrderSide::Short,
+            f64::INFINITY,
+            0.00025
+        ));
     }
 
     #[test]

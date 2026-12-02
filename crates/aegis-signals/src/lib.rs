@@ -4,6 +4,7 @@
 pub mod allocator;
 pub mod breadth;
 pub mod carry_momentum;
+pub mod chop_carry_rv;
 pub mod engine;
 pub mod event_reversion;
 pub mod features;
@@ -13,6 +14,7 @@ pub mod trend_breakout;
 pub use allocator::*;
 pub use breadth::*;
 pub use carry_momentum::*;
+pub use chop_carry_rv::*;
 pub use engine::*;
 pub use event_reversion::*;
 pub use features::*;

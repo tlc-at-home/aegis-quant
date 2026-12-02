@@ -2548,6 +2548,57 @@ impl DatabaseManager {
             .filter(|s| !s.trim().is_empty()))
     }
 
+    /// Reads the initial `from_state = 'NEW'` `order_audit.reason` recorded when `position_id` was created.
+    pub fn get_position_entry_reason(&self, position_id: i64) -> Result<Option<String>> {
+        let mut conn = self.get_conn()?;
+        let row: Option<mysql::Row> = conn
+            .exec_first(
+                r#"SELECT reason
+                   FROM order_audit
+                   WHERE position_id = :pid AND from_state = 'NEW'
+                   ORDER BY created_at_ms ASC, id ASC
+                   LIMIT 1"#,
+                params! { "pid" => position_id },
+            )
+            .map_err(|e| AegisError::Database(format!("get_position_entry_reason failed: {e}")))?;
+        Ok(row
+            .map(|r| row_get_string(&r, 0, ""))
+            .filter(|s| !s.trim().is_empty()))
+    }
+
+    /// Lists active (`WORKING` or `OPEN`) position IDs whose initial `from_state = 'NEW'`
+    /// `order_audit` row has `reason = trigger_reason`.
+    pub fn list_active_chop_position_ids(&self, trigger_reason: &str) -> Result<HashSet<i64>> {
+        let clean_reason = trigger_reason.trim();
+        if clean_reason.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut conn = self.get_conn()?;
+        let rows: Vec<mysql::Row> = conn
+            .exec(
+                r#"SELECT p.id
+                   FROM positions p
+                   WHERE p.status IN ('WORKING', 'OPEN')
+                     AND (
+                         SELECT oa.reason
+                         FROM order_audit oa
+                         WHERE oa.position_id = p.id
+                           AND oa.from_state = 'NEW'
+                         ORDER BY oa.created_at_ms ASC, oa.id ASC
+                         LIMIT 1
+                     ) = :reason"#,
+                params! { "reason" => clean_reason },
+            )
+            .map_err(|e| {
+                AegisError::Database(format!("list_active_chop_position_ids failed: {e}"))
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(|r| row_get_i64(&r, 0, 0))
+            .filter(|&id| id > 0)
+            .collect())
+    }
+
     /// Atomically merges a filled scale-in `WORKING` row (`working_position_id`) into an existing
     /// same-side `OPEN` row (`open_position_id`) under `SELECT ... FOR UPDATE`:
     /// - Recomputes VWAP `entry_price` and cumulative `filled_quantity`, `committed_notional_usdc`,

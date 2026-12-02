@@ -8,8 +8,8 @@
 //!   across 3-second ticks via [`BarCloseCache`] so live mark updates run in O(1) with zero Vec allocations.
 
 use crate::breadth::{
-    classify_market_regime, compute_regime_gate_state, effective_breadth_anchor_price,
-    MarketBreadthSnapshot, RegimeGateConfig, RegimeGateState,
+    classify_market_regime, compute_regime_gate_state, compute_regime_gate_state_with_chop,
+    effective_breadth_anchor_price, MarketBreadthSnapshot, RegimeGateConfig, RegimeGateState,
 };
 use crate::liquidity::{
     count_trailing_active_bars, evaluate_asset_liquidity_quality_with_bar_stats,
@@ -19,10 +19,11 @@ use aegis_core::indicators::{
     compute_annualized_vol_from_bars, compute_unfloored_atr, infer_bar_hours, timeframe_to_ms,
 };
 use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Per-asset consecutive bar confirmation state for Lever N2 signal-exit hysteresis.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitConfirmState {
     pub count: u32,
     pub last_bar_ts_ms: i64,
@@ -202,6 +203,115 @@ fn compute_bar_emas(bars: &[OhlcvBar], mult: f64) -> (f64, f64, f64, f64) {
 }
 
 #[inline]
+fn compute_ema24_1h_bars(bars: &[OhlcvBar], span: usize) -> f64 {
+    let Some(first) = bars.first() else {
+        return 0.0;
+    };
+    let init = first.close.max(1e-12);
+    let mut ema = if init.is_finite() { init } else { 0.0 };
+    let alpha = ema_alpha(span.max(2) as f64);
+    for b in &bars[1..] {
+        let c = b.close.max(1e-12);
+        if c.is_finite() {
+            ema = alpha * c + (1.0 - alpha) * ema;
+        }
+    }
+    ema
+}
+
+#[inline]
+fn extract_hourly_er_tail(bars: &[OhlcvBar], bar_hours: f64) -> ([f64; 25], usize) {
+    let mut er_tail_closes = [0.0_f64; 25];
+    if bars.is_empty() {
+        return (er_tail_closes, 0);
+    }
+    let eff_hours = if bar_hours.is_finite() && bar_hours > 0.0 {
+        bar_hours
+    } else {
+        4.0
+    };
+    let step_bars = (1.0 / eff_hours).round().max(1.0) as usize;
+    let mut rev_buf = [0.0_f64; 25];
+    let mut len = 0usize;
+    let mut idx_opt = Some(bars.len() - 1);
+    while let Some(idx) = idx_opt {
+        if len >= 25 {
+            break;
+        }
+        rev_buf[len] = bars[idx].close;
+        len += 1;
+        idx_opt = idx.checked_sub(step_bars);
+    }
+    for i in 0..len {
+        er_tail_closes[i] = rev_buf[len - 1 - i];
+    }
+    (er_tail_closes, len)
+}
+
+/// Computes Kaufman Path Efficiency Ratio (`|end - start| / sum(|step_diffs|)`) over up to
+/// `max_steps` hourly-sampled steps ending at `live_px`, returning `None` if `< min_steps` steps.
+#[inline]
+pub(crate) fn compute_er_from_tail(
+    tail: &[f64],
+    last_bar_close: Option<f64>,
+    live_px: f64,
+    max_steps: usize,
+    min_steps: usize,
+) -> Option<f64> {
+    if tail.is_empty() || max_steps == 0 {
+        return None;
+    }
+    let valid_live = live_px.is_finite() && live_px > 0.0;
+    let dup_tol = if valid_live {
+        (live_px * 1e-6).max(1e-12)
+    } else {
+        0.0
+    };
+    let append_live = valid_live
+        && last_bar_close.is_none_or(|c| !c.is_finite() || (live_px - c).abs() > dup_tol);
+
+    let mut buf = [0.0_f64; 26];
+    let max_pts = (max_steps + 1).min(buf.len());
+    let tail_take = if append_live {
+        tail.len().min(max_pts.saturating_sub(1))
+    } else {
+        tail.len().min(max_pts)
+    };
+    if tail_take == 0 {
+        return None;
+    }
+    let src = &tail[tail.len() - tail_take..];
+    buf[..tail_take].copy_from_slice(src);
+    let mut len = tail_take;
+    if append_live && len < buf.len() {
+        buf[len] = live_px;
+        len += 1;
+    }
+
+    let steps = len.saturating_sub(1);
+    if steps < min_steps {
+        return None;
+    }
+    let pts = &buf[..len];
+    if pts.iter().any(|&p| !p.is_finite() || p <= 0.0) {
+        return None;
+    }
+    let net = (pts[len - 1] - pts[0]).abs();
+    let mut path = 0.0;
+    for w in pts.windows(2) {
+        path += (w[1] - w[0]).abs();
+    }
+    if !net.is_finite() || !path.is_finite() {
+        return None;
+    }
+    if path <= 1e-12 {
+        Some(0.0)
+    } else {
+        Some((net / path).clamp(0.0, 1.0))
+    }
+}
+
+#[inline]
 fn hash_bars(bars: &[OhlcvBar], wall_clock_normalize: bool) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |acc: &mut u64, val: u64| {
@@ -255,15 +365,29 @@ pub struct CachedBarIndicators {
     pub channel_low_18: f64,
     pub btc_fingerprint: u64,
     pub market_beta_opt: Option<f64>,
+    pub ema24_span_bars: usize,
+    pub ema24_1h: f64,
+    pub unfloored_atr_1h: f64,
+    pub er_12h: Option<f64>,
+    pub er_24h: Option<f64>,
+    pub(crate) er_tail_closes: [f64; 25],
+    pub(crate) er_tail_len: usize,
 }
 
-/// Cross-tick memoizer for closed-bar technical indicators (`Sec. 8`) and N2 exit confirmation state.
-#[derive(Debug, Clone, Default)]
+/// Cross-tick memoizer for closed-bar technical indicators (`Sec. 8`), N2 exit confirmation state,
+/// and `RotationalChop` hysteresis state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BarCloseCache {
+    #[serde(skip)]
     entries: HashMap<i64, CachedBarIndicators>,
+    #[serde(skip)]
     btc_fingerprint: u64,
+    #[serde(skip)]
     btc_close_by_ts: HashMap<i64, f64>,
+    #[serde(default)]
     pub(crate) exit_confirm_by_asset: HashMap<i64, ExitConfirmState>,
+    #[serde(default)]
+    pub in_rotational_chop: bool,
 }
 
 impl BarCloseCache {
@@ -276,6 +400,7 @@ impl BarCloseCache {
         self.btc_fingerprint = 0;
         self.btc_close_by_ts.clear();
         self.exit_confirm_by_asset.clear();
+        self.in_rotational_chop = false;
     }
 
     pub fn len(&self) -> usize {
@@ -391,6 +516,34 @@ impl BarCloseCache {
         let lookback_24h = (6.0 * norm_mult).round().max(1.0) as usize;
         let market_beta_opt = compute_market_beta_from_map(bars, btc_close_by_ts, asset);
 
+        let eff_bar_hours = infer_bar_hours(bars);
+        let ema24_span_bars = (24.0 / eff_bar_hours).round().max(2.0) as usize;
+        let ema24_1h = compute_ema24_1h_bars(bars, ema24_span_bars);
+        let unfloored_atr_1h = if raw_atr.is_finite() {
+            raw_atr / eff_bar_hours.max(0.25).sqrt()
+        } else {
+            0.0
+        };
+        let (er_tail_closes, er_tail_len) = extract_hourly_er_tail(bars, eff_bar_hours);
+        let last_close_opt = bars.last().map(|b| b.close);
+        let closed_px = last_close_opt
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .unwrap_or(0.0);
+        let er_12h = compute_er_from_tail(
+            &er_tail_closes[..er_tail_len],
+            last_close_opt,
+            closed_px,
+            12,
+            6,
+        );
+        let er_24h = compute_er_from_tail(
+            &er_tail_closes[..er_tail_len],
+            last_close_opt,
+            closed_px,
+            24,
+            12,
+        );
+
         let entry = CachedBarIndicators {
             bar_fingerprint: fp,
             wall_clock_normalize,
@@ -424,6 +577,13 @@ impl BarCloseCache {
             channel_low_18,
             btc_fingerprint: btc_fp,
             market_beta_opt,
+            ema24_span_bars,
+            ema24_1h,
+            unfloored_atr_1h,
+            er_12h,
+            er_24h,
+            er_tail_closes,
+            er_tail_len,
         };
         self.entries.insert(asset.id, entry.clone());
         entry
@@ -566,7 +726,14 @@ pub struct PrecomputedAssetFeatures {
     pub last_bar_vol: f64,
     pub channel_high_18: f64,
     pub channel_low_18: f64,
+    pub ema24_1h: f64,
+    pub unfloored_atr_1h: f64,
+    pub er_12h: Option<f64>,
+    pub er_24h: Option<f64>,
 }
+
+/// Alias matching the v2 Mainnet-Hardened live per-asset feature bundle naming.
+pub type LiveAssetFeatures = PrecomputedAssetFeatures;
 
 /// Single-pass per-cycle feature bundle shared across S1, S2, S3, and Breadth (`Sec. 8`).
 #[derive(Debug, Clone)]
@@ -576,6 +743,7 @@ pub struct CycleFeatureCache {
     pub prelim_breadth_bull: f64,
     pub eligible_coin_count: i32,
     pub avg_eligible_funding: f64,
+    pub univ_er_12h: Option<f64>,
 }
 
 impl CycleFeatureCache {
@@ -613,6 +781,10 @@ impl CycleFeatureCache {
         let mut bull_count = 0.0;
         let mut eligible_funding_sum = 0.0;
         let mut eligible_funding_count = 0usize;
+        let mut tier1_er_sum = 0.0;
+        let mut tier1_er_count = 0usize;
+        let mut elig_er_sum = 0.0;
+        let mut elig_er_count = 0usize;
 
         for asset in assets {
             let bars: &[OhlcvBar] = bars_by_asset
@@ -676,11 +848,62 @@ impl CycleFeatureCache {
                 live_px,
             );
 
+            let dup_tol = if live_px.is_finite() && live_px > 0.0 {
+                (live_px * 1e-6).max(1e-12)
+            } else {
+                0.0
+            };
+            let ema24_1h = if cached.bars_len == 0 {
+                if live_px.is_finite() && live_px > 0.0 {
+                    live_px
+                } else {
+                    0.0
+                }
+            } else if live_px.is_finite()
+                && live_px > 0.0
+                && cached
+                    .last_bar_close
+                    .is_none_or(|c| !c.is_finite() || (live_px - c).abs() > dup_tol)
+            {
+                ema_step(cached.ema24_1h, live_px, cached.ema24_span_bars as f64)
+            } else {
+                cached.ema24_1h
+            };
+            let unfloored_atr_1h = cached.unfloored_atr_1h;
+            let er_12h = compute_er_from_tail(
+                &cached.er_tail_closes[..cached.er_tail_len],
+                cached.last_bar_close,
+                live_px,
+                12,
+                6,
+            );
+            let er_24h = compute_er_from_tail(
+                &cached.er_tail_closes[..cached.er_tail_len],
+                cached.last_bar_close,
+                live_px,
+                24,
+                12,
+            );
+
             if (asset.is_core_eligible || asset.is_event_eligible)
                 && asset.day_volume_usdc.is_finite()
                 && asset.day_volume_usdc > 0.0
             {
                 eligible_coin_count += 1;
+                if quality.passes_quality {
+                    if let Some(er) = er_12h.filter(|v| v.is_finite()) {
+                        elig_er_sum += er;
+                        elig_er_count += 1;
+                        if asset.max_leverage.is_finite()
+                            && asset.max_leverage >= 10.0
+                            && asset.open_interest_usdc.is_finite()
+                            && asset.open_interest_usdc >= 1_000_000.0
+                        {
+                            tier1_er_sum += er;
+                            tier1_er_count += 1;
+                        }
+                    }
+                }
                 if asset.funding_rate_hourly.is_finite() {
                     eligible_funding_sum += asset.funding_rate_hourly;
                     eligible_funding_count += 1;
@@ -743,6 +966,10 @@ impl CycleFeatureCache {
                     last_bar_vol: cached.last_bar_vol,
                     channel_high_18: cached.channel_high_18,
                     channel_low_18: cached.channel_low_18,
+                    ema24_1h,
+                    unfloored_atr_1h,
+                    er_12h,
+                    er_24h,
                 },
             );
         }
@@ -760,6 +987,13 @@ impl CycleFeatureCache {
         } else {
             eligible_funding_sum / (eligible_funding_count as f64)
         };
+        let univ_er_12h = if tier1_er_count >= 3 {
+            Some((tier1_er_sum / (tier1_er_count as f64)).clamp(0.0, 1.0))
+        } else if elig_er_count >= 3 {
+            Some((elig_er_sum / (elig_er_count as f64)).clamp(0.0, 1.0))
+        } else {
+            None
+        };
 
         Self {
             btc_close_by_ts,
@@ -767,6 +1001,7 @@ impl CycleFeatureCache {
             prelim_breadth_bull,
             eligible_coin_count,
             avg_eligible_funding,
+            univ_er_12h,
         }
     }
 
@@ -777,6 +1012,23 @@ impl CycleFeatureCache {
             self.eligible_coin_count,
             self.avg_eligible_funding,
             0,
+            cfg,
+        )
+    }
+
+    /// Computes initial [`RegimeGateState`] with `RotationalChop` hysteresis prior to running sleeves.
+    pub fn initial_regime_gate_with_chop(
+        &self,
+        prev_in_chop: bool,
+        cfg: &RegimeGateConfig,
+    ) -> RegimeGateState {
+        compute_regime_gate_state_with_chop(
+            self.prelim_breadth_bull,
+            self.eligible_coin_count,
+            self.avg_eligible_funding,
+            0,
+            self.univ_er_12h,
+            prev_in_chop,
             cfg,
         )
     }
@@ -810,5 +1062,123 @@ impl CycleFeatureCache {
             market_regime_label,
             eligible_coin_count: self.eligible_coin_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_asset(id: i64, coin: &str, mark_price: f64, oi: f64, max_lev: f64) -> ExchangeAsset {
+        ExchangeAsset {
+            id,
+            symbol: format!("{coin}-USDC"),
+            coin: coin.to_string(),
+            asset_index: id as u32,
+            sz_decimals: 2,
+            tick_size: 0.01,
+            lot_step_size: 0.01,
+            max_leverage: max_lev,
+            mark_price,
+            mid_price: mark_price,
+            oracle_price: mark_price,
+            funding_rate_hourly: 0.0,
+            day_volume_usdc: 20_000_000.0,
+            open_interest_usdc: oi,
+            prev_day_price: mark_price,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn mk_series(asset_id: i64, tf: &str, step_ms: i64, closes: &[f64]) -> Vec<OhlcvBar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let open = if i == 0 { c } else { closes[i - 1] };
+                OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id,
+                    timeframe: tf.to_string(),
+                    timestamp_ms: 1_700_000_000_000 + (i as i64) * step_ms,
+                    open,
+                    high: open.max(c) * 1.005,
+                    low: open.min(c) * 0.995,
+                    close: c,
+                    volume: 100_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_chop_features_ema24_unfloored_atr_er12_er24_and_univ_er() {
+        // 1. Short history (< 6 steps) -> both er_12h and er_24h are None
+        let short_closes = vec![100.0, 101.0, 102.0, 103.0, 104.0, 105.0]; // 5 steps
+        let a_short = mk_asset(1, "SHORT", 105.0, 20_000_000.0, 20.0);
+        let mut map = HashMap::new();
+        map.insert(1, mk_series(1, "1h", 3_600_000, &short_closes));
+        let mut cache = BarCloseCache::new();
+        let fc_short = CycleFeatureCache::build(std::slice::from_ref(&a_short), &map, &mut cache);
+        let f1 = &fc_short.per_asset[&1];
+        assert_eq!(f1.er_12h, None);
+        assert_eq!(f1.er_24h, None);
+        assert_eq!(fc_short.univ_er_12h, None);
+
+        // Live tick moving away from last close adds 1 step -> 6 steps -> er_12h becomes Some(1.0)
+        let mut a_short_live = a_short.clone();
+        a_short_live.mark_price = 106.0;
+        let fc_short_live = CycleFeatureCache::build(&[a_short_live], &map, &mut cache);
+        assert!((fc_short_live.per_asset[&1].er_12h.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(fc_short_live.per_asset[&1].er_24h, None);
+
+        // 2. Alternating 1h chop series (25 bars = 24 steps) -> er_12h ~ 0, er_24h ~ 0
+        let chop_closes: Vec<f64> = (0..25)
+            .map(|i| if i % 2 == 0 { 100.0 } else { 102.0 })
+            .collect();
+        // 3. Monotonic 15m series (100 bars = 25 hours, sampled at 4-bar hourly stride) -> er_12h = 1.0, unfloored_atr_1h = 2 * raw_atr
+        let trend_15m: Vec<f64> = (0..100).map(|i| 100.0 + (i as f64) * 0.25).collect();
+
+        let a2 = mk_asset(2, "CHOP1", 100.0, 20_000_000.0, 20.0);
+        let a3 = mk_asset(3, "CHOP2", 100.0, 20_000_000.0, 20.0);
+        let a4 = mk_asset(
+            4,
+            "TREND15M",
+            *trend_15m.last().unwrap(),
+            20_000_000.0,
+            20.0,
+        );
+
+        let mut map2 = HashMap::new();
+        map2.insert(2, mk_series(2, "1h", 3_600_000, &chop_closes));
+        map2.insert(3, mk_series(3, "1h", 3_600_000, &chop_closes));
+        map2.insert(4, mk_series(4, "15m", 900_000, &trend_15m));
+
+        let mut cache2 = BarCloseCache::new();
+        let fc = CycleFeatureCache::build(&[a2, a3, a4], &map2, &mut cache2);
+        assert!((fc.per_asset[&2].er_12h.unwrap() - 0.0).abs() < 1e-9);
+        assert!((fc.per_asset[&2].er_24h.unwrap() - 0.0).abs() < 1e-9);
+        assert!((fc.per_asset[&4].er_12h.unwrap() - 1.0).abs() < 1e-9);
+        assert!((fc.per_asset[&4].er_24h.unwrap() - 1.0).abs() < 1e-9);
+        // 15m unfloored_atr_1h = raw_atr / sqrt(0.25) = 2.0 * raw_atr
+        let f4 = &fc.per_asset[&4];
+        assert!((f4.unfloored_atr_1h - f4.quality.raw_atr * 2.0).abs() < 1e-9);
+        // univ_er_12h = (0 + 0 + 1) / 3 = 0.333333...
+        assert!((fc.univ_er_12h.unwrap() - (1.0 / 3.0)).abs() < 1e-6);
+
+        // 4. BarCloseCache serde default for in_rotational_chop
+        let empty_cache: BarCloseCache = serde_json::from_str("{}").unwrap();
+        assert!(!empty_cache.in_rotational_chop);
+        cache2.in_rotational_chop = true;
+        let roundtrip: BarCloseCache =
+            serde_json::from_str(&serde_json::to_string(&cache2).unwrap()).unwrap();
+        assert!(roundtrip.in_rotational_chop);
     }
 }
