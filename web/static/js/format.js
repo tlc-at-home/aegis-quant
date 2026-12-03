@@ -416,12 +416,105 @@ export function populatePnlElement(el, pnlUsdc, pnlPct, extraClass = '') {
   }
 }
 
-function fmtUsdAndPctText(usdc, pct) {
+function fmtUsdAndPctText(usdc, pct, pctSuffix = '') {
   const numUsd = toFiniteNumber(usdc);
   if (numUsd === null) return '—';
   const usdStr = fmtSignedPnlUsd(numUsd);
   const pctStr = fmtPnlCellPct(numUsd, pct);
-  return pctStr !== null ? `${usdStr} (${pctStr})` : usdStr;
+  return pctStr !== null ? `${usdStr} (${pctStr}${pctSuffix})` : usdStr;
+}
+
+function fmtRoePctText(pnlUsdc, marginLocked) {
+  const numPnl = toFiniteNumber(pnlUsdc);
+  const numMargin = toFiniteNumber(marginLocked);
+  if (numPnl === null || numMargin === null || !(numMargin > 0)) return '—';
+  const roePct = (numPnl / numMargin) * 100.0;
+  const pctStr = fmtPnlCellPct(numPnl, roePct);
+  return pctStr !== null ? `${pctStr} ROE` : '—';
+}
+
+function normalizeCoinKey(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const head = trimmed.split(/[\/\-:]/)[0] || trimmed;
+  return head.trim().toUpperCase();
+}
+
+function parsePositionLeverageMap(dash) {
+  const raw = getConfigValueFromDash(dash, 'live_exchange_position_leverage_json', '');
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function formatLeverageMultiplier(lev) {
+  const rounded = Math.round(lev);
+  if (Math.abs(lev - rounded) < 0.05) {
+    return `${rounded}x`;
+  }
+  return `${lev.toFixed(1)}x`;
+}
+
+function resolvePositionLeverageAndMargin(
+  dash,
+  { assetId, symbol, coin, entryNotional, isOpen }
+) {
+  const coinKey = normalizeCoinKey(coin || symbol);
+  if (!coinKey && (assetId === null || assetId === undefined)) return null;
+
+  const leverageMap = parsePositionLeverageMap(dash);
+  const synced = coinKey
+    ? leverageMap[coinKey] ?? leverageMap[String(coin || '').trim().toUpperCase()]
+    : null;
+  if (synced && typeof synced === 'object') {
+    const lev = toFiniteNumber(synced.leverage);
+    if (lev !== null && lev >= 1) {
+      const levType =
+        String(synced.leverage_type || 'cross').toLowerCase() === 'isolated'
+          ? 'isolated'
+          : 'cross';
+      const syncedMargin =
+        isOpen && synced.open === true ? toFiniteNumber(synced.margin_used_usdc) : null;
+      const marginLocked =
+        syncedMargin !== null && syncedMargin > 0
+          ? syncedMargin
+          : entryNotional !== null && entryNotional > 0
+          ? entryNotional / lev
+          : null;
+      if (marginLocked !== null && marginLocked > 0) {
+        return {
+          leverage: lev,
+          leverageType: levType,
+          marginLocked,
+          isEstimated: false,
+          badgeLabel: `${formatLeverageMultiplier(lev)} ${levType}`,
+        };
+      }
+    }
+  }
+
+  const assets = Array.isArray(dash?.exchange_assets) ? dash.exchange_assets : [];
+  const matchedAsset =
+    (assetId !== null && assetId !== undefined
+      ? assets.find((a) => Number(a?.id) === Number(assetId))
+      : null) ||
+    (coinKey ? assets.find((a) => normalizeCoinKey(a?.coin || a?.symbol) === coinKey) : null);
+  const maxLev = toFiniteNumber(matchedAsset?.max_leverage);
+  if (maxLev !== null && maxLev >= 1 && entryNotional !== null && entryNotional > 0) {
+    return {
+      leverage: maxLev,
+      leverageType: 'max',
+      marginLocked: entryNotional / maxLev,
+      isEstimated: true,
+      badgeLabel: `~${formatLeverageMultiplier(maxLev)} max`,
+    };
+  }
+
+  return null;
 }
 
 export function buildClosedPnlBreakdown(p, dash) {
@@ -467,10 +560,82 @@ export function buildClosedPnlBreakdown(p, dash) {
     feesAreEstimated = true;
   }
 
+  const marginInfo = resolvePositionLeverageAndMargin(dash, {
+    assetId: p?.asset_id,
+    symbol,
+    coin: p?.coin,
+    entryNotional,
+    isOpen: false,
+  });
+
   const hlClosePnl = grossPnlUsdc !== null ? grossPnlUsdc - exitFee : null;
   const hlDiff =
     netPnlUsdc !== null && hlClosePnl !== null ? netPnlUsdc - hlClosePnl : null;
   const estSuffix = feesAreEstimated ? ' (est.)' : '';
+
+  const rows = [
+    {
+      label: 'Entry Amount (Size)',
+      valueText: entryNotional !== null && entryNotional > 0 ? fmtUsd(entryNotional, 2) : '—',
+      toneClass: '',
+    },
+    {
+      label: 'Exit Value (HL Trade Value)',
+      valueText: exitNotional !== null && exitNotional > 0 ? fmtUsd(exitNotional, 2) : '—',
+      toneClass: '',
+    },
+  ];
+  if (marginInfo) {
+    rows.push({
+      label: `Margin Locked (${marginInfo.badgeLabel})`,
+      valueText: fmtUsd(marginInfo.marginLocked, 2),
+      toneClass: '',
+    });
+  }
+  rows.push(
+    {
+      label: 'Gross Diff vs Entry',
+      valueText: fmtUsdAndPctText(grossPnlUsdc, grossPnlPct),
+      toneClass: pnlCellToneClass(grossPnlUsdc),
+    },
+    {
+      label: `Entry Fee${estSuffix}`,
+      valueText: entryFee > 0.00005 ? fmtSignedPnlUsd(-entryFee) : '$0.00',
+      toneClass: entryFee > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+    },
+    {
+      label: `Exit Fee${estSuffix} (HL Fee)`,
+      valueText: exitFee > 0.00005 ? fmtSignedPnlUsd(-exitFee) : '$0.00',
+      toneClass: exitFee > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+    },
+    {
+      label: 'Funding Accrued',
+      valueText: fmtSignedPnlUsd(fundingAccrued),
+      toneClass: pnlCellToneClass(fundingAccrued),
+    },
+    {
+      label: 'Net Return (After Fees)',
+      valueText: fmtUsdAndPctText(netPnlUsdc, netPnlPct, marginInfo ? ' size' : ''),
+      toneClass: pnlCellToneClass(netPnlUsdc),
+      isTotal: true,
+    }
+  );
+  if (marginInfo) {
+    rows.push({
+      label: marginInfo.isEstimated
+        ? `Net ROE (on ~${fmtUsd(marginInfo.marginLocked, 2)})`
+        : `Net ROE (on ${fmtUsd(marginInfo.marginLocked, 2)})`,
+      valueText: fmtRoePctText(netPnlUsdc, marginInfo.marginLocked),
+      toneClass: pnlCellToneClass(netPnlUsdc),
+      isRoe: true,
+    });
+  }
+
+  const note = !marginInfo
+    ? '% = Return ÷ Entry Amount (unleveraged). HL ROE% multiplies by coin leverage.'
+    : marginInfo.isEstimated
+    ? `Size % = Return ÷ Entry Amount · ROE % estimated using coin max leverage (${marginInfo.badgeLabel}).`
+    : `Size % = Return ÷ Entry Amount · ROE % = Return ÷ Margin Locked (${marginInfo.badgeLabel}).`;
 
   return {
     key,
@@ -481,44 +646,7 @@ export function buildClosedPnlBreakdown(p, dash) {
     netPnlPct,
     grossPnlUsdc,
     grossPnlPct,
-    rows: [
-      {
-        label: 'Entry Amount',
-        valueText: entryNotional !== null && entryNotional > 0 ? fmtUsd(entryNotional, 2) : '—',
-        toneClass: '',
-      },
-      {
-        label: 'Exit Value (HL Trade Value)',
-        valueText: exitNotional !== null && exitNotional > 0 ? fmtUsd(exitNotional, 2) : '—',
-        toneClass: '',
-      },
-      {
-        label: 'Gross Diff vs Entry',
-        valueText: fmtUsdAndPctText(grossPnlUsdc, grossPnlPct),
-        toneClass: pnlCellToneClass(grossPnlUsdc),
-      },
-      {
-        label: `Entry Fee${estSuffix}`,
-        valueText: entryFee > 0.00005 ? fmtSignedPnlUsd(-entryFee) : '$0.00',
-        toneClass: entryFee > 0.00005 ? 'pnl-neg' : 'pnl-flat',
-      },
-      {
-        label: `Exit Fee${estSuffix} (HL Fee)`,
-        valueText: exitFee > 0.00005 ? fmtSignedPnlUsd(-exitFee) : '$0.00',
-        toneClass: exitFee > 0.00005 ? 'pnl-neg' : 'pnl-flat',
-      },
-      {
-        label: 'Funding Accrued',
-        valueText: fmtSignedPnlUsd(fundingAccrued),
-        toneClass: pnlCellToneClass(fundingAccrued),
-      },
-      {
-        label: 'Net Return (After Fees)',
-        valueText: fmtUsdAndPctText(netPnlUsdc, netPnlPct),
-        toneClass: pnlCellToneClass(netPnlUsdc),
-        isTotal: true,
-      },
-    ],
+    rows,
     footerTitle: 'Hyperliquid Comparison',
     footerLines: [
       {
@@ -532,7 +660,7 @@ export function buildClosedPnlBreakdown(p, dash) {
         toneClass: pnlCellToneClass(hlDiff),
       },
     ],
-    note: '% = Return ÷ Entry Amount (unleveraged). HL ROE% multiplies by coin leverage.',
+    note,
   };
 }
 
@@ -568,6 +696,91 @@ export function buildOpenPnlBreakdown(heldItem, dash) {
       ? (estCloseNet / entryNotional) * 100.0
       : null;
 
+  const marginInfo = resolvePositionLeverageAndMargin(dash, {
+    assetId: heldItem?.asset_id,
+    symbol,
+    coin: heldItem?.coin,
+    entryNotional,
+    isOpen: true,
+  });
+
+  const rows = [
+    {
+      label: 'Entry Amount (Size)',
+      valueText: entryNotional !== null && entryNotional > 0 ? fmtUsd(entryNotional, 2) : '—',
+      toneClass: '',
+    },
+    {
+      label: 'Current Mark Value',
+      valueText: markNotional !== null && markNotional > 0 ? fmtUsd(markNotional, 2) : '—',
+      toneClass: '',
+    },
+  ];
+  if (marginInfo) {
+    rows.push({
+      label: `Margin Locked (${marginInfo.badgeLabel})`,
+      valueText: fmtUsd(marginInfo.marginLocked, 2),
+      toneClass: '',
+    });
+  }
+  rows.push(
+    {
+      label: 'Gross Diff vs Entry',
+      valueText: fmtUsdAndPctText(grossPnlUsdc, grossPnlPct),
+      toneClass: pnlCellToneClass(grossPnlUsdc),
+    },
+    {
+      label: 'Entry Fees Paid',
+      valueText: feesPaid > 0.00005 ? fmtSignedPnlUsd(-feesPaid) : '$0.00',
+      toneClass: feesPaid > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+    },
+    {
+      label: 'Funding Accrued',
+      valueText: fmtSignedPnlUsd(fundingAccrued),
+      toneClass: pnlCellToneClass(fundingAccrued),
+    },
+    {
+      label: 'Net Return (Accrued)',
+      valueText: fmtUsdAndPctText(netPnlUsdc, netPnlPct, marginInfo ? ' size' : ''),
+      toneClass: pnlCellToneClass(netPnlUsdc),
+      isTotal: true,
+    }
+  );
+  if (marginInfo) {
+    rows.push({
+      label: marginInfo.isEstimated
+        ? `Net ROE (on ~${fmtUsd(marginInfo.marginLocked, 2)})`
+        : `Net ROE (on ${fmtUsd(marginInfo.marginLocked, 2)})`,
+      valueText: fmtRoePctText(netPnlUsdc, marginInfo.marginLocked),
+      toneClass: pnlCellToneClass(netPnlUsdc),
+      isRoe: true,
+    });
+  }
+
+  const hlUpnlLine = marginInfo
+    ? {
+        label: 'HL Positions "uPnL" (Gross / ROE)',
+        valueText:
+          grossPnlUsdc !== null
+            ? `${fmtSignedPnlUsd(grossPnlUsdc)} (${fmtRoePctText(
+                grossPnlUsdc,
+                marginInfo.marginLocked
+              )})`
+            : '—',
+        toneClass: pnlCellToneClass(grossPnlUsdc),
+      }
+    : {
+        label: 'HL Positions "uPnL" (Gross)',
+        valueText: fmtSignedPnlUsd(grossPnlUsdc),
+        toneClass: pnlCellToneClass(grossPnlUsdc),
+      };
+
+  const note = !marginInfo
+    ? '% = Return ÷ Entry Amount (unleveraged). HL ROE% multiplies by coin leverage.'
+    : marginInfo.isEstimated
+    ? `Size % = Return ÷ Entry Amount · ROE % estimated using coin max leverage (${marginInfo.badgeLabel}) until exchange leverage syncs.`
+    : `Size % = Return ÷ Entry Amount · ROE % = Return ÷ Margin Locked (${marginInfo.badgeLabel}).`;
+
   return {
     key,
     symbol,
@@ -577,53 +790,17 @@ export function buildOpenPnlBreakdown(heldItem, dash) {
     netPnlPct,
     grossPnlUsdc,
     grossPnlPct,
-    rows: [
-      {
-        label: 'Entry Amount',
-        valueText: entryNotional !== null && entryNotional > 0 ? fmtUsd(entryNotional, 2) : '—',
-        toneClass: '',
-      },
-      {
-        label: 'Current Mark Value',
-        valueText: markNotional !== null && markNotional > 0 ? fmtUsd(markNotional, 2) : '—',
-        toneClass: '',
-      },
-      {
-        label: 'Gross Diff vs Entry',
-        valueText: fmtUsdAndPctText(grossPnlUsdc, grossPnlPct),
-        toneClass: pnlCellToneClass(grossPnlUsdc),
-      },
-      {
-        label: 'Entry Fees Paid',
-        valueText: feesPaid > 0.00005 ? fmtSignedPnlUsd(-feesPaid) : '$0.00',
-        toneClass: feesPaid > 0.00005 ? 'pnl-neg' : 'pnl-flat',
-      },
-      {
-        label: 'Funding Accrued',
-        valueText: fmtSignedPnlUsd(fundingAccrued),
-        toneClass: pnlCellToneClass(fundingAccrued),
-      },
-      {
-        label: 'Net Return (Accrued)',
-        valueText: fmtUsdAndPctText(netPnlUsdc, netPnlPct),
-        toneClass: pnlCellToneClass(netPnlUsdc),
-        isTotal: true,
-      },
-    ],
+    rows,
     footerTitle: 'Hyperliquid Comparison',
     footerLines: [
-      {
-        label: 'HL Positions "uPnL" (Gross)',
-        valueText: fmtSignedPnlUsd(grossPnlUsdc),
-        toneClass: pnlCellToneClass(grossPnlUsdc),
-      },
+      hlUpnlLine,
       {
         label: `Est. Net If Market Closed (-${takerBps.toFixed(1)} bps)`,
         valueText: fmtUsdAndPctText(estCloseNet, estClosePct),
         toneClass: pnlCellToneClass(estCloseNet),
       },
     ],
-    note: '% = Return ÷ Entry Amount (unleveraged). HL ROE% multiplies by coin leverage.',
+    note,
   };
 }
 
@@ -698,7 +875,7 @@ export function buildVaultPnlBreakdown(v, mode = 'cur') {
         toneClass: pnlCellToneClass(netPnlUsdc),
       },
     ],
-    note: '% = Net Return ÷ Implied Cost Basis (Vault Equity − Net PnL).',
+    note: '% = Net Return ÷ Implied Cost Basis (1x deposited equity — ROE equals Return %).',
   };
 }
 
@@ -782,17 +959,22 @@ export function renderPnlBreakdownPopoverContent(popoverEl, spec) {
     h('span', { className: 'pnl-pop-cat', text: spec.categoryLabel })
   );
 
-  const rowEls = (spec.rows || []).map((r) =>
-    h(
+  const rowEls = (spec.rows || []).map((r) => {
+    const rowClass = r.isTotal
+      ? 'pnl-pop-row is-total'
+      : r.isRoe
+      ? 'pnl-pop-row is-roe'
+      : 'pnl-pop-row';
+    return h(
       'div',
-      { className: r.isTotal ? 'pnl-pop-row is-total' : 'pnl-pop-row' },
+      { className: rowClass },
       h('span', { className: 'pnl-pop-label', text: r.label }),
       h('span', {
         className: r.toneClass ? `pnl-pop-val ${r.toneClass}` : 'pnl-pop-val',
         text: r.valueText,
       })
-    )
-  );
+    );
+  });
 
   const footerRowEls = (spec.footerLines || []).map((f) =>
     h(

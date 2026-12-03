@@ -32,6 +32,7 @@ import {
   populateInteractivePnlCell,
   isPreCapHolding,
   getConfigFloatFromDash,
+  getConfigValueFromDash,
   h,
   populatePnlElement,
   createAddressChip,
@@ -752,6 +753,15 @@ export function renderPriorityAndWorkingTable(dash, forceRender = false) {
   attachRowSortData(tbody, visibleEntries, PRIORITY_ORDERED_SORT_EXTRACTORS);
 }
 
+function getLeverageFingerprintPart(dash) {
+  return [
+    getConfigValueFromDash(dash, 'live_exchange_position_leverage_json', ''),
+    ((dash && dash.exchange_assets) || [])
+      .map((a) => `${a.id}:${a.max_leverage ?? ''}`)
+      .join(','),
+  ];
+}
+
 export function renderOpenHoldingsTable(dash, forceRender = false) {
   const tbody = getEl('tbody-assets-held');
   const pill = getEl('held-count-pill');
@@ -802,6 +812,7 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
     dash?.execution_mode,
     pmHealth.failed_symbols,
     pmHealth.unfilled_stop_breach_symbols,
+    getLeverageFingerprintPart(dash),
     Array.from(state.closingPositionIds),
     Array.from(state.closingSymbols),
     sortSpec,
@@ -1044,7 +1055,7 @@ export function renderClosedPositionsTable(dash, force = false) {
   const sortSpec = state.tableSort['table-closed-positions'];
   const rawClosed =
     (dash && (dash.recent_closed_positions || dash.closed_positions)) || [];
-  const fp = computeFingerprint([rawClosed, query, sortSpec]);
+  const fp = computeFingerprint([rawClosed, query, sortSpec, getLeverageFingerprintPart(dash)]);
   if (!force && !isSectionDirty('closed', fp)) return;
 
   if (hasDegradedSection(dash, 'recent_closed_positions') && rawClosed.length === 0) {

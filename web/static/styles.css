@@ -3525,7 +3525,7 @@ dialog.aegis-native-dialog.run-mode-modal {
 
 [popover].pnl-breakdown-popover {
   box-sizing: border-box;
-  width: min(360px, calc(100vw - 24px));
+  width: min(378px, calc(100vw - 24px));
   padding: 12px 14px;
   border-radius: 10px;
   background-color: #080d1a;
@@ -3683,6 +3683,20 @@ dialog.aegis-native-dialog.run-mode-modal {
 }
 
 .pnl-pop-row.is-total .pnl-pop-val {
+  font-weight: 800;
+}
+
+.pnl-pop-row.is-roe {
+  margin-top: 1px;
+  padding-top: 2px;
+}
+
+.pnl-pop-row.is-roe .pnl-pop-label {
+  color: var(--neon-cyan);
+  font-weight: 600;
+}
+
+.pnl-pop-row.is-roe .pnl-pop-val {
   font-weight: 800;
 }
 

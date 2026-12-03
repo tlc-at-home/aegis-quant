@@ -81,6 +81,7 @@ export const DEFAULT_IMMUTABLE_SECURITY_KEYS = new Set([
   'live_exchange_account_mode',
   'live_exchange_perp_margin_equity_usdc',
   'live_exchange_portfolio_pnl_json',
+  'live_exchange_position_leverage_json',
   'live_exchange_maker_fee_bps',
   'live_exchange_taker_fee_bps',
   'priority_monitor_health_json',

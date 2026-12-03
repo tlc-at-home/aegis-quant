@@ -2102,6 +2102,7 @@ async fn test_web_readonly_telemetry_keys_rejected_403() {
         "live_exchange_account_mode",
         "live_exchange_perp_margin_equity_usdc",
         "live_exchange_portfolio_pnl_json",
+        "live_exchange_position_leverage_json",
     ];
 
     for key in readonly_keys {

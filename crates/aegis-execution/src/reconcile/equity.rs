@@ -9,8 +9,9 @@ use aegis_core::{
 };
 use aegis_db::DatabaseManager;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub const VAULT_SYNC_MIN_INTERVAL_MS: i64 = 60_000;
@@ -34,6 +35,20 @@ pub const CLIFF_WARN_DEDUP_WINDOW_MS: i64 = 300_000;
 
 /// Hard upper bound (`<= 256`) on all per-`(db_name, wallet)` in-memory reconciliation maps (`R14-W4`).
 pub const MAX_EQUITY_STATE_MAP_ENTRIES: usize = 256;
+
+/// Hard upper bound on persisted per-coin position leverage entries in `system_config`.
+pub const MAX_PERSISTED_POSITION_LEVERAGE_ENTRIES: usize = 200;
+
+/// Per-coin Hyperliquid position leverage, margin mode, and margin locked snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionLeverageEntry {
+    pub leverage: f64,
+    pub margin_used_usdc: f64,
+    pub leverage_type: String,
+    pub open: bool,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
 
 type ThrottleKey = (String, String);
 
@@ -427,6 +442,124 @@ pub fn extract_perp_equity_metrics(ch_state: &Value) -> (f64, f64, f64) {
     (perp_eq, margin_used, w_eq)
 }
 
+/// Extracts per-coin leverage, margin type (`cross`/`isolated`), and `marginUsed` for every open
+/// position in Hyperliquid `clearinghouseState.assetPositions`.
+pub fn extract_position_leverage_map(ch_state: &Value) -> BTreeMap<String, PositionLeverageEntry> {
+    let mut map = BTreeMap::new();
+    if let Some(arr) = ch_state.get("assetPositions").and_then(Value::as_array) {
+        for item in arr {
+            let pos = item.get("position").unwrap_or(item);
+            let raw_coin = pos.get("coin").and_then(Value::as_str).unwrap_or("").trim();
+            let szi = parse_hl_f64(pos.get("szi"));
+            if raw_coin.is_empty() || szi.abs() <= 1e-9 {
+                continue;
+            }
+            let Ok((_, coin)) = normalize_hyperliquid_symbol(raw_coin) else {
+                continue;
+            };
+            let coin_upper = coin.to_ascii_uppercase();
+            let margin_used_usdc = round_dp(parse_hl_f64(pos.get("marginUsed")).max(0.0), 4);
+            let raw_lev = parse_hl_f64(pos.pointer("/leverage/value"));
+            let leverage = if raw_lev.is_finite() && raw_lev >= 1.0 {
+                raw_lev
+            } else {
+                let position_val = parse_hl_f64(pos.get("positionValue")).abs();
+                if position_val > 0.0 && margin_used_usdc > 1e-6 {
+                    (position_val / margin_used_usdc).clamp(1.0, 200.0)
+                } else {
+                    0.0
+                }
+            };
+            if !leverage.is_finite() || leverage < 1.0 {
+                continue;
+            }
+            let raw_type = pos
+                .pointer("/leverage/type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let leverage_type = if raw_type == "isolated" {
+                "isolated".to_string()
+            } else {
+                "cross".to_string()
+            };
+            map.insert(
+                coin_upper,
+                PositionLeverageEntry {
+                    leverage: round_dp(leverage, 2),
+                    margin_used_usdc,
+                    leverage_type,
+                    open: true,
+                    updated_at_ms: 0,
+                },
+            );
+        }
+    }
+    map
+}
+
+/// Merges freshly observed open position leverages with persisted JSON, marking closed coins
+/// `open: false` (zeroing `margin_used_usdc` while preserving last known `leverage` and
+/// `leverage_type`). Returns `None` if nothing semantically changed, avoiding redundant DB writes.
+pub fn merge_position_leverage_json(
+    existing_raw: &str,
+    fresh_open: &BTreeMap<String, PositionLeverageEntry>,
+    ts: i64,
+) -> Option<String> {
+    let mut merged: BTreeMap<String, PositionLeverageEntry> = if existing_raw.trim().is_empty() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_str(existing_raw).unwrap_or_default()
+    };
+
+    let mut changed = false;
+
+    for (coin, entry) in merged.iter_mut() {
+        if !fresh_open.contains_key(coin) && (entry.open || entry.margin_used_usdc.abs() > 1e-6) {
+            entry.open = false;
+            entry.margin_used_usdc = 0.0;
+            entry.updated_at_ms = ts;
+            changed = true;
+        }
+    }
+
+    for (coin, fresh) in fresh_open {
+        let unchanged = merged.get(coin).is_some_and(|existing| {
+            existing.open
+                && existing.leverage_type == fresh.leverage_type
+                && (existing.leverage - fresh.leverage).abs() < 1e-4
+                && (existing.margin_used_usdc - fresh.margin_used_usdc).abs() < 1e-4
+        });
+        if !unchanged {
+            let mut updated = fresh.clone();
+            updated.updated_at_ms = ts;
+            merged.insert(coin.clone(), updated);
+            changed = true;
+        }
+    }
+
+    if merged.len() > MAX_PERSISTED_POSITION_LEVERAGE_ENTRIES {
+        let mut closed_keys: Vec<(i64, String)> = merged
+            .iter()
+            .filter(|(_, entry)| !entry.open)
+            .map(|(coin, entry)| (entry.updated_at_ms, coin.clone()))
+            .collect();
+        closed_keys.sort();
+        let excess = merged.len() - MAX_PERSISTED_POSITION_LEVERAGE_ENTRIES;
+        for (_, coin) in closed_keys.into_iter().take(excess) {
+            merged.remove(&coin);
+            changed = true;
+        }
+    }
+
+    if !changed || (merged.is_empty() && existing_raw.trim().is_empty()) {
+        return None;
+    }
+
+    serde_json::to_string(&merged).ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct AccountModeFetchOutcome {
     pub mode: Option<String>,
@@ -443,6 +576,7 @@ pub struct SpotUsdcFetchOutcome {
 pub struct EquitySnapshotEvaluation {
     pub perp_eq: f64,
     pub margin_used: f64,
+    pub position_leverages: BTreeMap<String, PositionLeverageEntry>,
     pub account_mode: String,
     pub fresh_account_mode: Option<String>,
     pub fresh_spot: Option<(f64, f64, Option<f64>)>,
@@ -665,6 +799,7 @@ pub fn evaluate_equity_snapshot_unlocked(
     ts: i64,
 ) -> EquitySnapshotEvaluation {
     let (perp_eq, margin_used, withdrawable) = extract_perp_equity_metrics(ch_state);
+    let position_leverages = extract_position_leverage_map(ch_state);
     let prev_live_eq = cfg.get_f64("live_exchange_equity_usdc", 0.0).max(0.0);
     let prev_perp_eq = cfg
         .get_f64("live_exchange_perp_margin_equity_usdc", 0.0)
@@ -1010,6 +1145,7 @@ pub fn evaluate_equity_snapshot_unlocked(
     EquitySnapshotEvaluation {
         perp_eq,
         margin_used,
+        position_leverages,
         account_mode,
         fresh_account_mode: mode_outcome.mode,
         fresh_spot: spot_outcome.details,
@@ -1214,6 +1350,18 @@ pub fn commit_equity_snapshot_locked(
         &format!("{:.2}", round_dp(eval.effective_withdrawable.max(0.0), 2)),
         Some("Latest synced Hyperliquid withdrawable / free margin USDC balance"),
     );
+
+    if let Some(serialized) = merge_position_leverage_json(
+        &fresh_cfg.get_str("live_exchange_position_leverage_json", ""),
+        &eval.position_leverages,
+        ts,
+    ) {
+        let _ = db.set_config_value(
+            "live_exchange_position_leverage_json",
+            &serialized,
+            Some("Cached per-coin Hyperliquid position leverage, margin type, and marginUsed snapshot JSON synced by reconciler (read-only)"),
+        );
+    }
 
     (exchange_equity_usdc, eff_cap_eq)
 }
@@ -1541,5 +1689,160 @@ mod tests {
             "unifiedAccount"
         );
         assert!((cfg2.get_f64("live_exchange_equity_usdc", 0.0) - 1890.79).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_extract_position_leverage_map_extracts_cross_isolated_and_fallback() {
+        let ch_state = json!({
+            "assetPositions": [
+                {
+                    "type": "oneWay",
+                    "position": {
+                        "coin": "PUMP",
+                        "szi": "-68640.0",
+                        "marginUsed": "18.07291",
+                        "positionValue": "180.7291",
+                        "leverage": { "type": "cross", "value": 10 }
+                    }
+                },
+                {
+                    "type": "oneWay",
+                    "position": {
+                        "coin": "BTC-USDC",
+                        "szi": "0.001",
+                        "marginUsed": "5.0",
+                        "positionValue": "100.0",
+                        "leverage": { "type": "isolated", "value": "20" }
+                    }
+                },
+                {
+                    "type": "oneWay",
+                    "position": {
+                        "coin": "ETH",
+                        "szi": "0.1",
+                        "marginUsed": "12.5",
+                        "positionValue": "250.0"
+                    }
+                },
+                {
+                    "type": "oneWay",
+                    "position": {
+                        "coin": "NEAR",
+                        "szi": "0.0",
+                        "marginUsed": "0.0",
+                        "leverage": { "type": "cross", "value": 20 }
+                    }
+                }
+            ]
+        });
+
+        let map = extract_position_leverage_map(&ch_state);
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_key("NEAR"));
+
+        let pump = &map["PUMP"];
+        assert!((pump.leverage - 10.0).abs() < 1e-6);
+        assert!((pump.margin_used_usdc - 18.0729).abs() < 1e-6);
+        assert_eq!(pump.leverage_type, "cross");
+        assert!(pump.open);
+
+        let btc = &map["BTC"];
+        assert!((btc.leverage - 20.0).abs() < 1e-6);
+        assert!((btc.margin_used_usdc - 5.0).abs() < 1e-6);
+        assert_eq!(btc.leverage_type, "isolated");
+        assert!(btc.open);
+
+        let eth = &map["ETH"];
+        assert!((eth.leverage - 20.0).abs() < 1e-6);
+        assert!((eth.margin_used_usdc - 12.5).abs() < 1e-6);
+        assert_eq!(eth.leverage_type, "cross");
+        assert!(eth.open);
+    }
+
+    #[test]
+    fn test_merge_position_leverage_json_preserves_closed_and_skips_unchanged() {
+        let mut tick1 = BTreeMap::new();
+        tick1.insert(
+            "PUMP".to_string(),
+            PositionLeverageEntry {
+                leverage: 10.0,
+                margin_used_usdc: 18.0729,
+                leverage_type: "cross".to_string(),
+                open: true,
+                updated_at_ms: 0,
+            },
+        );
+        tick1.insert(
+            "BTC".to_string(),
+            PositionLeverageEntry {
+                leverage: 20.0,
+                margin_used_usdc: 5.0,
+                leverage_type: "isolated".to_string(),
+                open: true,
+                updated_at_ms: 0,
+            },
+        );
+
+        let t0 = 1_700_000_000_000i64;
+        let json1 = merge_position_leverage_json("", &tick1, t0).expect("initial insert");
+        assert_eq!(
+            merge_position_leverage_json(&json1, &tick1, t0 + 15_000),
+            None,
+            "unchanged tick must not produce redundant JSON write"
+        );
+
+        // PUMP closes while BTC remains open
+        let mut tick2 = BTreeMap::new();
+        tick2.insert("BTC".to_string(), tick1["BTC"].clone());
+        let json2 = merge_position_leverage_json(&json1, &tick2, t0 + 30_000).expect("pump closed");
+        let parsed: BTreeMap<String, PositionLeverageEntry> = serde_json::from_str(&json2).unwrap();
+        assert!(!parsed["PUMP"].open);
+        assert!((parsed["PUMP"].margin_used_usdc - 0.0).abs() < 1e-9);
+        assert!((parsed["PUMP"].leverage - 10.0).abs() < 1e-6);
+        assert_eq!(parsed["PUMP"].leverage_type, "cross");
+        assert_eq!(parsed["PUMP"].updated_at_ms, t0 + 30_000);
+        assert!(parsed["BTC"].open);
+        assert_eq!(parsed["BTC"].updated_at_ms, t0);
+
+        // Subsequent unchanged closed+open tick also skips write
+        assert_eq!(
+            merge_position_leverage_json(&json2, &tick2, t0 + 45_000),
+            None
+        );
+
+        // Enforce MAX_PERSISTED_POSITION_LEVERAGE_ENTRIES cap keeping open entries
+        let mut seed_many = BTreeMap::new();
+        for i in 0..MAX_PERSISTED_POSITION_LEVERAGE_ENTRIES {
+            seed_many.insert(
+                format!("OLD_{i:03}"),
+                PositionLeverageEntry {
+                    leverage: 10.0,
+                    margin_used_usdc: 0.0,
+                    leverage_type: "cross".to_string(),
+                    open: false,
+                    updated_at_ms: t0 + (i as i64) * 1000,
+                },
+            );
+        }
+        let seed_json = serde_json::to_string(&seed_many).unwrap();
+        let mut open_one = BTreeMap::new();
+        open_one.insert(
+            "SOL".to_string(),
+            PositionLeverageEntry {
+                leverage: 10.0,
+                margin_used_usdc: 12.0,
+                leverage_type: "cross".to_string(),
+                open: true,
+                updated_at_ms: 0,
+            },
+        );
+        let capped_json =
+            merge_position_leverage_json(&seed_json, &open_one, t0 + 999_000).expect("capped");
+        let capped: BTreeMap<String, PositionLeverageEntry> =
+            serde_json::from_str(&capped_json).unwrap();
+        assert_eq!(capped.len(), MAX_PERSISTED_POSITION_LEVERAGE_ENTRIES);
+        assert!(capped.contains_key("SOL"));
+        assert!(!capped.contains_key("OLD_000"));
+        assert!(capped.contains_key("OLD_001"));
     }
 }

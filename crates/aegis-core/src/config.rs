@@ -431,6 +431,7 @@ pub fn default_v2_system_config_seeds(
         ("live_exchange_account_mode", "default", "string", "Latest synced Hyperliquid userAbstraction mode (default, unifiedAccount, portfolioMargin)"),
         ("live_exchange_perp_margin_equity_usdc", "0.0", "float", "Latest synced Hyperliquid perp clearinghouseState marginSummary.accountValue in USDC"),
         ("live_exchange_portfolio_pnl_json", "", "json", "Cached Hyperliquid portfolio perpDay/perpWeek/perpMonth/perpAllTime PnL snapshot JSON synced by reconciler (read-only)"),
+        ("live_exchange_position_leverage_json", "", "json", "Cached per-coin Hyperliquid position leverage, margin type, and marginUsed snapshot JSON synced by reconciler (read-only)"),
         ("live_exchange_maker_fee_bps", "0.0", "float", "Synced account Hyperliquid maker fee tier in bps (0 falls back to static maker_fee_bps; read-only)"),
         ("live_exchange_taker_fee_bps", "0.0", "float", "Synced account Hyperliquid taker fee tier in bps (0 falls back to static taker_fee_bps; read-only)"),
         ("live_vault_info_json", "", "json", "Cached Hyperliquid vault portfolio snapshot JSON synced by reconciler (read-only; segregated from perp margin)"),
@@ -1330,6 +1331,7 @@ mod tests {
         assert_eq!(find("live_exchange_account_mode"), Some("default"));
         assert_eq!(find("live_exchange_perp_margin_equity_usdc"), Some("0.0"));
         assert_eq!(find("live_exchange_portfolio_pnl_json"), Some(""));
+        assert_eq!(find("live_exchange_position_leverage_json"), Some(""));
 
         // Ensure zero duplicate keys and every non-immutable, non-empty-secret seed validates
         let mut seen = std::collections::HashSet::new();
