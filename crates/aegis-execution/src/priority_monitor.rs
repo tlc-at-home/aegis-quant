@@ -198,6 +198,7 @@ pub struct PriorityMonitor {
     pub passive_closes: PassiveCloseTracker,
     unfilled_breaches: Arc<Mutex<HashMap<i64, UnfilledBreachState>>>,
     last_confirmed_open_ms: Arc<Mutex<HashMap<i64, i64>>>,
+    consecutive_adverse_basis_sl_ticks: Arc<Mutex<HashMap<i64, u32>>>,
     health_state: Arc<Mutex<SurveillanceHealthState>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
     ws_cache: Option<Arc<WsStateCache>>,
@@ -218,6 +219,7 @@ impl PriorityMonitor {
             passive_closes: PassiveCloseTracker::new(),
             unfilled_breaches: Arc::new(Mutex::new(HashMap::new())),
             last_confirmed_open_ms: Arc::new(Mutex::new(HashMap::new())),
+            consecutive_adverse_basis_sl_ticks: Arc::new(Mutex::new(HashMap::new())),
             health_state: Arc::new(Mutex::new(SurveillanceHealthState::default())),
             alert_wakeup_tx: None,
             ws_cache: None,
@@ -670,12 +672,7 @@ impl PriorityMonitor {
                         .map(|a| a.mark_price)
                         .filter(|&p| p > 0.0)
                         .unwrap_or(h.mark_price);
-                    let ref_px = resolve_surveillance_trigger_price(
-                        asset_opt.as_ref(),
-                        live_mark,
-                        trigger_oracle_fallback_basis_bps,
-                    );
-                    passive_checks.push((h.clone(), asset_opt, side, ref_px, pending));
+                    passive_checks.push((h.clone(), asset_opt, side, live_mark, pending));
                     continue;
                 }
 
@@ -718,11 +715,6 @@ impl PriorityMonitor {
                     .map(|a| a.mark_price)
                     .filter(|&p| p > 0.0)
                     .unwrap_or(h.mark_price);
-                let surveillance_ref_px = resolve_surveillance_trigger_price(
-                    asset_opt.as_ref(),
-                    live_mark,
-                    trigger_oracle_fallback_basis_bps,
-                );
                 let is_chop = chop_pids.contains(&h.position_id);
                 let eff_risk = if is_chop {
                     chop_risk.as_ref().unwrap_or(&risk)
@@ -736,7 +728,7 @@ impl PriorityMonitor {
                         &self.db,
                         h.asset_id,
                         &cfg,
-                        surveillance_ref_px,
+                        live_mark,
                         eff_risk.limits.protective_stop_default_pct,
                     )
                 };
@@ -759,7 +751,7 @@ impl PriorityMonitor {
                 let eval = eff_risk.evaluate_1s_position_lifecycle(&StopEvaluationInput {
                     side,
                     entry_price: h.entry_price,
-                    mark_price: surveillance_ref_px,
+                    mark_price: live_mark,
                     quantity: h.quantity,
                     current_stop_px: h.protective_stop_px,
                     current_tp_px: h.take_profit_px,
@@ -771,6 +763,86 @@ impl PriorityMonitor {
                     held_duration_ms,
                     entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
                 });
+
+                let is_sl_trigger = eval.triggered
+                    && eval
+                        .exit_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("PROTECTIVE_STOP"));
+
+                if is_sl_trigger {
+                    let oracle_ref = resolve_surveillance_trigger_price(
+                        asset_opt.as_ref(),
+                        live_mark,
+                        trigger_oracle_fallback_basis_bps,
+                    );
+                    let active_stop = eval.new_protective_stop_px;
+                    let oracle_safe = (oracle_ref - live_mark).abs() > 1e-12
+                        && match side {
+                            OrderSide::Long => oracle_ref > active_stop,
+                            OrderSide::Short => oracle_ref < active_stop,
+                        };
+                    if oracle_safe {
+                        let streak = {
+                            let mut map = self.consecutive_adverse_basis_sl_ticks.lock();
+                            let entry = map.entry(h.position_id).or_insert(0);
+                            *entry = entry.saturating_add(1);
+                            *entry
+                        };
+                        if streak < 3 {
+                            let stag_eval =
+                                eff_risk.evaluate_1s_position_lifecycle(&StopEvaluationInput {
+                                    side,
+                                    entry_price: h.entry_price,
+                                    mark_price: oracle_ref,
+                                    quantity: h.quantity,
+                                    current_stop_px: h.protective_stop_px,
+                                    current_tp_px: h.take_profit_px,
+                                    highest_price_seen: h.highest_price_seen,
+                                    lowest_price_seen: h.lowest_price_seen,
+                                    atr_opt,
+                                    tick_size,
+                                    check_tp: false,
+                                    held_duration_ms,
+                                    entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
+                                });
+                            if stag_eval.triggered
+                                && stag_eval
+                                    .exit_reason
+                                    .as_deref()
+                                    .is_some_and(|r| r.starts_with("STAGNATION_TIME_STOP"))
+                            {
+                                let exit_reason = stag_eval
+                                    .exit_reason
+                                    .unwrap_or_else(|| "STAGNATION_TIME_STOP".to_string());
+                                let urgency =
+                                    if !is_live_exchange || passive_close_rest_sec == 0 {
+                                        CloseUrgency::ImmediateIoc
+                                    } else {
+                                        CloseUrgency::PassiveFirst
+                                    };
+                                triggered_exits.push(TriggeredExitItem {
+                                    held: h.clone(),
+                                    asset: asset_opt,
+                                    side,
+                                    exit_price: oracle_ref,
+                                    exit_reason,
+                                    urgency,
+                                });
+                            } else {
+                                pos_updates.push((h.position_id, live_mark, h.protective_stop_px));
+                            }
+                            continue;
+                        }
+                    }
+                    self.consecutive_adverse_basis_sl_ticks
+                        .lock()
+                        .remove(&h.position_id);
+                } else {
+                    self.consecutive_adverse_basis_sl_ticks
+                        .lock()
+                        .remove(&h.position_id);
+                }
 
                 if eval.triggered {
                     let exit_reason = eval
@@ -788,7 +860,7 @@ impl PriorityMonitor {
                         held: h.clone(),
                         asset: asset_opt,
                         side,
-                        exit_price: surveillance_ref_px,
+                        exit_price: live_mark,
                         exit_reason,
                         urgency,
                     });
@@ -806,10 +878,22 @@ impl PriorityMonitor {
                         .unwrap_or("")
                         .is_empty()
                         || h.take_profit_px <= 0.0;
+                    let safe_for_live_mark = eval.new_protective_stop_px > 0.0
+                        && live_mark.is_finite()
+                        && live_mark > 0.0
+                        && match side {
+                            OrderSide::Long => eval.new_protective_stop_px < live_mark,
+                            OrderSide::Short => eval.new_protective_stop_px > live_mark,
+                        };
+                    let (guarded_new_stop, guarded_ratcheted) = if safe_for_live_mark {
+                        (eval.new_protective_stop_px, eval.stop_ratcheted)
+                    } else {
+                        (h.protective_stop_px, false)
+                    };
                     let decision = resolve_stop_sync_decision(
                         h.protective_stop_px,
-                        eval.new_protective_stop_px,
-                        eval.stop_ratcheted,
+                        guarded_new_stop,
+                        guarded_ratcheted,
                         missing_sl,
                         missing_tp,
                     );
@@ -985,6 +1069,9 @@ impl PriorityMonitor {
             .lock()
             .retain(|pid, _| active_open_ids.contains(pid));
         self.last_confirmed_open_ms
+            .lock()
+            .retain(|pid, _| active_open_ids.contains(pid));
+        self.consecutive_adverse_basis_sl_ticks
             .lock()
             .retain(|pid, _| active_open_ids.contains(pid));
         self.passive_closes.prune_to_active(&active_open_ids);
@@ -2479,6 +2566,12 @@ impl PriorityMonitor {
             {
                 return Ok(None);
             }
+            let is_chop_pos = self
+                .db
+                .get_position_entry_reason(held.position_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r == TRIGGER_CHOP_CARRY_RV_PAIR);
             if let Some(eoid) = live_close_oid {
                 let oid_num = eoid.strip_prefix("hl-").unwrap_or(eoid);
                 let coid = format!("hl-closed-{}-{oid_num}", held.coin.to_ascii_lowercase());
@@ -2493,18 +2586,28 @@ impl PriorityMonitor {
                 exit_reason,
             )?;
 
+            let chop_cd = if is_chop_pos && risk.limits.chop_exit_cooldown_sec > 0 {
+                risk.limits.chop_exit_cooldown_sec.max(0)
+            } else {
+                0
+            };
             let (cooldown_type_opt, cooldown_sec, cd_reason) =
                 if let Some(cd_override) = cooldown_sec_override {
                     let cd_clamped = cd_override.max(0);
+                    let eff_cd = if cd_clamped > 0 && chop_cd > 0 {
+                        cd_clamped.max(chop_cd)
+                    } else {
+                        cd_clamped
+                    };
                     (
-                        (cd_clamped > 0).then_some("MANUAL"),
-                        cd_clamped,
+                        (eff_cd > 0).then_some("MANUAL"),
+                        eff_cd,
                         format!("Signal close cooldown: {exit_reason}"),
                     )
                 } else if is_tp_exit {
                     (
                         Some("CHURN_GUARD"),
-                        300,
+                        300_i64.max(chop_cd),
                         format!(
                         "Take-profit target triggered on {} at ${:.4} (entry=${:.4}, PnL=${:+.2})",
                         held.symbol, eff_exit_price, held.entry_price, realized_pnl
@@ -2513,7 +2616,7 @@ impl PriorityMonitor {
                 } else if is_stagnation_exit {
                     (
                         Some("CHURN_GUARD"),
-                        600,
+                        600_i64.max(chop_cd),
                         format!(
                             "Stagnation time-stop closed {} at ${:.4} (entry=${:.4}, PnL=${:+.2})",
                             held.symbol, eff_exit_price, held.entry_price, realized_pnl
@@ -2522,7 +2625,7 @@ impl PriorityMonitor {
                 } else {
                     (
                         Some("STOP_OUT"),
-                        risk.limits.stop_out_cooldown_sec.max(60),
+                        risk.limits.stop_out_cooldown_sec.max(60).max(chop_cd),
                         format!(
                             "Protective stop triggered on {} at ${:.4} (entry=${:.4}, PnL=${:+.2})",
                             held.symbol, eff_exit_price, held.entry_price, realized_pnl
@@ -3320,5 +3423,275 @@ mod tests {
         let closed = db.get_position_by_id(pos_id).unwrap().unwrap();
         assert_eq!(closed.status, "CLOSED");
         assert!((closed.exit_price.unwrap() - 100.04).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_v22_persistent_basis_short_no_phantom_ratchet_or_premature_tp() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+        db.set_config_value("trigger_oracle_fallback_basis_bps", "50.0", None)
+            .unwrap();
+        let near_id = db
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "NEAR".to_string(),
+                asset_index: 5,
+                sz_decimals: 1,
+                tick_size: 0.0001,
+                lot_step_size: 0.1,
+                max_leverage: 20.0,
+                mark_price: 1.445,
+                mid_price: 1.445,
+                oracle_price: 1.400, // +321 bps positive funding basis
+                funding_rate_hourly: 0.0008,
+                day_volume_usdc: 200_000.0,
+                open_interest_usdc: 200_000.0,
+                prev_day_price: 1.445,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+
+        let pid = db
+            .create_working_order(&aegis_db::WorkingOrderInput {
+                asset_id: near_id,
+                client_order_id: "v2-chop-near-basis-1".to_string(),
+                side: OrderSide::Short,
+                limit_price: 1.445,
+                requested_quantity: 100.0,
+                reserved_margin_usdc: 144.5,
+                portfolio_weight: -0.15,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: -0.15,
+                protective_stop_px: 1.482,
+                take_profit_px: Some(1.416),
+                exchange_order_id: Some("hl-basis-1".to_string()),
+                reason: TRIGGER_CHOP_CARRY_RV_PAIR.to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open(
+            pid,
+            1.445,
+            100.0,
+            0.05,
+            1.482,
+            Some(1.416),
+            Some("hl-basis-1"),
+            "FILLED_OPEN",
+        )
+        .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let alerts = AlertEngine::new(db.clone());
+        let chaser = OrderChaser::new(db.clone(), http.clone(), alerts.clone());
+        let monitor = PriorityMonitor::new(db.clone(), http, chaser, alerts);
+
+        // Tick 1: mark=1.445, oracle=1.400 -> must NOT ratchet stop below mark or track oracle low
+        let t1 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(t1.stops_triggered_closed, 0);
+        let p1 = db.get_position_by_id(pid).unwrap().unwrap();
+        assert_eq!(p1.status, "OPEN");
+        assert!((p1.protective_stop_px - 1.482).abs() < 1e-6);
+        assert!(p1.lowest_price_seen >= 1.445 - 1e-6);
+
+        // Tick 2: mark=1.425 (still above 1.416 TP), oracle=1.380 (below 1.416 TP!) -> must NOT fire premature TP!
+        db.upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "NEAR".to_string(),
+            asset_index: 5,
+            sz_decimals: 1,
+            tick_size: 0.0001,
+            lot_step_size: 0.1,
+            max_leverage: 20.0,
+            mark_price: 1.425,
+            mid_price: 1.425,
+            oracle_price: 1.380,
+            funding_rate_hourly: 0.0008,
+            day_volume_usdc: 200_000.0,
+            open_interest_usdc: 200_000.0,
+            prev_day_price: 1.445,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: true,
+        })
+        .unwrap();
+        let t2 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(t2.stops_triggered_closed, 0);
+        let p2 = db.get_position_by_id(pid).unwrap().unwrap();
+        assert_eq!(p2.status, "OPEN");
+        assert!(p2.protective_stop_px > 1.425);
+
+        // Tick 3: mark=1.455 (< 1.482 SL), oracle=1.443 -> must remain OPEN without phantom SL exit!
+        db.upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "NEAR".to_string(),
+            asset_index: 5,
+            sz_decimals: 1,
+            tick_size: 0.0001,
+            lot_step_size: 0.1,
+            max_leverage: 20.0,
+            mark_price: 1.455,
+            mid_price: 1.455,
+            oracle_price: 1.443,
+            funding_rate_hourly: 0.0008,
+            day_volume_usdc: 200_000.0,
+            open_interest_usdc: 200_000.0,
+            prev_day_price: 1.445,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: true,
+        })
+        .unwrap();
+        let t3 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(t3.stops_triggered_closed, 0);
+        assert_eq!(db.get_position_by_id(pid).unwrap().unwrap().status, "OPEN");
+    }
+
+    #[test]
+    fn test_v22_persistent_basis_real_stop_fires_after_two_suppress_ticks() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+        db.set_config_value("trigger_oracle_fallback_basis_bps", "50.0", None)
+            .unwrap();
+        let near_id = db
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "NEAR".to_string(),
+                asset_index: 5,
+                sz_decimals: 1,
+                tick_size: 0.0001,
+                lot_step_size: 0.1,
+                max_leverage: 20.0,
+                mark_price: 1.488, // breached SHORT SL 1.482 while oracle 1.443 < 1.482
+                mid_price: 1.488,
+                oracle_price: 1.443,
+                funding_rate_hourly: 0.0008,
+                day_volume_usdc: 200_000.0,
+                open_interest_usdc: 200_000.0,
+                prev_day_price: 1.445,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+
+        let (pid, _) = db
+            .sync_open_position_from_exchange_v2(&aegis_db::ExchangeOpenPositionSyncInput {
+                asset_id: near_id,
+                coin: "NEAR",
+                side: OrderSide::Short,
+                entry_price: 1.445,
+                mark_price: 1.488,
+                quantity: 100.0,
+                committed_notional_usdc: 144.5,
+                unrealized_pnl_usdc: -4.3,
+                portfolio_weight: -0.15,
+                protective_stop_px: 1.482,
+                take_profit_px: 1.416,
+                funding_accrued_usdc: 0.0,
+                opened_at_ms: Some(now_ms() - 60_000),
+            })
+            .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let alerts = AlertEngine::new(db.clone());
+        let chaser = OrderChaser::new(db.clone(), http.clone(), alerts.clone());
+        let monitor = PriorityMonitor::new(db.clone(), http, chaser, alerts);
+
+        let r1 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(r1.stops_triggered_closed, 0);
+        assert_eq!(db.get_position_by_id(pid).unwrap().unwrap().status, "OPEN");
+
+        let r2 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(r2.stops_triggered_closed, 0);
+        assert_eq!(db.get_position_by_id(pid).unwrap().unwrap().status, "OPEN");
+
+        let r3 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(r3.stops_triggered_closed, 1);
+        let closed = db.get_position_by_id(pid).unwrap().unwrap();
+        assert_eq!(closed.status, "CLOSED");
+        assert_eq!(
+            closed.exit_reason.as_deref(),
+            Some("PROTECTIVE_STOP_SHORT")
+        );
+    }
+
+    #[test]
+    fn test_v22_chop_tp_exit_enforces_chop_exit_cooldown_sec() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+        db.set_config_value("chop_exit_cooldown_sec", "1800", None)
+            .unwrap();
+        let near_id = db
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "NEAR".to_string(),
+                asset_index: 5,
+                sz_decimals: 1,
+                tick_size: 0.0001,
+                lot_step_size: 0.1,
+                max_leverage: 20.0,
+                mark_price: 1.415,
+                mid_price: 1.415,
+                oracle_price: 1.415,
+                funding_rate_hourly: 0.0002,
+                day_volume_usdc: 200_000.0,
+                open_interest_usdc: 200_000.0,
+                prev_day_price: 1.445,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+
+        let pid = db
+            .create_working_order(&aegis_db::WorkingOrderInput {
+                asset_id: near_id,
+                client_order_id: "v2-chop-near-tp-cd".to_string(),
+                side: OrderSide::Short,
+                limit_price: 1.445,
+                requested_quantity: 100.0,
+                reserved_margin_usdc: 144.5,
+                portfolio_weight: -0.15,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: -0.15,
+                protective_stop_px: 1.482,
+                take_profit_px: Some(1.416),
+                exchange_order_id: Some("hl-tp-cd-1".to_string()),
+                reason: TRIGGER_CHOP_CARRY_RV_PAIR.to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open(
+            pid,
+            1.445,
+            100.0,
+            0.05,
+            1.482,
+            Some(1.416),
+            Some("hl-tp-cd-1"),
+            "FILLED_OPEN",
+        )
+        .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let alerts = AlertEngine::new(db.clone());
+        let chaser = OrderChaser::new(db.clone(), http.clone(), alerts.clone());
+        let monitor = PriorityMonitor::new(db.clone(), http, chaser, alerts);
+
+        let rep = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(rep.stops_triggered_closed, 1);
+        let closed = db.get_position_by_id(pid).unwrap().unwrap();
+        assert_eq!(closed.status, "CLOSED");
+        assert_eq!(closed.exit_reason.as_deref(), Some("TAKE_PROFIT_SHORT"));
+
+        let cds = db.get_assets_in_cooldown().unwrap();
+        let near_cd = cds.iter().find(|c| c.asset_id == near_id).unwrap();
+        assert_eq!(near_cd.cooldown_type, "CHURN_GUARD");
+        assert!(
+            near_cd.remaining_seconds >= 1790,
+            "expected >= 1790s chop TP cooldown, got {}",
+            near_cd.remaining_seconds
+        );
     }
 }

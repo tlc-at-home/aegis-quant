@@ -48,6 +48,14 @@ pub struct RiskLimitsConfig {
     pub breakeven_trigger_max_pct: f64,
     #[serde(default)]
     pub breakeven_min_lock_pct: f64,
+    #[serde(default)]
+    pub profit_lock_tier2_trigger_pct: f64,
+    #[serde(default)]
+    pub profit_lock_tier2_floor_pct: f64,
+    #[serde(default)]
+    pub profit_lock_tier3_trigger_pct: f64,
+    #[serde(default)]
+    pub profit_lock_tier3_floor_pct: f64,
     #[serde(default = "default_chop_tp_pct")]
     pub chop_tp_pct: f64,
     #[serde(default = "default_chop_sl_pct")]
@@ -56,6 +64,8 @@ pub struct RiskLimitsConfig {
     pub chop_max_hold_hours: f64,
     #[serde(default = "default_chop_carry_hold_min_rate_hourly")]
     pub chop_carry_hold_min_rate_hourly: f64,
+    #[serde(default = "default_chop_exit_cooldown_sec")]
+    pub chop_exit_cooldown_sec: i64,
     #[serde(default)]
     pub allow_sub_1r_tp: bool,
 }
@@ -104,6 +114,10 @@ fn default_chop_carry_hold_min_rate_hourly() -> f64 {
     0.00025
 }
 
+fn default_chop_exit_cooldown_sec() -> i64 {
+    300
+}
+
 impl Default for RiskLimitsConfig {
     fn default() -> Self {
         Self {
@@ -131,10 +145,15 @@ impl Default for RiskLimitsConfig {
             max_take_profit_pct: 0.0,
             breakeven_trigger_max_pct: 0.0,
             breakeven_min_lock_pct: 0.0,
+            profit_lock_tier2_trigger_pct: 0.0,
+            profit_lock_tier2_floor_pct: 0.0,
+            profit_lock_tier3_trigger_pct: 0.0,
+            profit_lock_tier3_floor_pct: 0.0,
             chop_tp_pct: 0.020,
             chop_sl_pct: 0.026,
             chop_max_hold_hours: 18.0,
             chop_carry_hold_min_rate_hourly: 0.00025,
+            chop_exit_cooldown_sec: 300,
             allow_sub_1r_tp: false,
         }
     }
@@ -193,12 +212,25 @@ impl RiskLimitsConfig {
                 .get_f64("breakeven_trigger_max_pct", 0.0)
                 .clamp(0.0, 0.15),
             breakeven_min_lock_pct: cfg.get_f64("breakeven_min_lock_pct", 0.0).clamp(0.0, 0.05),
+            profit_lock_tier2_trigger_pct: cfg
+                .get_f64("profit_lock_tier2_trigger_pct", 0.0)
+                .clamp(0.0, 0.25),
+            profit_lock_tier2_floor_pct: cfg
+                .get_f64("profit_lock_tier2_floor_pct", 0.0)
+                .clamp(0.0, 0.15),
+            profit_lock_tier3_trigger_pct: cfg
+                .get_f64("profit_lock_tier3_trigger_pct", 0.0)
+                .clamp(0.0, 0.35),
+            profit_lock_tier3_floor_pct: cfg
+                .get_f64("profit_lock_tier3_floor_pct", 0.0)
+                .clamp(0.0, 0.25),
             chop_tp_pct: cfg.get_f64("chop_tp_pct", 0.020).clamp(0.004, 0.10),
             chop_sl_pct: cfg.get_f64("chop_sl_pct", 0.026).clamp(0.006, 0.15),
             chop_max_hold_hours: cfg.get_f64("chop_max_hold_hours", 18.0).clamp(1.0, 72.0),
             chop_carry_hold_min_rate_hourly: cfg
                 .get_f64("chop_max_adverse_funding_hourly", 0.00025)
                 .clamp(0.0, 0.01),
+            chop_exit_cooldown_sec: cfg.get_i64("chop_exit_cooldown_sec", 300).clamp(0, 86_400),
             allow_sub_1r_tp: false,
         }
     }
@@ -228,6 +260,10 @@ impl RiskLimitsConfig {
             take_profit_default_pct: tp_pct,
             max_take_profit_pct: tp_pct,
             stagnation_time_stop_hours: hold_hours,
+            profit_lock_tier2_trigger_pct: 0.0,
+            profit_lock_tier2_floor_pct: 0.0,
+            profit_lock_tier3_trigger_pct: 0.0,
+            profit_lock_tier3_floor_pct: 0.0,
             ..self.clone()
         }
     }
@@ -590,10 +626,15 @@ mod tests {
         assert_eq!(defaults.max_take_profit_pct, 0.0);
         assert_eq!(defaults.breakeven_trigger_max_pct, 0.0);
         assert_eq!(defaults.breakeven_min_lock_pct, 0.0);
+        assert_eq!(defaults.profit_lock_tier2_trigger_pct, 0.0);
+        assert_eq!(defaults.profit_lock_tier2_floor_pct, 0.0);
+        assert_eq!(defaults.profit_lock_tier3_trigger_pct, 0.0);
+        assert_eq!(defaults.profit_lock_tier3_floor_pct, 0.0);
         assert!((defaults.chop_tp_pct - 0.020).abs() < 1e-9);
         assert!((defaults.chop_sl_pct - 0.026).abs() < 1e-9);
         assert!((defaults.chop_max_hold_hours - 18.0).abs() < 1e-9);
         assert!((defaults.chop_carry_hold_min_rate_hourly - 0.00025).abs() < 1e-9);
+        assert_eq!(defaults.chop_exit_cooldown_sec, 300);
         assert!(!defaults.allow_sub_1r_tp);
 
         let empty_cfg = ConfigMap::new();
@@ -665,11 +706,28 @@ mod tests {
         v21_prod.insert("max_take_profit_pct", "0.085");
         v21_prod.insert("breakeven_trigger_max_pct", "0.018");
         v21_prod.insert("breakeven_min_lock_pct", "0.0035");
+        v21_prod.insert("profit_lock_tier2_trigger_pct", "0.025");
+        v21_prod.insert("profit_lock_tier2_floor_pct", "0.010");
+        v21_prod.insert("profit_lock_tier3_trigger_pct", "0.036");
+        v21_prod.insert("profit_lock_tier3_floor_pct", "0.020");
+        v21_prod.insert("chop_exit_cooldown_sec", "1800");
         let prod_lim = RiskLimitsConfig::from_config_map(&v21_prod);
         assert!((prod_lim.max_protective_stop_pct - 0.055).abs() < 1e-9);
         assert!((prod_lim.max_take_profit_pct - 0.085).abs() < 1e-9);
         assert!((prod_lim.breakeven_trigger_max_pct - 0.018).abs() < 1e-9);
         assert!((prod_lim.breakeven_min_lock_pct - 0.0035).abs() < 1e-9);
+        assert!((prod_lim.profit_lock_tier2_trigger_pct - 0.025).abs() < 1e-9);
+        assert!((prod_lim.profit_lock_tier2_floor_pct - 0.010).abs() < 1e-9);
+        assert!((prod_lim.profit_lock_tier3_trigger_pct - 0.036).abs() < 1e-9);
+        assert!((prod_lim.profit_lock_tier3_floor_pct - 0.020).abs() < 1e-9);
+        assert_eq!(prod_lim.chop_exit_cooldown_sec, 1800);
+
+        let prod_chop_scoped = prod_lim.for_chop_carry_rv();
+        assert_eq!(prod_chop_scoped.profit_lock_tier2_trigger_pct, 0.0);
+        assert_eq!(prod_chop_scoped.profit_lock_tier2_floor_pct, 0.0);
+        assert_eq!(prod_chop_scoped.profit_lock_tier3_trigger_pct, 0.0);
+        assert_eq!(prod_chop_scoped.profit_lock_tier3_floor_pct, 0.0);
+        assert_eq!(prod_chop_scoped.chop_exit_cooldown_sec, 1800);
 
         // Chop Carry RV config clamping & for_chop_carry_rv()
         let mut chop_bounds = ConfigMap::new();
@@ -677,11 +735,21 @@ mod tests {
         chop_bounds.insert("chop_sl_pct", "0.99");
         chop_bounds.insert("chop_max_hold_hours", "100.0");
         chop_bounds.insert("chop_max_adverse_funding_hourly", "0.05");
+        chop_bounds.insert("chop_exit_cooldown_sec", "999999");
+        chop_bounds.insert("profit_lock_tier2_trigger_pct", "0.99");
+        chop_bounds.insert("profit_lock_tier2_floor_pct", "0.99");
+        chop_bounds.insert("profit_lock_tier3_trigger_pct", "0.99");
+        chop_bounds.insert("profit_lock_tier3_floor_pct", "0.99");
         let chop_clamped = RiskLimitsConfig::from_config_map(&chop_bounds);
         assert!((chop_clamped.chop_tp_pct - 0.004).abs() < 1e-9);
         assert!((chop_clamped.chop_sl_pct - 0.15).abs() < 1e-9);
         assert!((chop_clamped.chop_max_hold_hours - 72.0).abs() < 1e-9);
         assert!((chop_clamped.chop_carry_hold_min_rate_hourly - 0.01).abs() < 1e-9);
+        assert_eq!(chop_clamped.chop_exit_cooldown_sec, 86_400);
+        assert!((chop_clamped.profit_lock_tier2_trigger_pct - 0.25).abs() < 1e-9);
+        assert!((chop_clamped.profit_lock_tier2_floor_pct - 0.15).abs() < 1e-9);
+        assert!((chop_clamped.profit_lock_tier3_trigger_pct - 0.35).abs() < 1e-9);
+        assert!((chop_clamped.profit_lock_tier3_floor_pct - 0.25).abs() < 1e-9);
         assert!(!chop_clamped.allow_sub_1r_tp);
 
         let chop_scoped = defaults.for_chop_carry_rv();

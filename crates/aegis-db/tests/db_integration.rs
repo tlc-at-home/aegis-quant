@@ -5181,3 +5181,98 @@ fn test_chop_carry_rv_entry_reason_and_active_position_id_queries() {
     assert!(!active_chop.contains(&closed_chop_pid));
     assert!(db.list_active_chop_position_ids("").unwrap().is_empty());
 }
+
+#[test]
+fn test_v22_opened_at_ms_clamped_ge_created_at_ms() {
+    let db = DatabaseManager::new_isolated_test(None).unwrap();
+    let near_id = db
+        .upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "NEAR".to_string(),
+            asset_index: 5,
+            sz_decimals: 1,
+            tick_size: 0.0001,
+            lot_step_size: 0.1,
+            max_leverage: 20.0,
+            mark_price: 3.40,
+            mid_price: 3.40,
+            oracle_price: 3.38,
+            funding_rate_hourly: 0.0,
+            day_volume_usdc: 2_000_000.0,
+            open_interest_usdc: 500_000.0,
+            prev_day_price: 3.40,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: false,
+        })
+        .unwrap();
+
+    let pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: near_id,
+            client_order_id: "v2-near-dust-1".to_string(),
+            side: OrderSide::Long,
+            limit_price: 3.40,
+            requested_quantity: 50.0,
+            reserved_margin_usdc: 100.0,
+            portfolio_weight: 0.10,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.10,
+            protective_stop_px: 3.31,
+            take_profit_px: Some(3.47),
+            exchange_order_id: Some("hl-9001".to_string()),
+            reason: "CHOP_CARRY_RV_PAIR".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(
+        pid,
+        3.40,
+        2.0,
+        0.01,
+        3.31,
+        Some(3.47),
+        Some("hl-9001"),
+        "HL_ALO_ABORT_RESCUED_FILL_OPEN",
+    )
+    .unwrap();
+    db.close_position(pid, 3.401, 0.02, "DUST_PARTIAL_FILL_FLATTENED")
+        .unwrap();
+
+    let before = db.get_position_by_id(pid).unwrap().unwrap();
+    assert!(before.opened_at_ms.unwrap() >= before.created_at_ms);
+
+    // Simulate exchange clock skew: ledger replay passes entry timestamp 129ms BEFORE created_at_ms
+    let skewed_cts = before.created_at_ms - 129;
+    let close_ts = before.closed_at_ms.unwrap_or(before.created_at_ms + 5000);
+    db.reconcile_closed_positions_from_exchange_fills(&[ReconciledClosedTradeInput {
+        asset_id: near_id,
+        client_order_id: "v2-near-dust-1".to_string(),
+        exchange_order_id: "hl-9001".to_string(),
+        close_epoch_id: None,
+        side: OrderSide::Long,
+        entry_price: 3.40,
+        exit_price: 3.401,
+        filled_quantity: 2.0,
+        realized_pnl_usdc: -0.028,
+        fees_paid_usdc: 0.03,
+        funding_accrued_usdc: 0.0,
+        created_at_ms: skewed_cts,
+        closed_at_ms: close_ts,
+        exit_reason: "HL_USER_FILL_RECONCILED".to_string(),
+    }])
+    .unwrap();
+
+    let after = db.get_position_by_id(pid).unwrap().unwrap();
+    let opened = after.opened_at_ms.unwrap();
+    let closed = after.closed_at_ms.unwrap();
+    assert!(
+        opened >= after.created_at_ms,
+        "opened_at_ms ({opened}) must never precede created_at_ms ({})",
+        after.created_at_ms
+    );
+    assert!(
+        closed >= opened,
+        "closed_at_ms ({closed}) must be >= opened_at_ms ({opened})"
+    );
+}
+

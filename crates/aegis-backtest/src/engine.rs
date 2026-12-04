@@ -2981,4 +2981,234 @@ mod tests {
             "Testnet/synthetic source should admit 8 bps/hr asset 6"
         );
     }
+
+    #[test]
+    fn test_v22_chop_exit_cooldown_solo_s1_cap_and_profit_lock_backtest_parity() {
+        use crate::settlement::{
+            build_active_cooldown_views, fill_working_orders_with_config,
+            process_intrabar_stops_and_funding,
+        };
+        use aegis_core::ConfigMap;
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput, SleeveSignalInput};
+
+        let mut cm = ConfigMap::new();
+        cm.insert("risk_tier", "aggressive");
+        cm.insert("max_single_asset_weight", "0.20");
+        cm.insert("solo_s1_max_weight", "0.10");
+        cm.insert("max_protective_stop_pct", "0.055");
+        cm.insert("max_take_profit_pct", "0.085");
+        cm.insert("breakeven_trigger_max_pct", "0.018");
+        cm.insert("breakeven_min_lock_pct", "0.0035");
+        cm.insert("profit_lock_tier2_trigger_pct", "0.025");
+        cm.insert("profit_lock_tier2_floor_pct", "0.010");
+        cm.insert("profit_lock_tier3_trigger_pct", "0.036");
+        cm.insert("profit_lock_tier3_floor_pct", "0.020");
+        cm.insert("chop_exit_cooldown_sec", "1800");
+
+        let bt_cfg = BacktestConfig::from_config_map(&cm, 5);
+        assert!((bt_cfg.allocator.solo_s1_max_weight - 0.10).abs() < 1e-9);
+        assert_eq!(bt_cfg.risk_limits.chop_exit_cooldown_sec, 1800);
+        assert!((bt_cfg.risk_limits.profit_lock_tier2_trigger_pct - 0.025).abs() < 1e-9);
+        assert!((bt_cfg.risk_limits.profit_lock_tier3_floor_pct - 0.020).abs() < 1e-9);
+
+        let risk_engine = RiskEngine::new(bt_cfg.risk_limits.clone());
+        let (mut assets, _) = BacktestEngine::generate_canonical_dataset(4, 15);
+        for (idx, a) in assets.iter_mut().enumerate() {
+            a.id = (idx + 1) as i64;
+            a.mark_price = 100.0;
+            a.mid_price = 100.0;
+            a.oracle_price = 100.0;
+            a.tick_size = 0.01;
+            a.lot_step_size = 0.01;
+            a.funding_rate_hourly = 0.0;
+        }
+        let a_chop = assets[0].clone();
+        let a_core = assets[1].clone();
+        let base_ts = 1_700_000_000_000i64;
+        let mut bars_map: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        for aid in [a_chop.id, a_core.id] {
+            let v: Vec<OhlcvBar> = (0..20usize)
+                .map(|i| OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: aid,
+                    timeframe: "1m".to_string(),
+                    timestamp_ms: base_ts + (i as i64) * 60_000,
+                    open: 100.0,
+                    high: 100.5,
+                    low: 99.5,
+                    close: 100.0,
+                    volume: 5_000_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: base_ts,
+                    updated_at_ms: base_ts,
+                })
+                .collect();
+            bars_map.insert(aid, v);
+        }
+        let point_bars: HashMap<i64, &[OhlcvBar]> =
+            bars_map.iter().map(|(&id, v)| (id, v.as_slice())).collect();
+
+        // 1. Enter chop leg & core Tier-2/3 runner leg via execute_rebalance_actions_with_duration + fill
+        let mut state = SimulationState::new(10_000.0);
+        let entry_cycle = SignalCycleOutput {
+            signals: vec![
+                SleeveSignalInput {
+                    asset_id: a_chop.id,
+                    symbol: a_chop.symbol.clone(),
+                    coin: a_chop.coin.clone(),
+                    mark_price: 100.0,
+                    day_volume_usdc: a_chop.day_volume_usdc,
+                    funding_rate_hourly: 0.0,
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.0,
+                    s1_carry_score: 0.0,
+                    s2_trend_alignment: 0,
+                    s2_vol_surge_ratio: 1.0,
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    w_s2_trend_breakout: 0.0,
+                    w_s3_event_reversion: -0.15 / 1.5,
+                    raw_combined_weight: -0.10,
+                    target_weight: -0.15,
+                    current_weight: 0.0,
+                    delta_weight: -0.15,
+                    event_trigger: Some(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
+                    rebalance_action: "OPEN_SHORT".to_string(),
+                },
+                SleeveSignalInput {
+                    asset_id: a_core.id,
+                    symbol: a_core.symbol.clone(),
+                    coin: a_core.coin.clone(),
+                    mark_price: 100.0,
+                    day_volume_usdc: a_core.day_volume_usdc,
+                    funding_rate_hourly: 0.0,
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: -0.4,
+                    s1_carry_score: -0.2,
+                    s2_trend_alignment: 0,
+                    s2_vol_surge_ratio: 1.0,
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s1_carry_mom: -0.10 / 1.5,
+                    w_s2_trend_breakout: 0.0,
+                    w_s3_event_reversion: 0.0,
+                    raw_combined_weight: -0.10 / 1.5,
+                    target_weight: -0.10,
+                    current_weight: 0.0,
+                    delta_weight: -0.10,
+                    event_trigger: None,
+                    rebalance_action: "OPEN_SHORT".to_string(),
+                },
+            ],
+            breadth: MarketBreadthSnapshot::default(),
+            risk_tier: aegis_core::RiskTier::Aggressive,
+            leverage_multiplier: 1.5,
+            s1_gross_weight: 0.10,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.15,
+            total_gross_weight: 0.25,
+            total_net_weight: -0.25,
+        };
+        let ledger0 = risk_engine.evaluate_ledger(10_000.0, &[]);
+        let mut no_cd_cfg = bt_cfg.clone();
+        no_cd_cfg.min_entry_interval_sec = 0;
+        no_cd_cfg.timeframe = "1m".to_string();
+        no_cd_cfg.slippage_bps = 0.0;
+        let t_enter = base_ts + 20 * 60_000;
+        execute_rebalance_actions_with_duration(
+            &[a_chop.clone(), a_core.clone()],
+            &point_bars,
+            &entry_cycle,
+            &ledger0,
+            t_enter,
+            60_000,
+            &no_cd_cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+
+        let fill_b1 = OhlcvBar {
+            open: 100.0,
+            high: 100.1,
+            low: 99.9,
+            close: 100.0,
+            ..bars_map[&a_chop.id][0].clone()
+        };
+        let fill_b2 = OhlcvBar {
+            open: 100.0,
+            high: 100.1,
+            low: 99.9,
+            close: 100.0,
+            ..bars_map[&a_core.id][0].clone()
+        };
+        let fill_cur = HashMap::from([(a_chop.id, &fill_b1), (a_core.id, &fill_b2)]);
+        fill_working_orders_with_config(
+            &[a_chop.clone(), a_core.clone()],
+            &point_bars,
+            &fill_cur,
+            t_enter + 60_000,
+            60_000,
+            no_cd_cfg.maker_fee_bps,
+            &no_cd_cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.active_positions[&a_chop.id].status, "OPEN");
+        assert_eq!(state.active_positions[&a_core.id].status, "OPEN");
+
+        // 2. Chop hits TP (98.0 -> 97.9) -> triggers 1800s CHURN_GUARD cooldown;
+        //    Core short hits +3.8% MFE (low=96.2) -> Tier-3 ratchets stop to <= 98.00 (+2.0% locked)!
+        let mut a_chop_tp = a_chop.clone();
+        a_chop_tp.mark_price = 97.9;
+        let mut a_core_run = a_core.clone();
+        a_core_run.mark_price = 96.2;
+        let b_tp = OhlcvBar {
+            open: 99.5,
+            high: 99.6,
+            low: 97.8,
+            close: 97.9,
+            ..fill_b1
+        };
+        let b_run = OhlcvBar {
+            open: 99.5,
+            high: 99.6,
+            low: 96.2,
+            close: 96.2,
+            ..fill_b2
+        };
+        let t_tp = t_enter + 120_000;
+        process_intrabar_stops_and_funding(
+            &[a_chop_tp, a_core_run],
+            &point_bars,
+            &HashMap::from([(a_chop.id, &b_tp), (a_core.id, &b_run)]),
+            &HashSet::new(),
+            t_tp,
+            60_000,
+            1.0,
+            &no_cd_cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+
+        assert!(!state.active_positions.contains_key(&a_chop.id));
+        assert!(
+            state.closed_positions.iter().any(|p| p.asset_id == a_chop.id
+                && p.exit_reason.as_deref() == Some("TAKE_PROFIT_SHORT"))
+        );
+        let cds = build_active_cooldown_views(t_tp + 60_000, &mut state);
+        let chop_cd = cds.iter().find(|c| c.asset_id == a_chop.id).unwrap();
+        assert_eq!(chop_cd.cooldown_type, "CHURN_GUARD");
+        assert_eq!(chop_cd.remaining_seconds, 1740);
+        assert!(
+            state.active_positions[&a_core.id].protective_stop_px <= 98.00 + 1e-9,
+            "Tier-3 short profit lock should tighten stop <= 98.00 at +3.8% MFE, got {}",
+            state.active_positions[&a_core.id].protective_stop_px
+        );
+    }
 }

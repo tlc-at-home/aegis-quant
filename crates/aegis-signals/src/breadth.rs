@@ -82,6 +82,8 @@ pub struct RegimeGateConfig {
     pub chop_er_enter_threshold: f64,
     #[serde(default = "default_chop_er_exit")]
     pub chop_er_exit_threshold: f64,
+    #[serde(default)]
+    pub chop_suppress_in_bear_breadth: bool,
 }
 
 fn default_chop_long_weight_mult() -> f64 {
@@ -125,6 +127,7 @@ impl Default for RegimeGateConfig {
             enable_chop_carry_rv: true,
             chop_er_enter_threshold: 0.34,
             chop_er_exit_threshold: 0.42,
+            chop_suppress_in_bear_breadth: false,
         }
     }
 }
@@ -200,7 +203,9 @@ pub fn compute_regime_gate_state_with_chop(
     };
 
     let base_regime = classify_market_regime_enum(eff_breadth, eff_funding, capitulation_count);
-    let in_chop = if base_regime == MarketRegime::CapitulationShock {
+    let in_chop = if base_regime == MarketRegime::CapitulationShock
+        || (cfg.chop_suppress_in_bear_breadth && base_regime == MarketRegime::BearContraction)
+    {
         false
     } else if cfg.enable_chop_carry_rv && eligible_coin_count >= MIN_REGIME_GATE_COINS {
         if let Some(er) = univ_er_12h.filter(|v| v.is_finite()) {
@@ -888,5 +893,25 @@ mod tests {
             },
         );
         assert_eq!(disabled.regime, MarketRegime::NeutralRotation);
+
+        // 5. chop_suppress_in_bear_breadth prevents RotationalChop from overriding BearContraction
+        let bear_chop_allowed =
+            compute_regime_gate_state_with_chop(0.25, 10, 0.0, 0, Some(0.25), false, &cfg);
+        assert_eq!(bear_chop_allowed.regime, MarketRegime::RotationalChop);
+
+        let bear_chop_suppressed = compute_regime_gate_state_with_chop(
+            0.25,
+            10,
+            0.0,
+            0,
+            Some(0.25),
+            true,
+            &RegimeGateConfig {
+                chop_suppress_in_bear_breadth: true,
+                ..cfg
+            },
+        );
+        assert_eq!(bear_chop_suppressed.regime, MarketRegime::BearContraction);
+        assert!(bear_chop_suppressed.block_new_longs);
     }
 }

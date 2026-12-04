@@ -214,6 +214,16 @@ pub struct AllocatorConfig {
     #[serde(default = "default_one")]
     pub max_net_exposure_ratio_of_gross: f64,
     #[serde(default)]
+    pub solo_s1_max_weight: f64,
+    #[serde(default)]
+    pub max_entry_24h_extension_pct: f64,
+    #[serde(default)]
+    pub max_entry_ema24_atr_dev: f64,
+    #[serde(default)]
+    pub require_s2_confirm_longs_outside_bull: bool,
+    #[serde(default)]
+    pub chop_suppress_in_bear_breadth: bool,
+    #[serde(default)]
     pub hysteresis: HysteresisConfig,
     #[serde(default)]
     pub chop_carry_rv: ChopCarryRvConfig,
@@ -279,6 +289,11 @@ impl Default for AllocatorConfig {
             signal_exit_confirm_bars: 1,
             suppress_direct_flips: false,
             max_net_exposure_ratio_of_gross: 1.0,
+            solo_s1_max_weight: 0.0,
+            max_entry_24h_extension_pct: 0.0,
+            max_entry_ema24_atr_dev: 0.0,
+            require_s2_confirm_longs_outside_bull: false,
+            chop_suppress_in_bear_breadth: false,
             hysteresis: HysteresisConfig::default(),
             chop_carry_rv: ChopCarryRvConfig::default(),
         }
@@ -330,6 +345,16 @@ impl AllocatorConfig {
             max_net_exposure_ratio_of_gross: cfg
                 .get_f64("max_net_exposure_ratio_of_gross", 1.0)
                 .clamp(0.10, 1.0),
+            solo_s1_max_weight: cfg.get_f64("solo_s1_max_weight", 0.0).clamp(0.0, 1.0),
+            max_entry_24h_extension_pct: cfg
+                .get_f64("max_entry_24h_extension_pct", 0.0)
+                .clamp(0.0, 0.50),
+            max_entry_ema24_atr_dev: cfg
+                .get_f64("max_entry_ema24_atr_dev", 0.0)
+                .clamp(0.0, 10.0),
+            require_s2_confirm_longs_outside_bull: cfg
+                .get_bool("require_s2_confirm_longs_outside_bull", false),
+            chop_suppress_in_bear_breadth: cfg.get_bool("chop_suppress_in_bear_breadth", false),
             hysteresis: HysteresisConfig {
                 min_rebalance_delta_weight,
                 early_loser_invalidation_enabled: cfg
@@ -375,6 +400,7 @@ impl AllocatorConfig {
             enable_chop_carry_rv: self.chop_carry_rv.enable_chop_carry_rv,
             chop_er_enter_threshold: self.chop_carry_rv.chop_er_enter_threshold,
             chop_er_exit_threshold: self.chop_carry_rv.chop_er_exit_threshold,
+            chop_suppress_in_bear_breadth: self.chop_suppress_in_bear_breadth,
         }
     }
 }
@@ -757,6 +783,7 @@ pub fn allocate_multi_sleeve_weights_with_context(
 ) -> Vec<SleeveSignalInput> {
     let mut empty_confirm = HashMap::new();
     let empty_ts = HashMap::new();
+    let empty_dev = HashMap::new();
     allocate_multi_sleeve_weights_with_exit_confirm(
         assets,
         s1_map,
@@ -767,6 +794,7 @@ pub fn allocate_multi_sleeve_weights_with_context(
         regime_gate,
         cfg,
         &empty_ts,
+        &empty_dev,
         &mut empty_confirm,
     )
 }
@@ -783,6 +811,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
     regime_gate: &RegimeGateState,
     cfg: &AllocatorConfig,
     bar_ts_by_asset: &HashMap<i64, i64>,
+    dev_24h_by_asset: &HashMap<i64, f64>,
     exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
 ) -> Vec<SleeveSignalInput> {
     let lev_mult = cfg.effective_leverage_multiplier();
@@ -1057,7 +1086,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
         };
 
         // Lever N3: optional suppression of direct opposite-side flips -> exit-to-flat ACTION_CLOSE.
-        let post_cooldown_weight = if cfg.suppress_direct_flips
+        let mut post_cooldown_weight = if cfg.suppress_direct_flips
             && cur_w.abs() >= 1e-4
             && post_cooldown_weight * cur_w < 0.0
         {
@@ -1067,6 +1096,77 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
         };
 
         let mut capped_single = post_cooldown_weight.clamp(-max_single, max_single);
+
+        // Solo-S1 Weight Cap: cap unconfirmed solo-S1 entries below max_single_asset_weight
+        if cfg.solo_s1_max_weight.is_finite()
+            && cfg.solo_s1_max_weight > 0.0
+            && w_s1.abs() > 1e-6
+            && w_s2.abs() < 1e-6
+            && w_s3.abs() < 1e-6
+            && s2_trend_alignment == 0
+        {
+            let solo_cap = cfg.solo_s1_max_weight.min(max_single);
+            if cur_w.abs() < 1e-4 {
+                capped_single = capped_single.clamp(-solo_cap, solo_cap);
+            } else if cur_w * capped_single > 0.0 && capped_single.abs() > cur_w.abs() {
+                let max_allowed = cur_w.abs().max(solo_cap);
+                capped_single = capped_single.clamp(-max_allowed, max_allowed);
+            }
+        }
+
+        // Selective Non-Bull LONG Gate: require S2 bullish confirmation outside bull regimes
+        let is_bull_regime = if !regime_gate.regime_label.is_empty() {
+            matches!(
+                regime_gate.regime_label.as_str(),
+                "BULL_TREND" | "BULL_CARRY" | "BULL_EXPANSION"
+            )
+        } else {
+            matches!(
+                regime_gate.regime,
+                MarketRegime::BullTrend | MarketRegime::BullCarry | MarketRegime::BullExpansion
+            )
+        };
+        if cfg.require_s2_confirm_longs_outside_bull
+            && !is_bull_regime
+            && w_s3.abs() < 1e-6
+            && s2_trend_alignment <= 0
+        {
+            if cur_w.abs() < 1e-4 && capped_single > 0.0 {
+                capped_single = 0.0;
+                effective_desired_weight = 0.0;
+                post_cooldown_weight = 0.0;
+            } else if cur_w > 1e-4 && capped_single > cur_w {
+                capped_single = cur_w;
+            }
+        }
+
+        // Overextension / Post-Crash Exhaustion Entry Guard for fresh non-S3 entries and scale-ins
+        if w_s3.abs() < 1e-6 && capped_single.abs() > 1e-6 {
+            let dir_sign = if capped_single > 0.0 { 1.0 } else { -1.0 };
+            let ext_24h = cfg.max_entry_24h_extension_pct.is_finite()
+                && cfg.max_entry_24h_extension_pct > 0.0
+                && asset.prev_day_price.is_finite()
+                && asset.prev_day_price > 0.0
+                && asset.mark_price.is_finite()
+                && asset.mark_price > 0.0
+                && dir_sign * ((asset.mark_price - asset.prev_day_price) / asset.prev_day_price)
+                    >= cfg.max_entry_24h_extension_pct;
+            let ext_atr = cfg.max_entry_ema24_atr_dev.is_finite()
+                && cfg.max_entry_ema24_atr_dev > 0.0
+                && dev_24h_by_asset
+                    .get(&asset.id)
+                    .copied()
+                    .is_some_and(|d| d.is_finite() && dir_sign * d >= cfg.max_entry_ema24_atr_dev);
+            if ext_24h || ext_atr {
+                if cur_w.abs() < 1e-4 {
+                    capped_single = 0.0;
+                    effective_desired_weight = 0.0;
+                    post_cooldown_weight = 0.0;
+                } else if cur_w * capped_single > 0.0 && capped_single.abs() > cur_w.abs() {
+                    capped_single = cur_w;
+                }
+            }
+        }
 
         // R14-W2: Breakeven-plus hysteresis on non-emergency signal ACTION_REDUCE trims.
         // Suppress calm partial trims until unrealized PnL clears round-trip cost + reduce_min_net_edge_bps,
@@ -2719,6 +2819,7 @@ mod tests {
             &gate_5_of_7,
             &cfg,
             &bar_ts,
+            &HashMap::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -2750,6 +2851,7 @@ mod tests {
             &gate_5_of_7,
             &cfg,
             &bar_ts,
+            &HashMap::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -2781,6 +2883,7 @@ mod tests {
             &gate_bear_extreme,
             &cfg,
             &bar_ts,
+            &HashMap::new(),
             &mut confirm_extreme,
         );
         assert_eq!(
@@ -3000,6 +3103,7 @@ mod tests {
             &RegimeGateState::default(),
             &cfg,
             &bar_ts,
+            &HashMap::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -3033,6 +3137,7 @@ mod tests {
             &RegimeGateState::default(),
             &cfg,
             &bar_ts,
+            &HashMap::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -3069,6 +3174,7 @@ mod tests {
             &RegimeGateState::default(),
             &cfg,
             &bar_ts,
+            &HashMap::new(),
             &mut confirm_hard,
         );
         assert_eq!(
@@ -3105,6 +3211,7 @@ mod tests {
             &RegimeGateState::default(),
             &cfg,
             &bar_ts,
+            &HashMap::new(),
             &mut confirm_deep,
         );
         assert_eq!(deep_bar1[0].rebalance_action, ACTION_CLOSE);
@@ -3431,5 +3538,323 @@ mod tests {
             assert_eq!(sig.rebalance_action, ACTION_CLOSE);
             assert_eq!(sig.target_weight, 0.0);
         }
+    }
+
+    #[test]
+    fn test_v22_solo_s1_cap_overextension_guard_and_non_bull_long_gate() {
+        let mut cfg = AllocatorConfig {
+            risk_tier: RiskTier::Aggressive,
+            max_single_asset_weight: 0.20,
+            max_gross_leverage_x: 2.50,
+            solo_s1_max_weight: 0.10,
+            max_entry_24h_extension_pct: 0.07,
+            max_entry_ema24_atr_dev: 2.5,
+            require_s2_confirm_longs_outside_bull: true,
+            ..AllocatorConfig::default()
+        };
+
+        // 1. Solo-S1 fresh short capped at 0.10, while S2-confirmed short reaches 0.20
+        let a_solo = test_asset(1, 10_000_000.0);
+        let a_blend = test_asset(2, 10_000_000.0);
+        let a_held = test_asset(3, 10_000_000.0);
+        let assets = vec![a_solo.clone(), a_blend.clone(), a_held.clone()];
+
+        let s1 = HashMap::from([
+            (
+                1,
+                CarryMomentumMetrics {
+                    asset_id: 1,
+                    symbol: a_solo.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: -0.5,
+                    s1_carry_score: -0.2,
+                    w_s1_carry_mom: -0.18,
+                    passes_quality: true,
+                },
+            ),
+            (
+                2,
+                CarryMomentumMetrics {
+                    asset_id: 2,
+                    symbol: a_blend.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: -0.5,
+                    s1_carry_score: -0.2,
+                    w_s1_carry_mom: -0.15,
+                    passes_quality: true,
+                },
+            ),
+            (
+                3,
+                CarryMomentumMetrics {
+                    asset_id: 3,
+                    symbol: a_held.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: -0.5,
+                    s1_carry_score: -0.2,
+                    w_s1_carry_mom: -0.14,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        let s2 = HashMap::from([(
+            2,
+            TrendBreakoutMetrics {
+                asset_id: 2,
+                symbol: a_blend.symbol.clone(),
+                s2_trend_alignment: -1,
+                s2_vol_surge_ratio: 1.2,
+                w_s2_trend_breakout: -0.15,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        )]);
+        let held = HashMap::from([(
+            3,
+            HeldPositionContext {
+                current_weight: -0.18,
+                unrealized_pnl_pct: 0.02,
+                entry_r0_pct: 0.04,
+                opened_at_ms: 1_700_000_000_000,
+                is_chop_pair: false,
+            },
+        )]);
+        let neutral_gate = RegimeGateState {
+            breadth_bull: 0.50,
+            eligible_coin_count: 10,
+            regime: MarketRegime::NeutralRotation,
+            regime_label: "NEUTRAL_ROTATION".to_string(),
+            ..RegimeGateState::default()
+        };
+        let out = allocate_multi_sleeve_weights_with_context(
+            &assets,
+            &s1,
+            &s2,
+            &HashMap::new(),
+            &held,
+            &[],
+            &neutral_gate,
+            &cfg,
+        );
+        let sig_solo = out.iter().find(|s| s.asset_id == 1).unwrap();
+        let sig_blend = out.iter().find(|s| s.asset_id == 2).unwrap();
+        let sig_held = out.iter().find(|s| s.asset_id == 3).unwrap();
+        assert!((sig_solo.target_weight + 0.10).abs() < 1e-6);
+        assert!((sig_blend.target_weight + 0.20).abs() < 1e-6);
+        assert_eq!(sig_held.rebalance_action, ACTION_HOLD);
+        assert!((sig_held.target_weight + 0.18).abs() < 1e-6);
+
+        // 2. Overextension guard blocks 24h extended short & ATR-extended long, exempts held winner & S3
+        let mut ext_short = test_asset(10, 10_000_000.0);
+        ext_short.prev_day_price = 100.0;
+        ext_short.mark_price = 92.0; // -8% 24h extension >= 7%
+        let ext_atr_long = test_asset(11, 10_000_000.0);
+        let held_ext = test_asset(12, 10_000_000.0);
+        let s3_ext = test_asset(13, 10_000_000.0);
+
+        let s1_ext = HashMap::from([
+            (
+                10,
+                CarryMomentumMetrics {
+                    asset_id: 10,
+                    symbol: ext_short.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: -0.6,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: -0.12,
+                    passes_quality: true,
+                },
+            ),
+            (
+                11,
+                CarryMomentumMetrics {
+                    asset_id: 11,
+                    symbol: ext_atr_long.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.6,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.12,
+                    passes_quality: true,
+                },
+            ),
+            (
+                12,
+                CarryMomentumMetrics {
+                    asset_id: 12,
+                    symbol: held_ext.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: -0.6,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: -0.15,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        let s2_ext = HashMap::from([(
+            11,
+            TrendBreakoutMetrics {
+                asset_id: 11,
+                symbol: ext_atr_long.symbol.clone(),
+                s2_trend_alignment: 1,
+                s2_vol_surge_ratio: 1.5,
+                w_s2_trend_breakout: 0.12,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        )]);
+        let s3_map = HashMap::from([(
+            13,
+            EventReversionMetrics {
+                asset_id: 13,
+                symbol: s3_ext.symbol.clone(),
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: 0.0,
+                w_s3_event_reversion: -0.10,
+                event_trigger: Some(TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
+                passes_quality: true,
+            },
+        )]);
+        let held_ext_ctx = HashMap::from([(
+            12,
+            HeldPositionContext {
+                current_weight: -0.10,
+                unrealized_pnl_pct: 0.03,
+                entry_r0_pct: 0.04,
+                opened_at_ms: 1_700_000_000_000,
+                is_chop_pair: false,
+            },
+        )]);
+        let dev_map = HashMap::from([(11, 2.8), (12, -3.1), (13, -3.5)]);
+        let mut confirm_map = HashMap::new();
+        let ext_out = allocate_multi_sleeve_weights_with_exit_confirm(
+            &[
+                ext_short.clone(),
+                ext_atr_long.clone(),
+                held_ext.clone(),
+                s3_ext.clone(),
+            ],
+            &s1_ext,
+            &s2_ext,
+            &s3_map,
+            &held_ext_ctx,
+            &[],
+            &neutral_gate,
+            &cfg,
+            &HashMap::new(),
+            &dev_map,
+            &mut confirm_map,
+        );
+        assert_eq!(
+            ext_out.iter().find(|s| s.asset_id == 10).unwrap().target_weight,
+            0.0,
+            "Fresh chasing short past 24h extension limit must be blocked"
+        );
+        assert_eq!(
+            ext_out.iter().find(|s| s.asset_id == 11).unwrap().target_weight,
+            0.0,
+            "Fresh chasing long past EMA24 ATR dev limit must be blocked"
+        );
+        assert_eq!(
+            ext_out.iter().find(|s| s.asset_id == 12).unwrap().target_weight,
+            -0.10,
+            "Held extended winner must hold without scaling up or closing"
+        );
+        assert!(
+            ext_out.iter().find(|s| s.asset_id == 13).unwrap().target_weight < -0.10,
+            "S3 carry RV leg must remain exempt from trend extension block"
+        );
+
+        // 3. Selective Non-Bull LONG gate blocks solo-S1 LONG in Neutral, allows S2-confirmed LONG and Bull LONG
+        cfg.max_entry_24h_extension_pct = 0.0;
+        cfg.max_entry_ema24_atr_dev = 0.0;
+        let a_long_solo = test_asset(20, 10_000_000.0);
+        let a_long_s2 = test_asset(21, 10_000_000.0);
+        let s1_l = HashMap::from([
+            (
+                20,
+                CarryMomentumMetrics {
+                    asset_id: 20,
+                    symbol: a_long_solo.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.4,
+                    s1_carry_score: 0.1,
+                    w_s1_carry_mom: 0.10,
+                    passes_quality: true,
+                },
+            ),
+            (
+                21,
+                CarryMomentumMetrics {
+                    asset_id: 21,
+                    symbol: a_long_s2.symbol.clone(),
+                    annualized_vol: 0.5,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.4,
+                    s1_carry_score: 0.1,
+                    w_s1_carry_mom: 0.10,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        let s2_l = HashMap::from([(
+            21,
+            TrendBreakoutMetrics {
+                asset_id: 21,
+                symbol: a_long_s2.symbol.clone(),
+                s2_trend_alignment: 1,
+                s2_vol_surge_ratio: 1.4,
+                w_s2_trend_breakout: 0.10,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        )]);
+        let neut_longs = allocate_multi_sleeve_weights_with_context(
+            &[a_long_solo.clone(), a_long_s2.clone()],
+            &s1_l,
+            &s2_l,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &neutral_gate,
+            &cfg,
+        );
+        assert_eq!(
+            neut_longs.iter().find(|s| s.asset_id == 20).unwrap().target_weight,
+            0.0,
+            "Unconfirmed solo-S1 LONG must be blocked in NeutralRotation"
+        );
+        assert!(
+            neut_longs.iter().find(|s| s.asset_id == 21).unwrap().target_weight > 0.0,
+            "S2-confirmed LONG must be allowed in NeutralRotation"
+        );
+
+        let bull_gate = RegimeGateState {
+            breadth_bull: 0.72,
+            eligible_coin_count: 10,
+            regime: MarketRegime::BullTrend,
+            regime_label: "BULL_TREND".to_string(),
+            ..RegimeGateState::default()
+        };
+        let bull_longs = allocate_multi_sleeve_weights_with_context(
+            &[a_long_solo, a_long_s2],
+            &s1_l,
+            &s2_l,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &bull_gate,
+            &cfg,
+        );
+        assert!(
+            bull_longs.iter().find(|s| s.asset_id == 20).unwrap().target_weight > 0.0,
+            "Solo-S1 LONG is permitted once BULL_TREND confirms"
+        );
     }
 }

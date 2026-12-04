@@ -871,6 +871,12 @@ pub(crate) fn commit_positions_and_ledger_locked(
 
     // Close local `OPEN` rows flat on Hyperliquid (guarded by snapshot_ts_ms + in_flight_positions + P1-Acct cooldowns)
     if let Ok(local_held) = db.get_assets_held() {
+        let chop_pids = if local_held.is_empty() {
+            HashSet::new()
+        } else {
+            db.list_active_chop_position_ids(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR)
+                .unwrap_or_default()
+        };
         for h in local_held {
             if exchange_open_asset_ids.contains(&h.asset_id) {
                 continue;
@@ -882,6 +888,7 @@ pub(crate) fn commit_positions_and_ledger_locked(
             if h.created_at_ms > snapshot_ts_ms || origin_ts > snapshot_ts_ms {
                 continue;
             }
+            let is_chop = chop_pids.contains(&h.position_id);
             let coin_upper = h.coin.to_ascii_uppercase();
             let (exit_px, close_fee) =
                 resolve_flat_exit_fill_stats(&h, parsed_fills_by_coin.get(&coin_upper));
@@ -892,8 +899,13 @@ pub(crate) fn commit_positions_and_ledger_locked(
                 "EXCHANGE_RECONCILED_FLAT",
             ) {
                 Ok(realized_pnl) => {
+                    let chop_cd = if is_chop && limits.chop_exit_cooldown_sec > 0 {
+                        limits.chop_exit_cooldown_sec.max(0)
+                    } else {
+                        0
+                    };
                     if realized_pnl < 0.0 {
-                        let cd_sec = limits.stop_out_cooldown_sec.max(60);
+                        let cd_sec = limits.stop_out_cooldown_sec.max(60).max(chop_cd);
                         let _ = db.insert_asset_cooldown(
                             h.asset_id,
                             "STOP_OUT",
@@ -903,15 +915,16 @@ pub(crate) fn commit_positions_and_ledger_locked(
                             ),
                             cd_sec,
                         );
-                    } else if realized_pnl > 0.0 {
+                    } else if realized_pnl > 0.0 || chop_cd > 0 {
+                        let cd_sec = 300_i64.max(chop_cd);
                         let _ = db.insert_asset_cooldown(
                             h.asset_id,
                             "CHURN_GUARD",
                             &format!(
-                                "Exchange-reconciled flat profit on {} (+${realized_pnl:.2})",
+                                "Exchange-reconciled flat profit on {} (${realized_pnl:+.2})",
                                 h.symbol
                             ),
-                            300,
+                            cd_sec,
                         );
                     }
                     local_orphans_closed += 1;

@@ -677,7 +677,10 @@ impl DatabaseManager {
                    lowest_price_seen = :px,
                    fees_paid_usdc = fees_paid_usdc + CAST(:fees AS DECIMAL(20,8)),
                    exchange_order_id = COALESCE(:eoid, exchange_order_id),
-                   opened_at_ms = COALESCE(opened_at_ms, :ts),
+                   opened_at_ms = CASE
+                       WHEN created_at_ms > 0 THEN GREATEST(created_at_ms, COALESCE(opened_at_ms, :ts))
+                       ELSE COALESCE(opened_at_ms, :ts)
+                   END,
                    updated_at_ms = :ts
                WHERE id = :pid AND status = 'WORKING'"#,
             params! {
@@ -2283,11 +2286,15 @@ impl DatabaseManager {
                                     AND created_at_ms > 0
                                     AND ABS(opened_at_ms - created_at_ms) <= 3600000
                                     AND :cts < created_at_ms - 60000
-                               THEN opened_at_ms
+                               THEN GREATEST(created_at_ms, opened_at_ms)
+                               WHEN :cts > 0
+                                    AND created_at_ms > 0
+                                    AND :cts >= created_at_ms - 5000
+                               THEN GREATEST(created_at_ms, LEAST(COALESCE(opened_at_ms, :cts), :cts))
                                WHEN :cts > 0 THEN LEAST(COALESCE(opened_at_ms, :cts), :cts)
                                ELSE opened_at_ms
                            END,
-                           closed_at_ms = :clts,
+                           closed_at_ms = GREATEST(COALESCE(opened_at_ms, 0), :clts),
                            updated_at_ms = :clts,
                            exit_reason = COALESCE(NULLIF(TRIM(exit_reason), ''), :reason)
                        WHERE id = :pid AND status = 'CLOSED'"#,

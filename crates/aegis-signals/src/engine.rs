@@ -250,6 +250,22 @@ impl SignalEngine {
             .iter()
             .map(|(&aid, feat)| (aid, feat.last_bar_ts_ms))
             .collect();
+        let dev_24h_by_asset: HashMap<i64, f64> = features
+            .per_asset
+            .iter()
+            .filter_map(|(&aid, feat)| {
+                if !feat.live_px.is_finite()
+                    || feat.live_px <= 0.0
+                    || !feat.ema24_1h.is_finite()
+                    || feat.ema24_1h <= 0.0
+                {
+                    return None;
+                }
+                let atr_denom = feat.unfloored_atr_1h.max(feat.live_px * 0.004).max(1e-12);
+                let dev = (feat.live_px - feat.ema24_1h) / atr_denom;
+                dev.is_finite().then_some((aid, dev))
+            })
+            .collect();
 
         let signals = allocate_multi_sleeve_weights_with_exit_confirm(
             assets,
@@ -261,6 +277,7 @@ impl SignalEngine {
             &regime_gate,
             &self.config,
             &bar_ts_by_asset,
+            &dev_24h_by_asset,
             &mut bar_cache.exit_confirm_by_asset,
         );
 

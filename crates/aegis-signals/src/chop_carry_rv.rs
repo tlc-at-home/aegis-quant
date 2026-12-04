@@ -56,6 +56,14 @@ pub struct ChopCarryRvConfig {
     pub chop_max_hold_hours: f64,
     #[serde(default = "default_max_entry_oracle_deviation_pct")]
     pub max_entry_oracle_deviation_pct: f64,
+    #[serde(default)]
+    pub chop_max_oracle_basis_bps: f64,
+    #[serde(default)]
+    pub chop_max_mark_mid_bps: f64,
+    #[serde(default)]
+    pub chop_testnet_max_abs_funding_hourly: f64,
+    #[serde(default)]
+    pub chop_unhedged_max_hold_hours: f64,
 }
 
 fn default_true() -> bool {
@@ -156,6 +164,10 @@ impl Default for ChopCarryRvConfig {
             chop_min_max_leverage: 10.0,
             chop_max_hold_hours: 18.0,
             max_entry_oracle_deviation_pct: 0.015,
+            chop_max_oracle_basis_bps: 0.0,
+            chop_max_mark_mid_bps: 0.0,
+            chop_testnet_max_abs_funding_hourly: 0.0,
+            chop_unhedged_max_hold_hours: 0.0,
         }
     }
 }
@@ -199,6 +211,16 @@ impl ChopCarryRvConfig {
             max_entry_oracle_deviation_pct: cfg
                 .get_f64("max_entry_oracle_deviation_pct", 0.015)
                 .clamp(0.001, 0.25),
+            chop_max_oracle_basis_bps: cfg
+                .get_f64("chop_max_oracle_basis_bps", 0.0)
+                .clamp(0.0, 500.0),
+            chop_max_mark_mid_bps: cfg.get_f64("chop_max_mark_mid_bps", 0.0).clamp(0.0, 500.0),
+            chop_testnet_max_abs_funding_hourly: cfg
+                .get_f64("chop_testnet_max_abs_funding_hourly", 0.0)
+                .clamp(0.0, 0.05),
+            chop_unhedged_max_hold_hours: cfg
+                .get_f64("chop_unhedged_max_hold_hours", 0.0)
+                .clamp(0.0, 72.0),
         }
     }
 }
@@ -271,11 +293,14 @@ pub fn evaluate_chop_carry_rv_pairs(
     } else {
         cfg.chop_testnet_min_oi_usdc
     };
-    let max_oracle_dev = if cfg.max_entry_oracle_deviation_pct.is_finite() {
+    let mut max_oracle_dev = if cfg.max_entry_oracle_deviation_pct.is_finite() {
         cfg.max_entry_oracle_deviation_pct.max(0.0)
     } else {
         0.015
     };
+    if cfg.chop_max_oracle_basis_bps.is_finite() && cfg.chop_max_oracle_basis_bps > 0.0 {
+        max_oracle_dev = max_oracle_dev.min(cfg.chop_max_oracle_basis_bps / 10_000.0);
+    }
 
     let mut pool: Vec<Tier1PoolItem<'_>> = Vec::with_capacity(assets.len());
     for a in assets {
@@ -299,6 +324,16 @@ pub fn evaluate_chop_carry_rv_pairs(
                 continue;
             }
         }
+        if cfg.chop_max_mark_mid_bps.is_finite()
+            && cfg.chop_max_mark_mid_bps > 0.0
+            && a.mid_price.is_finite()
+            && a.mid_price > 0.0
+        {
+            let mk_mid = (feat.live_px - a.mid_price).abs() / feat.live_px;
+            if !mk_mid.is_finite() || mk_mid > cfg.chop_max_mark_mid_bps / 10_000.0 {
+                continue;
+            }
+        }
         if !a.max_leverage.is_finite() || a.max_leverage < cfg.chop_min_max_leverage {
             continue;
         }
@@ -307,6 +342,13 @@ pub fn evaluate_chop_carry_rv_pairs(
         }
         if cfg.execution_mode == ExecutionMode::Live
             && a.funding_rate_hourly.abs() > cfg.chop_mainnet_max_abs_funding_hourly
+        {
+            continue;
+        }
+        if cfg.execution_mode != ExecutionMode::Live
+            && cfg.chop_testnet_max_abs_funding_hourly.is_finite()
+            && cfg.chop_testnet_max_abs_funding_hourly > 0.0
+            && a.funding_rate_hourly.abs() > cfg.chop_testnet_max_abs_funding_hourly
         {
             continue;
         }
@@ -456,6 +498,58 @@ pub fn evaluate_chop_carry_rv_pairs(
                     selected_longs.push(lid);
                     remaining_slots -= 1;
                 }
+            }
+        }
+
+        // 1b. Evict stale unhedged retained chop legs that have remained unpaired past threshold
+        if cfg.chop_unhedged_max_hold_hours.is_finite()
+            && cfg.chop_unhedged_max_hold_hours > 0.0
+            && selected_longs.len() != selected_shorts.len()
+        {
+            let excess = selected_longs.len().abs_diff(selected_shorts.len());
+            let excess_is_long = selected_longs.len() > selected_shorts.len();
+            let side_sign = if excess_is_long { 1.0 } else { -1.0 };
+            let alpha_by_id: HashMap<i64, f64> = pool
+                .iter()
+                .map(|p| (p.asset.id, side_sign * p.alpha))
+                .collect();
+            let retained_set: HashSet<i64> = if excess_is_long {
+                retained_longs.iter().copied().collect()
+            } else {
+                retained_shorts.iter().copied().collect()
+            };
+            let target_vec = if excess_is_long {
+                &mut selected_longs
+            } else {
+                &mut selected_shorts
+            };
+            let mut stale_unhedged: Vec<(i64, f64)> = target_vec
+                .iter()
+                .copied()
+                .filter(|aid| retained_set.contains(aid))
+                .filter_map(|aid| {
+                    let ctx = held_contexts.get(&aid)?;
+                    let held_hours = if ctx.opened_at_ms > 0 && now_ms > ctx.opened_at_ms {
+                        (now_ms - ctx.opened_at_ms) as f64 / 3_600_000.0
+                    } else {
+                        0.0
+                    };
+                    (held_hours >= cfg.chop_unhedged_max_hold_hours)
+                        .then(|| (aid, alpha_by_id.get(&aid).copied().unwrap_or(0.0)))
+                })
+                .collect();
+            stale_unhedged.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let evict_ids: HashSet<i64> = stale_unhedged
+                .into_iter()
+                .take(excess)
+                .map(|(aid, _)| aid)
+                .collect();
+            if !evict_ids.is_empty() {
+                target_vec.retain(|aid| !evict_ids.contains(aid));
+                for aid in &evict_ids {
+                    used_ids.remove(aid);
+                }
+                remaining_slots = remaining_slots.saturating_add(evict_ids.len());
             }
         }
 
@@ -845,5 +939,97 @@ mod tests {
         assert!(balanced[&2].w_s3_event_reversion < 0.0);
         assert_eq!(balanced[&3].w_s3_event_reversion, 0.0);
         assert_eq!(balanced[&4].w_s3_event_reversion, 0.0);
+    }
+
+    #[test]
+    fn test_chop_carry_rv_v22_oracle_mid_funding_gates_and_unhedged_eviction() {
+        let l1 = mk_chop_asset(1, "L1", 94.0, -0.00025, 250_000.0, 20.0);
+        let l2 = mk_chop_asset(2, "L2", 94.5, -0.00020, 250_000.0, 20.0);
+        let mut wide_oracle = mk_chop_asset(3, "WOR", 106.0, 0.00025, 250_000.0, 20.0);
+        wide_oracle.oracle_price = 104.5; // ~143.5 bps > 100 bps chop_max_oracle_basis_bps (below 1.5% legacy)
+        let mut wide_mid = mk_chop_asset(4, "WMID", 106.0, 0.00025, 250_000.0, 20.0);
+        wide_mid.mid_price = 105.4; // ~56.6 bps > 40 bps chop_max_mark_mid_bps
+        let distressed_tn = mk_chop_asset(5, "DST", 106.0, 0.00080, 250_000.0, 20.0); // > 6.0 bps/hr
+        let s_clean = mk_chop_asset(6, "SCLN", 106.0, 0.00025, 250_000.0, 20.0);
+        let neut = mk_chop_asset(7, "NEUT", 100.0, 0.0, 250_000.0, 20.0);
+
+        let assets = vec![l1, l2, wide_oracle, wide_mid, distressed_tn, s_clean, neut];
+        let mut bars = HashMap::new();
+        bars.insert(1, mk_chop_1h_bars(1, 94.0));
+        bars.insert(2, mk_chop_1h_bars(2, 94.5));
+        for id in 3..=6i64 {
+            bars.insert(id, mk_chop_1h_bars(id, 106.0));
+        }
+        bars.insert(7, mk_chop_1h_bars(7, 100.0));
+        let mut cache = BarCloseCache::new();
+        let fc = CycleFeatureCache::build(&assets, &bars, &mut cache);
+        let now_ms = 1_700_000_000_000 + 25 * 3_600_000;
+
+        let tn_cfg = ChopCarryRvConfig {
+            execution_mode: ExecutionMode::Testnet,
+            chop_max_oracle_basis_bps: 100.0,
+            chop_max_mark_mid_bps: 40.0,
+            chop_testnet_max_abs_funding_hourly: 0.00060,
+            chop_unhedged_max_hold_hours: 2.0,
+            ..ChopCarryRvConfig::default()
+        };
+
+        let gated = evaluate_chop_carry_rv_pairs(
+            &assets,
+            &fc,
+            &HashMap::new(),
+            &[],
+            &tn_cfg,
+            1.85,
+            0.25,
+            6,
+            now_ms,
+        );
+        // Only L1(1) + SCLN(6) survive all 3 gates for a single balanced pair
+        assert!(gated[&1].w_s3_event_reversion > 0.0);
+        assert!(gated[&6].w_s3_event_reversion < 0.0);
+        for blocked_id in [3, 4, 5] {
+            assert_eq!(gated[&blocked_id].w_s3_event_reversion, 0.0);
+            assert_eq!(gated[&blocked_id].event_trigger, None);
+        }
+
+        // Held unhedged L2(2) open 2.5h (>= 2.0h) with zero eligible SHORTs gets evicted to flat
+        let mut held_unhedged = HashMap::new();
+        held_unhedged.insert(
+            2,
+            HeldPositionContext {
+                current_weight: 0.20,
+                unrealized_pnl_pct: -0.005,
+                entry_r0_pct: 0.026,
+                opened_at_ms: now_ms - (2.5 * 3_600_000.0) as i64,
+                is_chop_pair: true,
+            },
+        );
+        // Put SCLN(6) on cooldown so no short hedge exists to pair with L2(2)
+        let cooldown_short = CooldownAssetView {
+            cooldown_id: 6,
+            asset_id: 6,
+            symbol: "SCLN-USDC".to_string(),
+            coin: "SCLN".to_string(),
+            cooldown_type: "CHURN_GUARD".to_string(),
+            reason: "cooldown".to_string(),
+            triggered_at_ms: now_ms - 60_000,
+            expires_at_ms: now_ms + 1_740_000,
+            remaining_seconds: 1740,
+            updated_at_ms: now_ms,
+        };
+        let evicted = evaluate_chop_carry_rv_pairs(
+            &assets,
+            &fc,
+            &held_unhedged,
+            &[cooldown_short],
+            &tn_cfg,
+            1.85,
+            0.25,
+            6,
+            now_ms,
+        );
+        assert_eq!(evicted[&2].w_s3_event_reversion, 0.0);
+        assert_eq!(evicted[&2].event_trigger, None);
     }
 }

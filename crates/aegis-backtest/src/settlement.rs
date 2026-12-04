@@ -761,6 +761,7 @@ pub fn process_intrabar_stops_and_funding(
             clear_pid_tracking(state, inc.id);
         }
         if let Some(pos) = state.active_positions.remove(&aid) {
+            let is_chop_closed = state.chop_position_pids.contains(&pos.id);
             clear_pid_tracking(state, pos.id);
             let closed = settle_full_close(
                 pos,
@@ -772,21 +773,36 @@ pub fn process_intrabar_stops_and_funding(
                 state,
             )?;
             state.closed_positions.push(closed);
+            let chop_cd_ms = if is_chop_closed && risk_engine.limits.chop_exit_cooldown_sec > 0 {
+                risk_engine.limits.chop_exit_cooldown_sec.max(0) * 1000
+            } else {
+                0
+            };
             if reason.starts_with("STAGNATION_TIME_STOP") {
                 state.stagnation_stop_count += 1;
-                if eval_cd_ms > 0 {
+                let cd_ms = eval_cd_ms.max(chop_cd_ms);
+                if cd_ms > 0 {
                     state.cooldown_until_ms.insert(
                         aid,
-                        (bar_close_ts_ms + eval_cd_ms, sym, "CHURN_GUARD".to_string()),
+                        (bar_close_ts_ms + cd_ms, sym, "CHURN_GUARD".to_string()),
                     );
                 }
-            } else if !reason.starts_with("TAKE_PROFIT") {
+            } else if reason.starts_with("TAKE_PROFIT") {
+                if chop_cd_ms > 0 {
+                    state.cooldown_until_ms.insert(
+                        aid,
+                        (bar_close_ts_ms + chop_cd_ms, sym, "CHURN_GUARD".to_string()),
+                    );
+                }
+            } else {
                 state.stop_out_count += 1;
                 let cd_ms = config
                     .stop_out_cooldown_override_bars
                     .map(|bars| (bars as i64) * bar_duration_ms)
                     .unwrap_or_else(|| {
-                        eval_cd_ms.max(risk_engine.limits.stop_out_cooldown_sec * 1000)
+                        eval_cd_ms
+                            .max(risk_engine.limits.stop_out_cooldown_sec * 1000)
+                            .max(chop_cd_ms)
                     });
                 if cd_ms > 0 {
                     state
@@ -1048,6 +1064,7 @@ pub fn execute_rebalance_actions_with_duration(
 
             if can_exit {
                 if let Some(pos) = state.active_positions.remove(&sig.asset_id) {
+                    let is_chop_closed = state.chop_position_pids.contains(&pos.id);
                     clear_pid_tracking(state, pos.id);
                     if PositionStatus::parse(&pos.status) == PositionStatus::Open {
                         let side = OrderSide::parse(&pos.side)?;
@@ -1067,11 +1084,19 @@ pub fn execute_rebalance_actions_with_duration(
                         if sig.rebalance_action == ACTION_FLIP {
                             flipped_assets.insert(sig.asset_id);
                         } else {
-                            // Live engine.rs:1280-1284 parity: 300s cooldown on CLOSE, 0s on FLIP
+                            // Live engine.rs parity: 300s cooldown on CLOSE (extended to chop_exit_cooldown_sec for S3 chop legs), 0s on FLIP
+                            let chop_cd_ms = if is_chop_closed
+                                && risk_engine.limits.chop_exit_cooldown_sec > 0
+                            {
+                                risk_engine.limits.chop_exit_cooldown_sec.max(0) * 1000
+                            } else {
+                                0
+                            };
+                            let cd_ms = 300_000_i64.max(chop_cd_ms);
                             state.cooldown_until_ms.insert(
                                 asset.id,
                                 (
-                                    bar_close_ts_ms + 300_000,
+                                    bar_close_ts_ms + cd_ms,
                                     asset.symbol.clone(),
                                     "SIGNAL_CLOSE".to_string(),
                                 ),

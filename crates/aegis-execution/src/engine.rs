@@ -2611,10 +2611,15 @@ impl ExecutionEngine {
                     continue;
                 }
             }
+            let chop_cd = if chop_pids.contains(&h.position_id) {
+                cfg.get_i64("chop_exit_cooldown_sec", 300).clamp(0, 86_400)
+            } else {
+                0
+            };
             let close_cd = if sig.rebalance_action == ACTION_FLIP && !is_drain_mode {
                 Some(0)
             } else {
-                Some(300)
+                Some(300_i64.max(chop_cd))
             };
             if sig.rebalance_action == ACTION_CLOSE && !is_urgent_exit && passive_rest_sec > 0 {
                 match self.close_open_position_passive_first(

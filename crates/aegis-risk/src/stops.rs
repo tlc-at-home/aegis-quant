@@ -534,16 +534,49 @@ pub fn evaluate_1s_position_lifecycle(
             0.0
         };
 
+    let mut pct_lock_floor = min_lock_floor;
+    let mut pct_trail_cap = f64::INFINITY;
+    if limits.profit_lock_tier2_trigger_pct.is_finite()
+        && limits.profit_lock_tier2_trigger_pct > 0.0
+        && limits.profit_lock_tier2_floor_pct.is_finite()
+        && limits.profit_lock_tier2_floor_pct > 0.0
+        && excursion + entry_price * 1e-12 >= entry_price * limits.profit_lock_tier2_trigger_pct
+    {
+        let floor_frac = limits
+            .profit_lock_tier2_floor_pct
+            .clamp(0.0, 0.15)
+            .min(limits.profit_lock_tier2_trigger_pct * 0.75);
+        pct_lock_floor = pct_lock_floor.max(entry_price * floor_frac);
+        pct_trail_cap = pct_trail_cap.min(0.60);
+    }
+    if limits.profit_lock_tier3_trigger_pct.is_finite()
+        && limits.profit_lock_tier3_trigger_pct > 0.0
+        && limits.profit_lock_tier3_floor_pct.is_finite()
+        && limits.profit_lock_tier3_floor_pct > 0.0
+        && excursion + entry_price * 1e-12 >= entry_price * limits.profit_lock_tier3_trigger_pct
+    {
+        let floor_frac = limits
+            .profit_lock_tier3_floor_pct
+            .clamp(0.0, 0.25)
+            .min(limits.profit_lock_tier3_trigger_pct * 0.75);
+        pct_lock_floor = pct_lock_floor.max(entry_price * floor_frac);
+        pct_trail_cap = pct_trail_cap.min(0.45);
+    }
+
+    let tier_params = match stepped_chandelier_params(excursion, r0, eff_be_dist, limits) {
+        Some((trail_mult, lock_mult)) => Some((trail_mult.min(pct_trail_cap), lock_mult)),
+        None if pct_trail_cap.is_finite() => Some((pct_trail_cap, 0.0)),
+        None => None,
+    };
+
     // 4. Monotonic Chandelier / Breakeven Ratchet
     let (ratcheted_stop, stop_ratcheted) = match side {
         OrderSide::Long => {
             let max_safe_stop = (ref_mark - min_buf).max(step);
             let mut ratcheted = active_stop;
-            if let Some((trail_mult, lock_mult)) =
-                stepped_chandelier_params(excursion, r0, eff_be_dist, limits)
-            {
+            if let Some((trail_mult, lock_mult)) = tier_params {
                 if new_highest > entry_price + step && active_stop < max_safe_stop {
-                    let lock_dist = (lock_mult * r0).max(min_lock_floor);
+                    let lock_dist = (lock_mult * r0).max(pct_lock_floor);
                     let profit_lock = entry_price + lock_dist;
                     let candidate = (new_highest - trail_mult * stop_dist).max(profit_lock);
                     let capped_candidate = candidate.min(max_safe_stop);
@@ -560,14 +593,12 @@ pub fn evaluate_1s_position_lifecycle(
         OrderSide::Short => {
             let min_safe_stop = ref_mark + min_buf;
             let mut ratcheted = active_stop;
-            if let Some((trail_mult, lock_mult)) =
-                stepped_chandelier_params(excursion, r0, eff_be_dist, limits)
-            {
+            if let Some((trail_mult, lock_mult)) = tier_params {
                 if new_lowest > 0.0
                     && new_lowest < entry_price - step
                     && active_stop > min_safe_stop
                 {
-                    let lock_dist = (lock_mult * r0).max(min_lock_floor);
+                    let lock_dist = (lock_mult * r0).max(pct_lock_floor);
                     let profit_lock = (entry_price - lock_dist).max(step);
                     let candidate = (new_lowest + trail_mult * stop_dist).min(profit_lock);
                     let capped_candidate = candidate.max(min_safe_stop);
@@ -1671,5 +1702,151 @@ mod tests {
                 .abs()
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn test_tiered_percentage_profit_locks_tier2_and_tier3() {
+        let mut tiered_limits = RiskLimitsConfig {
+            max_protective_stop_pct: 0.055,
+            max_take_profit_pct: 0.085,
+            breakeven_trigger_max_pct: 0.018,
+            breakeven_min_lock_pct: 0.0035,
+            profit_lock_tier2_trigger_pct: 0.025,
+            profit_lock_tier2_floor_pct: 0.010,
+            profit_lock_tier3_trigger_pct: 0.036,
+            profit_lock_tier3_floor_pct: 0.020,
+            ..RiskLimitsConfig::default()
+        };
+
+        // 1. At +1.8% MFE on 5.5% stop -> Tier-1 only (+0.35%)
+        let t1_long = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 101.80,
+                quantity: 1.0,
+                current_stop_px: 94.50,
+                current_tp_px: 108.50,
+                highest_price_seen: 101.80,
+                lowest_price_seen: 99.80,
+                atr_opt: Some(4.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(1_800_000),
+                entry_r0: Some(5.50),
+            },
+            &tiered_limits,
+        );
+        assert!(t1_long.stop_ratcheted);
+        assert!((t1_long.new_protective_stop_px - 100.35).abs() < 1e-9);
+
+        // 2. At +2.6% MFE -> Tier-2 locks >= +1.0% (101.00 LONG, 99.00 SHORT)
+        let t2_long = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 102.60,
+                quantity: 1.0,
+                current_stop_px: 94.50,
+                current_tp_px: 108.50,
+                highest_price_seen: 102.60,
+                lowest_price_seen: 99.80,
+                atr_opt: Some(4.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(3_600_000),
+                entry_r0: Some(5.50),
+            },
+            &tiered_limits,
+        );
+        assert!(t2_long.stop_ratcheted);
+        assert!(t2_long.new_protective_stop_px >= 101.00 - 1e-9);
+
+        let t2_short = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Short,
+                entry_price: 100.0,
+                mark_price: 97.40,
+                quantity: 1.0,
+                current_stop_px: 105.50,
+                current_tp_px: 91.50,
+                highest_price_seen: 100.20,
+                lowest_price_seen: 97.40,
+                atr_opt: Some(4.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(3_600_000),
+                entry_r0: Some(5.50),
+            },
+            &tiered_limits,
+        );
+        assert!(t2_short.stop_ratcheted);
+        assert!(t2_short.new_protective_stop_px <= 99.00 + 1e-9);
+
+        // 3. At +3.8% MFE -> Tier-3 locks >= +2.0% (102.00 LONG, 98.00 SHORT)
+        let t3_long = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 103.80,
+                quantity: 1.0,
+                current_stop_px: t2_long.new_protective_stop_px,
+                current_tp_px: 108.50,
+                highest_price_seen: 103.80,
+                lowest_price_seen: 99.80,
+                atr_opt: Some(4.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(5_400_000),
+                entry_r0: Some(5.50),
+            },
+            &tiered_limits,
+        );
+        assert!(t3_long.stop_ratcheted);
+        assert!(t3_long.new_protective_stop_px >= 102.00 - 1e-9);
+
+        let t3_short = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Short,
+                entry_price: 100.0,
+                mark_price: 96.20,
+                quantity: 1.0,
+                current_stop_px: t2_short.new_protective_stop_px,
+                current_tp_px: 91.50,
+                highest_price_seen: 100.20,
+                lowest_price_seen: 96.20,
+                atr_opt: Some(4.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(5_400_000),
+                entry_r0: Some(5.50),
+            },
+            &tiered_limits,
+        );
+        assert!(t3_short.stop_ratcheted);
+        assert!(t3_short.new_protective_stop_px <= 98.00 + 1e-9);
+
+        // 4. Disabled (0.0) stays at Tier-1 (+0.35%) at +2.6% MFE
+        tiered_limits.profit_lock_tier2_trigger_pct = 0.0;
+        tiered_limits.profit_lock_tier3_trigger_pct = 0.0;
+        let disabled_long = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 102.60,
+                quantity: 1.0,
+                current_stop_px: 94.50,
+                current_tp_px: 108.50,
+                highest_price_seen: 102.60,
+                lowest_price_seen: 99.80,
+                atr_opt: Some(4.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(3_600_000),
+                entry_r0: Some(5.50),
+            },
+            &tiered_limits,
+        );
+        assert!((disabled_long.new_protective_stop_px - 100.35).abs() < 1e-9);
     }
 }
