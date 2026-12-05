@@ -426,6 +426,13 @@ pub fn extract_open_coins_and_szi(ch_state: &Value) -> (HashSet<String>, HashMap
     (open_coins, open_szi_by_coin)
 }
 
+/// Returns `true` when Hyperliquid `clearinghouseState` contains at least one finite equity field.
+pub fn has_valid_perp_equity_payload(ch_state: &Value) -> bool {
+    parse_hl_f64_opt(ch_state.pointer("/marginSummary/accountValue")).is_some()
+        || parse_hl_f64_opt(ch_state.pointer("/crossMarginSummary/accountValue")).is_some()
+        || parse_hl_f64_opt(ch_state.get("withdrawable")).is_some()
+}
+
 /// Extracts `(perp_eq, margin_used, withdrawable)` from Hyperliquid `clearinghouseState`.
 pub fn extract_perp_equity_metrics(ch_state: &Value) -> (f64, f64, f64) {
     let m_eq = parse_hl_f64(ch_state.pointer("/marginSummary/accountValue"));
@@ -575,6 +582,7 @@ pub struct SpotUsdcFetchOutcome {
 #[derive(Debug, Clone)]
 pub struct EquitySnapshotEvaluation {
     pub perp_eq: f64,
+    pub perp_equity_parsed: bool,
     pub margin_used: f64,
     pub position_leverages: BTreeMap<String, PositionLeverageEntry>,
     pub account_mode: String,
@@ -798,6 +806,7 @@ pub fn evaluate_equity_snapshot_unlocked(
     local_has_held: bool,
     ts: i64,
 ) -> EquitySnapshotEvaluation {
+    let perp_equity_parsed = has_valid_perp_equity_payload(ch_state);
     let (perp_eq, margin_used, withdrawable) = extract_perp_equity_metrics(ch_state);
     let position_leverages = extract_position_leverage_map(ch_state);
     let prev_live_eq = cfg.get_f64("live_exchange_equity_usdc", 0.0).max(0.0);
@@ -1144,6 +1153,7 @@ pub fn evaluate_equity_snapshot_unlocked(
 
     EquitySnapshotEvaluation {
         perp_eq,
+        perp_equity_parsed,
         margin_used,
         position_leverages,
         account_mode,
@@ -1323,23 +1333,25 @@ pub fn commit_equity_snapshot_locked(
         }
     }
 
-    let exchange_equity_usdc = if eval.effective_wallet_eq >= 1.0 {
-        round_dp(eval.effective_wallet_eq, 2)
+    let should_persist_live_eq = eval.effective_wallet_eq.is_finite()
+        && (eval.effective_wallet_eq >= 1.0 || eval.perp_equity_parsed);
+    let exchange_equity_usdc = if should_persist_live_eq {
+        round_dp(eval.effective_wallet_eq.max(0.0), 2)
     } else {
         fallback_eq
     };
-    if eval.effective_wallet_eq >= 1.0 {
+    if should_persist_live_eq {
         let _ = db.set_config_value(
             "live_exchange_equity_usdc",
             &format!("{exchange_equity_usdc:.2}"),
             Some("Latest reconciled Hyperliquid trading equity in USDC (unified spot+perp total on unified accounts, else perp marginSummary.accountValue)"),
         );
+        let _ = db.set_config_value(
+            "live_exchange_equity_synced_at_ms",
+            &ts.to_string(),
+            Some("Timestamp (ms) of latest successful Hyperliquid clearinghouseState equity sync"),
+        );
     }
-    let _ = db.set_config_value(
-        "live_exchange_equity_synced_at_ms",
-        &ts.to_string(),
-        Some("Timestamp (ms) of latest successful Hyperliquid clearinghouseState equity sync"),
-    );
     let _ = db.set_config_value(
         "live_exchange_margin_used_usdc",
         &format!("{:.2}", round_dp(eval.margin_used.max(0.0), 2)),
@@ -1757,6 +1769,161 @@ mod tests {
         assert!((eth.margin_used_usdc - 12.5).abs() < 1e-6);
         assert_eq!(eth.leverage_type, "cross");
         assert!(eth.open);
+    }
+
+    #[test]
+    fn test_has_valid_perp_equity_payload_and_synced_zero_equity_resolution() {
+        assert!(!has_valid_perp_equity_payload(&json!({})));
+        assert!(!has_valid_perp_equity_payload(
+            &json!({ "assetPositions": [] })
+        ));
+        assert!(has_valid_perp_equity_payload(&json!({
+            "marginSummary": { "accountValue": "0.0", "totalMarginUsed": "0.0" }
+        })));
+        assert!(has_valid_perp_equity_payload(&json!({
+            "crossMarginSummary": { "accountValue": "0.0" }
+        })));
+        assert!(has_valid_perp_equity_payload(
+            &json!({ "withdrawable": "0.0" })
+        ));
+
+        let mut cfg = ConfigMap::new();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert(
+            "wallet_address",
+            "0x3333333333333333333333333333333333333333",
+        );
+        cfg.insert("risk_capital_cap_usdc", "1000.00");
+        // Unsynced + 0.0 -> falls back to cap (None from synced_live_equity_usdc, Some(1000.0) from resolve_live_base_equity_usdc)
+        assert_eq!(cfg.synced_live_equity_usdc(), None);
+        assert_eq!(
+            crate::ExecutionEngine::resolve_live_base_equity_usdc(&cfg, false),
+            Some(1000.0)
+        );
+        // Synced + 0.0 -> honors verified 0.00 without falling back to cap or paper equity
+        cfg.insert("live_exchange_equity_usdc", "0.00");
+        cfg.insert("live_exchange_equity_synced_at_ms", "1796480000000");
+        assert_eq!(cfg.synced_live_equity_usdc(), Some(0.0));
+        assert_eq!(
+            crate::ExecutionEngine::resolve_live_base_equity_usdc(&cfg, false),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn test_unified_to_disabled_zero_perp_persists_zero_equity_and_rejects_empty_payload() {
+        assert!(!has_valid_perp_equity_payload(&json!({})));
+        assert!(has_valid_perp_equity_payload(&json!({
+            "marginSummary": { "accountValue": "0.0", "totalMarginUsed": "0.0" },
+            "withdrawable": "0.0"
+        })));
+
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+        let server = MockHttpServer::start(|req| {
+            let typ = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match typ {
+                "userAbstraction" => MockHttpResponse::ok_json(&json!("disabled")),
+                "spotClearinghouseState" => MockHttpResponse::ok_json(&json!({
+                    "balances": [{ "coin": "USDC", "token": 0, "total": "1883.20", "hold": "0.0" }]
+                })),
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        let now = 1_796_480_000_000_i64;
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &server.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value(
+            "wallet_address",
+            "0x3333333333333333333333333333333333333333",
+            None,
+        )
+        .unwrap();
+        // Prior cached state from unifiedAccount before user disabled abstraction
+        db.set_config_value("live_exchange_account_mode", "unifiedAccount", None)
+            .unwrap();
+        db.set_config_value("live_exchange_equity_usdc", "1883.20", None)
+            .unwrap();
+        db.set_config_value("live_exchange_spot_usdc", "1883.20", None)
+            .unwrap();
+        db.set_config_value("risk_capital_cap_usdc", "1000.00", None)
+            .unwrap();
+
+        let http = HyperliquidHttpClient::new(2);
+        let cfg = db.load_config_or_default();
+        let ch_zero = json!({
+            "marginSummary": { "accountValue": "0.0", "totalMarginUsed": "0.0" },
+            "withdrawable": "0.0",
+            "assetPositions": []
+        });
+        let eval = evaluate_equity_snapshot_unlocked(
+            &http,
+            db.db_name(),
+            &cfg,
+            &ch_zero,
+            &HashSet::new(),
+            false,
+            now,
+        );
+        assert!(eval.perp_equity_parsed);
+        assert_eq!(eval.account_mode, "disabled");
+        assert!((eval.effective_wallet_eq - 0.0).abs() < 1e-6);
+        assert!(!eval.refuse_equity_overwrite);
+
+        let (committed_eq, _) = commit_equity_snapshot_locked(&db, &cfg, &eval, now, 5000.0);
+        assert!((committed_eq - 0.0).abs() < 1e-6);
+
+        let post_cfg = db.load_config_or_default();
+        assert_eq!(
+            post_cfg.get_str("live_exchange_account_mode", ""),
+            "disabled"
+        );
+        assert_eq!(post_cfg.get_str("live_exchange_equity_usdc", ""), "0.00");
+        assert_eq!(
+            post_cfg.get_i64("live_exchange_equity_synced_at_ms", 0),
+            now
+        );
+        assert_eq!(post_cfg.synced_live_equity_usdc(), Some(0.0));
+        assert_eq!(
+            crate::ExecutionEngine::resolve_live_base_equity_usdc(&post_cfg, false),
+            Some(0.0)
+        );
+
+        // Empty/unparseable ch_state payload must preserve fallback rather than overwriting with 0.0
+        db.set_config_value("live_exchange_equity_usdc", "500.00", None)
+            .unwrap();
+        let cfg_non_empty = db.load_config_or_default();
+        let eval_empty = evaluate_equity_snapshot_unlocked(
+            &http,
+            db.db_name(),
+            &cfg_non_empty,
+            &json!({}),
+            &HashSet::new(),
+            false,
+            now + 65_000,
+        );
+        assert!(!eval_empty.perp_equity_parsed);
+        let (preserved_eq, _) =
+            commit_equity_snapshot_locked(&db, &cfg_non_empty, &eval_empty, now + 65_000, 5000.0);
+        assert!((preserved_eq - 5000.0).abs() < 1e-6);
+        let after_empty_cfg = db.load_config_or_default();
+        assert_eq!(
+            after_empty_cfg.get_str("live_exchange_equity_usdc", ""),
+            "500.00"
+        );
+        assert_eq!(
+            after_empty_cfg.get_i64("live_exchange_equity_synced_at_ms", 0),
+            now
+        );
     }
 
     #[test]

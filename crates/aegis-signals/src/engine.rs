@@ -1938,8 +1938,8 @@ mod tests {
             }
             // Bear-flag consolidation: mild up/down swings keeping RSI >= 36 & range_pos < 0.22
             let flag_tail = [
-                101.4, 102.2, 101.5, 102.4, 101.7, 102.6, 101.8, 102.7, 102.0, 102.8, 102.1,
-                102.9, 102.2, 103.0, 102.4, 102.8, 102.5, 101.6,
+                101.4, 102.2, 101.5, 102.4, 101.7, 102.6, 101.8, 102.7, 102.0, 102.8, 102.1, 102.9,
+                102.2, 103.0, 102.4, 102.8, 102.5, 101.6,
             ];
             closes.extend_from_slice(&flag_tail);
             closes
@@ -1982,7 +1982,14 @@ mod tests {
         for id in 2..=4i64 {
             let b = build_trend_bars(id, 130.0, -0.008, 42, 1.0);
             let px = b.last().unwrap().close;
-            bear_assets.push(sample_asset(id, &format!("BR{id}"), px, 120.0, 0.0, 20_000_000.0));
+            bear_assets.push(sample_asset(
+                id,
+                &format!("BR{id}"),
+                px,
+                120.0,
+                0.0,
+                20_000_000.0,
+            ));
             bear_bars.insert(id, b);
         }
 
@@ -2067,7 +2074,11 @@ mod tests {
             false,
             0.0,
         );
-        let s_disj_held = bear_disj_held.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        let s_disj_held = bear_disj_held
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 1)
+            .unwrap();
         assert_ne!(
             s_disj_held.rebalance_action, ACTION_RANGE_BOTTOM_BLOCKED,
             "Held position must never emit RANGE_BOTTOM_BLOCKED"
@@ -2083,7 +2094,11 @@ mod tests {
             false,
             0.1,
         );
-        let s_ext_flat = bear_ext_flat.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        let s_ext_flat = bear_ext_flat
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 1)
+            .unwrap();
         assert_eq!(s_ext_flat.target_weight, 0.0);
         assert_eq!(s_ext_flat.rebalance_action, ACTION_OVEREXTENDED_BLOCKED);
 
@@ -2095,7 +2110,11 @@ mod tests {
             false,
             0.1,
         );
-        let s_ext_held = bear_ext_held.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        let s_ext_held = bear_ext_held
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 1)
+            .unwrap();
         assert_eq!(s_ext_held.rebalance_action, ACTION_HOLD);
         assert!((s_ext_held.target_weight + 0.15).abs() < 1e-6);
 
@@ -2105,12 +2124,26 @@ mod tests {
         let mut neut_bars = HashMap::new();
         neut_bars.insert(1, flag_bars.clone());
         let b2 = build_trend_bars(2, 130.0, -0.006, 42, 1.0);
-        neut_assets.push(sample_asset(2, "DN2", b2.last().unwrap().close, 120.0, 0.0, 20_000_000.0));
+        neut_assets.push(sample_asset(
+            2,
+            "DN2",
+            b2.last().unwrap().close,
+            120.0,
+            0.0,
+            20_000_000.0,
+        ));
         neut_bars.insert(2, b2);
         for id in 3..=4i64 {
             let b = build_trend_bars(id, 100.0, 0.008, 42, 1.0);
             let px = b.last().unwrap().close;
-            neut_assets.push(sample_asset(id, &format!("UP{id}"), px, 100.0, 0.0, 20_000_000.0));
+            neut_assets.push(sample_asset(
+                id,
+                &format!("UP{id}"),
+                px,
+                100.0,
+                0.0,
+                20_000_000.0,
+            ));
             neut_bars.insert(id, b);
         }
 
@@ -2124,7 +2157,12 @@ mod tests {
         );
         assert_eq!(neut_disj.breadth.market_regime_label, "NEUTRAL_ROTATION");
         assert_eq!(
-            neut_disj.signals.iter().find(|s| s.asset_id == 1).unwrap().rebalance_action,
+            neut_disj
+                .signals
+                .iter()
+                .find(|s| s.asset_id == 1)
+                .unwrap()
+                .rebalance_action,
             ACTION_RANGE_BOTTOM_BLOCKED
         );
 
@@ -2162,7 +2200,13 @@ mod tests {
             let b: Vec<OhlcvBar> = (0..30usize)
                 .map(|i| {
                     let c = if i % 2 == 0 { 100.0 } else { 101.2 };
-                    let o = if i == 0 { 100.0 } else if i % 2 == 0 { 101.2 } else { 100.0 };
+                    let o = if i == 0 {
+                        100.0
+                    } else if i % 2 == 0 {
+                        101.2
+                    } else {
+                        100.0
+                    };
                     OhlcvBar {
                         id: (i + 1) as i64,
                         asset_id: id,
@@ -2180,7 +2224,14 @@ mod tests {
                 })
                 .collect();
             let px = b.last().unwrap().close;
-            chop_assets.push(sample_asset(id, &format!("CHP{id}"), px, 100.0, 0.0, 20_000_000.0));
+            chop_assets.push(sample_asset(
+                id,
+                &format!("CHP{id}"),
+                px,
+                100.0,
+                0.0,
+                20_000_000.0,
+            ));
             chop_bars.insert(id, b);
         }
         let chop_bconj = eval_mode(

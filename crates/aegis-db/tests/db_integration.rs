@@ -5275,4 +5275,3 @@ fn test_v22_opened_at_ms_clamped_ge_created_at_ms() {
         "closed_at_ms ({closed}) must be >= opened_at_ms ({opened})"
     );
 }
-

@@ -815,12 +815,11 @@ impl PriorityMonitor {
                                 let exit_reason = stag_eval
                                     .exit_reason
                                     .unwrap_or_else(|| "STAGNATION_TIME_STOP".to_string());
-                                let urgency =
-                                    if !is_live_exchange || passive_close_rest_sec == 0 {
-                                        CloseUrgency::ImmediateIoc
-                                    } else {
-                                        CloseUrgency::PassiveFirst
-                                    };
+                                let urgency = if !is_live_exchange || passive_close_rest_sec == 0 {
+                                    CloseUrgency::ImmediateIoc
+                                } else {
+                                    CloseUrgency::PassiveFirst
+                                };
                                 triggered_exits.push(TriggeredExitItem {
                                     held: h.clone(),
                                     asset: asset_opt,
@@ -3610,10 +3609,7 @@ mod tests {
         assert_eq!(r3.stops_triggered_closed, 1);
         let closed = db.get_position_by_id(pid).unwrap().unwrap();
         assert_eq!(closed.status, "CLOSED");
-        assert_eq!(
-            closed.exit_reason.as_deref(),
-            Some("PROTECTIVE_STOP_SHORT")
-        );
+        assert_eq!(closed.exit_reason.as_deref(), Some("PROTECTIVE_STOP_SHORT"));
     }
 
     #[test]

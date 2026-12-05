@@ -398,9 +398,7 @@ impl AllocatorConfig {
             max_entry_24h_extension_pct: cfg
                 .get_f64("max_entry_24h_extension_pct", 0.0)
                 .clamp(0.0, 0.50),
-            max_entry_ema24_atr_dev: cfg
-                .get_f64("max_entry_ema24_atr_dev", 0.0)
-                .clamp(0.0, 10.0),
+            max_entry_ema24_atr_dev: cfg.get_f64("max_entry_ema24_atr_dev", 0.0).clamp(0.0, 10.0),
             require_s2_confirm_longs_outside_bull: cfg
                 .get_bool("require_s2_confirm_longs_outside_bull", false),
             chop_suppress_in_bear_breadth: cfg.get_bool("chop_suppress_in_bear_breadth", false),
@@ -3865,7 +3863,12 @@ mod tests {
             "Held extended winner must remain HOLD (never OVEREXTENDED_BLOCKED)"
         );
         assert!(
-            ext_out.iter().find(|s| s.asset_id == 13).unwrap().target_weight < -0.10,
+            ext_out
+                .iter()
+                .find(|s| s.asset_id == 13)
+                .unwrap()
+                .target_weight
+                < -0.10,
             "S3 carry RV leg must remain exempt from trend extension block"
         );
 
@@ -3925,12 +3928,21 @@ mod tests {
             &cfg,
         );
         assert_eq!(
-            neut_longs.iter().find(|s| s.asset_id == 20).unwrap().target_weight,
+            neut_longs
+                .iter()
+                .find(|s| s.asset_id == 20)
+                .unwrap()
+                .target_weight,
             0.0,
             "Unconfirmed solo-S1 LONG must be blocked in NeutralRotation"
         );
         assert!(
-            neut_longs.iter().find(|s| s.asset_id == 21).unwrap().target_weight > 0.0,
+            neut_longs
+                .iter()
+                .find(|s| s.asset_id == 21)
+                .unwrap()
+                .target_weight
+                > 0.0,
             "S2-confirmed LONG must be allowed in NeutralRotation"
         );
 
@@ -3952,7 +3964,12 @@ mod tests {
             &cfg,
         );
         assert!(
-            bull_longs.iter().find(|s| s.asset_id == 20).unwrap().target_weight > 0.0,
+            bull_longs
+                .iter()
+                .find(|s| s.asset_id == 20)
+                .unwrap()
+                .target_weight
+                > 0.0,
             "Solo-S1 LONG is permitted once BULL_TREND confirms"
         );
     }

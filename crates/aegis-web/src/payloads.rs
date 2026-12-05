@@ -566,7 +566,6 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
     );
 
     let is_live_or_testnet = cfg.execution_mode().is_live_or_testnet();
-    let live_eq = cfg.get_f64("live_exchange_equity_usdc", 0.0);
 
     let mut snapshot = match latest_snapshot_opt {
         Some(mut s) if s.id > 0 => {
@@ -643,8 +642,12 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
     let (active_cap_open_count, pre_cap_open_count) =
         partition_cap_epoch_holdings(&v_assets_held, cap_epoch_ms);
 
-    let perp_wallet_equity_usdc = if is_live_or_testnet && live_eq > 0.0 {
-        round_dp(live_eq, 2)
+    let perp_wallet_equity_usdc = if is_live_or_testnet {
+        round_dp(
+            cfg.synced_live_equity_usdc()
+                .unwrap_or(snapshot.total_equity_usdc),
+            2,
+        )
     } else {
         round_dp(snapshot.total_equity_usdc, 2)
     };
@@ -1103,9 +1106,15 @@ pub fn execute_vault_sync(db: &DatabaseManager) -> Result<VaultSyncResponse> {
 
     let post_cfg = db.load_config_or_default();
     let post_mode = post_cfg.execution_mode();
-    let live_eq = post_cfg.get_f64("live_exchange_equity_usdc", 0.0);
-    let perp_wallet_eq = if post_mode.is_live_or_testnet() && live_eq > 0.0 {
-        round_dp(live_eq, 2)
+    let perp_wallet_eq = if post_mode.is_live_or_testnet() {
+        round_dp(
+            post_cfg.synced_live_equity_usdc().unwrap_or_else(|| {
+                db.get_latest_portfolio_snapshot()
+                    .map(|s| s.total_equity_usdc)
+                    .unwrap_or(0.0)
+            }),
+            2,
+        )
     } else {
         round_dp(
             db.get_latest_portfolio_snapshot()

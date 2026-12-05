@@ -369,6 +369,19 @@ impl ConfigMap {
     pub fn alert_provider(&self) -> AlertProvider {
         AlertProvider::parse(&self.get_str("alert_provider", "telegram"))
     }
+
+    /// Returns the reconciled live/testnet trading equity in USDC when either a positive
+    /// `live_exchange_equity_usdc` or a positive `live_exchange_equity_synced_at_ms` exists,
+    /// so a verified `$0.00` balance is never overwritten by paper/cap fallbacks.
+    pub fn synced_live_equity_usdc(&self) -> Option<f64> {
+        let live_eq = self.get_f64("live_exchange_equity_usdc", 0.0);
+        let synced_at = self.get_i64("live_exchange_equity_synced_at_ms", 0);
+        if live_eq.is_finite() && (live_eq > 0.0 || synced_at > 0) {
+            Some(live_eq.max(0.0))
+        } else {
+            None
+        }
+    }
 }
 
 /// Resolves the workspace root directory.
@@ -1282,10 +1295,7 @@ mod tests {
         assert_eq!(find("chop_testnet_max_abs_funding_hourly"), Some("0.0"));
         assert_eq!(find("chop_unhedged_max_hold_hours"), Some("0.0"));
         assert_eq!(find("chop_suppress_in_bear_breadth"), Some("false"));
-        assert_eq!(
-            find("require_s2_confirm_longs_outside_bull"),
-            Some("false")
-        );
+        assert_eq!(find("require_s2_confirm_longs_outside_bull"), Some("false"));
         assert_eq!(find("solo_s1_max_weight"), Some("0.0"));
         assert_eq!(find("max_entry_24h_extension_pct"), Some("0.0"));
         assert_eq!(find("max_entry_ema24_atr_dev"), Some("0.0"));
@@ -1705,7 +1715,9 @@ mod tests {
         assert!(validate_core_config_key_value("chop_max_mark_mid_bps", "-0.1").is_err());
         assert!(validate_core_config_key_value("chop_max_mark_mid_bps", "500.1").is_err());
 
-        assert!(validate_core_config_key_value("chop_testnet_max_abs_funding_hourly", "0.0").is_ok());
+        assert!(
+            validate_core_config_key_value("chop_testnet_max_abs_funding_hourly", "0.0").is_ok()
+        );
         assert!(
             validate_core_config_key_value("chop_testnet_max_abs_funding_hourly", "0.00060")
                 .is_ok()
@@ -1718,8 +1730,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            validate_core_config_key_value("chop_testnet_max_abs_funding_hourly", "0.051")
-                .is_err()
+            validate_core_config_key_value("chop_testnet_max_abs_funding_hourly", "0.051").is_err()
         );
 
         assert!(validate_core_config_key_value("chop_unhedged_max_hold_hours", "0.0").is_ok());

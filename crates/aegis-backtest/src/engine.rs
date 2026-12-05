@@ -3197,10 +3197,11 @@ mod tests {
         .unwrap();
 
         assert!(!state.active_positions.contains_key(&a_chop.id));
-        assert!(
-            state.closed_positions.iter().any(|p| p.asset_id == a_chop.id
-                && p.exit_reason.as_deref() == Some("TAKE_PROFIT_SHORT"))
-        );
+        assert!(state
+            .closed_positions
+            .iter()
+            .any(|p| p.asset_id == a_chop.id
+                && p.exit_reason.as_deref() == Some("TAKE_PROFIT_SHORT")));
         let cds = build_active_cooldown_views(t_tp + 60_000, &mut state);
         let chop_cd = cds.iter().find(|c| c.asset_id == a_chop.id).unwrap();
         assert_eq!(chop_cd.cooldown_type, "CHURN_GUARD");

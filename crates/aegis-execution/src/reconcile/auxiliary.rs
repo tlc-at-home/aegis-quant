@@ -1170,8 +1170,8 @@ impl AuxiliarySyncWorker {
 
         let total_vault_equity_usdc = round_dp(raw_total_vault_eq, 2);
         let perp_eq = perp_equity_override
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or_else(|| cfg.get_f64("live_exchange_equity_usdc", 0.0).max(0.0));
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| cfg.synced_live_equity_usdc().unwrap_or(0.0));
         let is_unified =
             is_unified_account_mode(&cfg.get_str("live_exchange_account_mode", "default"));
         let spot_eq = {

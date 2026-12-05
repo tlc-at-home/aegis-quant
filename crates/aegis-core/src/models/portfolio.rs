@@ -405,9 +405,12 @@ pub fn synthesize_fallback_snapshot(
         .sum();
 
     let paper_eq = cfg.get_f64("initial_paper_equity_usdc", 10_000.0);
+    let synced_live_eq = is_live_or_testnet
+        .then(|| cfg.synced_live_equity_usdc())
+        .flatten();
     let uncapped_eq = if is_live_or_testnet {
-        if live_eq > 0.0 {
-            round_dp(live_eq, 2)
+        if let Some(synced_eq) = synced_live_eq {
+            round_dp(synced_eq, 2)
         } else {
             let cap_eq = cfg.get_f64("risk_capital_cap_usdc", 0.0);
             if cap_eq >= 10.0 {
@@ -423,10 +426,12 @@ pub fn synthesize_fallback_snapshot(
 
     let total_eq = if is_live_or_testnet {
         let cap_eq = cfg.get_f64("risk_capital_cap_usdc", 0.0);
-        let eff_live = if live_eq > 0.0 && cap_eq >= 10.0 {
-            live_eq.min(cap_eq)
-        } else if live_eq > 0.0 {
-            live_eq
+        let eff_live = if let Some(synced_eq) = synced_live_eq {
+            if cap_eq >= 10.0 {
+                synced_eq.min(cap_eq)
+            } else {
+                synced_eq
+            }
         } else if cap_eq >= 10.0 {
             cap_eq
         } else {
@@ -492,7 +497,6 @@ pub fn compute_equity_basis_summary(
     now_ms_val: i64,
 ) -> EquityBasisSummary {
     let is_live_or_testnet = cfg.execution_mode().is_live_or_testnet();
-    let live_eq = cfg.get_f64("live_exchange_equity_usdc", 0.0);
     let safe_snap_eq = if snapshot.total_equity_usdc.is_finite() {
         snapshot.total_equity_usdc
     } else {
@@ -504,8 +508,9 @@ pub fn compute_equity_basis_summary(
         0.0
     };
 
-    let perp_wallet_equity_usdc = if is_live_or_testnet && live_eq > 0.0 {
-        round_dp(live_eq, 2)
+    let synced_at_ms = cfg.get_i64("live_exchange_equity_synced_at_ms", 0).max(0);
+    let perp_wallet_equity_usdc = if is_live_or_testnet {
+        round_dp(cfg.synced_live_equity_usdc().unwrap_or(safe_snap_eq), 2)
     } else {
         round_dp(safe_snap_eq, 2)
     };
@@ -574,7 +579,6 @@ pub fn compute_equity_basis_summary(
     } else {
         round_dp(snapshot.available_cash_usdc.max(0.0), 2)
     };
-    let synced_at_ms = cfg.get_i64("live_exchange_equity_synced_at_ms", 0).max(0);
     let is_standby = cfg.trading_run_mode().suspends_background_loops();
     let is_stale = is_live_or_testnet
         && !is_standby
@@ -899,5 +903,46 @@ mod tests {
         cfg.insert("trading_run_mode", "STANDBY");
         let standby_basis = compute_equity_basis_summary(&cfg, &snap, 500.0, stale_ts);
         assert!(!standby_basis.is_stale);
+    }
+
+    #[test]
+    fn test_non_unified_zero_perp_equity_does_not_double_count_spot() {
+        let mut cfg = ConfigMap::new();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert("live_exchange_account_mode", "disabled");
+        cfg.insert("live_exchange_equity_usdc", "0.00");
+        cfg.insert("live_exchange_equity_synced_at_ms", "100000");
+        cfg.insert("live_exchange_spot_usdc", "1883.20");
+        cfg.insert("live_exchange_perp_margin_equity_usdc", "0.00");
+        cfg.insert("live_exchange_withdrawable_usdc", "0.00");
+        cfg.insert("risk_capital_cap_usdc", "1000.00");
+        cfg.insert(
+            "live_vault_info_json",
+            r#"{"configured_vault_address":"0xabc","total_vault_equity_usdc":100.29,"combined_portfolio_equity_usdc":1983.49,"vault_count":1,"synced_at_ms":100000,"vaults":[{"vault_address":"0xabc","name":"HLP","leader":"0x1","description":"","equity_usdc":100.29,"pnl_usdc":0.29,"all_time_pnl_usdc":0.29,"pnl_pct":0.29,"all_time_pnl_pct":0.29,"apr_pct":7.9,"days_following":12,"locked_until_ms":0,"is_locked":false,"is_closed":false,"tvl_usdc":1000.0,"follower_count":1,"followers_capped":false,"leader_fraction_pct":0.0,"leader_commission_pct":0.0,"allow_deposits":true,"always_close_on_withdraw":false,"max_distributable_usdc":0.0,"max_withdrawable_usdc":100.29,"relationship_type":"parent","child_vault_count":0,"all_time_volume_usdc":0.0}]}"#,
+        );
+
+        let snap = synthesize_fallback_snapshot(&cfg, &[], &[], &[], 120_000);
+        assert_eq!(snap.total_equity_usdc, 0.0);
+        assert_eq!(snap.uncapped_equity_usdc, 0.0);
+        assert_eq!(snap.available_cash_usdc, 0.0);
+
+        let vault = crate::build_vault_info_payload_from_config(
+            &cfg,
+            cfg.synced_live_equity_usdc().unwrap_or(0.0),
+            120_000,
+        );
+        assert_eq!(vault.total_vault_equity_usdc, 100.29);
+        assert_eq!(vault.combined_portfolio_equity_usdc, 1983.49);
+
+        let basis =
+            compute_equity_basis_summary(&cfg, &snap, vault.total_vault_equity_usdc, 120_000);
+        assert!(!basis.is_unified_account);
+        assert!(!basis.is_cap_binding);
+        assert_eq!(basis.basis_label, "PERP_ACCOUNT_VALUE");
+        assert_eq!(basis.effective_equity_usdc, 0.0);
+        assert_eq!(basis.perp_wallet_equity_usdc, 0.0);
+        assert_eq!(basis.spot_usdc, 1883.20);
+        assert_eq!(basis.total_wallet_equity_usdc, 1983.49);
+        assert!(!basis.is_stale);
     }
 }

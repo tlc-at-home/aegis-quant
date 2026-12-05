@@ -283,8 +283,8 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             }
         });
         let at_range_bottom = if bars.len() >= 8 && last_px > 0.0 {
-            let (rsi_14, range_pos, bouncing_from_low) = rsi_range_opt
-                .unwrap_or_else(|| compute_rsi_and_range_position(bars, last_px));
+            let (rsi_14, range_pos, bouncing_from_low) =
+                rsi_range_opt.unwrap_or_else(|| compute_rsi_and_range_position(bars, last_px));
             short_guard_mode.blocks_short(rsi_14, range_pos, bouncing_from_low, is_bear_contraction)
         } else {
             false

@@ -1480,9 +1480,8 @@ impl ExecutionEngine {
         if !cfg.execution_mode().is_live_or_testnet() {
             return None;
         }
-        let live_eq = cfg.get_f64("live_exchange_equity_usdc", 0.0);
         let cap_eq = cfg.get_f64("risk_capital_cap_usdc", 0.0);
-        if live_eq > 0.0 {
+        if let Some(live_eq) = cfg.synced_live_equity_usdc() {
             return Some(if cap_eq >= 10.0 {
                 live_eq.min(cap_eq)
             } else {
@@ -3479,18 +3478,16 @@ impl ExecutionEngine {
                     .or_else(|| base_equity_override.filter(|&v| v > 0.0))
                     .unwrap_or_else(|| cfg.get_f64("initial_paper_equity_usdc", 10_000.0));
             let mut l = risk.evaluate_ledger_from_views(eff_live_eq, &held, &ordered);
-            let tot_eq = round_dp(eff_live_eq.max(1.0), 4);
-            let live_raw = cfg.get_f64("live_exchange_equity_usdc", 0.0);
-            let uncapped = if live_raw > 0.0 {
-                round_dp(live_raw.max(0.0), 4)
-            } else {
-                tot_eq
-            };
+            let tot_eq = round_dp(eff_live_eq.max(0.0), 4);
+            let synced_at = cfg.get_i64("live_exchange_equity_synced_at_ms", 0);
+            let uncapped = cfg
+                .synced_live_equity_usdc()
+                .map(|v| round_dp(v, 4))
+                .unwrap_or(tot_eq);
             let eff_lev = cfg.target_leverage_multiplier().clamp(1.0, 20.0);
             let committed_margin_used = l.committed_notional_usdc / eff_lev;
             let budget_idle =
                 (tot_eq - committed_margin_used - l.reserved_order_cash_usdc).max(0.0);
-            let synced_at = cfg.get_i64("live_exchange_equity_synced_at_ms", 0);
             let avail_cash = if synced_at > 0 {
                 let withdrawable = cfg
                     .get_f64("live_exchange_withdrawable_usdc", budget_idle)
@@ -3501,8 +3498,23 @@ impl ExecutionEngine {
             };
             l.total_equity_usdc = tot_eq;
             l.available_cash_usdc = round_dp(avail_cash, 4);
-            l.gross_leverage_x = round_dp(l.committed_notional_usdc / tot_eq, 4);
-            l.net_leverage_x = round_dp(l.net_notional_usdc / tot_eq, 4);
+            if tot_eq > 1e-6 {
+                l.gross_leverage_x = round_dp(l.committed_notional_usdc / tot_eq, 4);
+                l.net_leverage_x = round_dp(l.net_notional_usdc / tot_eq, 4);
+            } else if l.committed_notional_usdc > 0.0 {
+                let net_sign = if l.net_notional_usdc > 0.0 {
+                    1.0
+                } else if l.net_notional_usdc < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                l.gross_leverage_x = 999.99;
+                l.net_leverage_x = net_sign * 999.99;
+            } else {
+                l.gross_leverage_x = 0.0;
+                l.net_leverage_x = 0.0;
+            }
             (l, uncapped)
         } else {
             let closed_realized_pnl: f64 = self.db.sum_realized_pnl_usdc().unwrap_or(0.0);

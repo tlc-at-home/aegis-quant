@@ -304,12 +304,7 @@ impl CutoverReconciler {
             )
         };
 
-        let cached_live_eq = cfg.get_f64("live_exchange_equity_usdc", 0.0);
-        let initial_report_eq = if cached_live_eq.is_finite() && cached_live_eq > 0.0 {
-            cached_live_eq
-        } else {
-            fallback_eq
-        };
+        let initial_report_eq = cfg.synced_live_equity_usdc().unwrap_or(fallback_eq);
         let mut report = CutoverReconcileReport {
             reconciled_at_ms: snapshot_ts_ms,
             execution_mode: mode.as_str().to_string(),
