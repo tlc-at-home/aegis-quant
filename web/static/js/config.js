@@ -66,7 +66,15 @@ export function classifyConfigKeyCategory(key) {
   ) {
     return 'wallet';
   }
-  if (k === 'enable_chop_carry_rv' || k.startsWith('chop_')) {
+  if (
+    k === 'enable_chop_carry_rv' ||
+    k.startsWith('chop_') ||
+    k === 'short_bottom_guard_mode' ||
+    k === 'solo_s1_max_weight' ||
+    k === 'require_s2_confirm_longs_outside_bull' ||
+    k === 'max_entry_24h_extension_pct' ||
+    k === 'max_entry_ema24_atr_dev'
+  ) {
     return 'sleeves';
   }
   if (
@@ -226,6 +234,8 @@ function buildInlineConfigControlNode(row, idPrefix, rowIdx = 0) {
     enumOptions = ['telegram', 'discord', 'both'];
   } else if (key === 'vault_role') {
     enumOptions = ['follower', 'operator', 'none'];
+  } else if (key === 'short_bottom_guard_mode') {
+    enumOptions = ['disjunctive', 'bear_conjunctive', 'conjunctive'];
   } else if (vtype === 'bool' || val === 'true' || val === 'false') {
     enumOptions = ['true', 'false'];
   }

@@ -3,7 +3,8 @@
 //! Computes `s2_trend_alignment` (`-1`, `0`, `+1`), `s2_vol_surge_ratio`, `w_s2_trend_breakout`,
 //! and detects `"LIVE_BREAKOUT_SURGE"` events.
 
-use crate::breadth::RegimeGateState;
+use crate::allocator::ShortBottomGuardMode;
+use crate::breadth::{MarketRegime, RegimeGateState};
 use crate::features::{
     compute_range_bounds_and_rsi_tail, compute_rsi_and_range_from_parts, ema_step,
     CycleFeatureCache, PrecomputedAssetFeatures,
@@ -14,7 +15,7 @@ use crate::liquidity::{
 use aegis_core::indicators::{causal_ema as core_causal_ema, infer_bar_hours, top_k_normalized};
 use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const TRIGGER_LIVE_BREAKOUT_SURGE: &str = "LIVE_BREAKOUT_SURGE";
 
@@ -61,14 +62,23 @@ pub fn compute_asset_trend_breakout(
     asset: &ExchangeAsset,
     bars: &[OhlcvBar],
 ) -> (i32, f64, f64, Option<String>) {
-    compute_asset_trend_breakout_with_features(asset, bars, None)
+    let (alignment, surge, score, trigger, _) = compute_asset_trend_breakout_with_features(
+        asset,
+        bars,
+        None,
+        ShortBottomGuardMode::default(),
+        false,
+    );
+    (alignment, surge, score, trigger)
 }
 
 pub(crate) fn compute_asset_trend_breakout_with_features(
     asset: &ExchangeAsset,
     bars: &[OhlcvBar],
     feat_opt: Option<&PrecomputedAssetFeatures>,
-) -> (i32, f64, f64, Option<String>) {
+    short_guard_mode: ShortBottomGuardMode,
+    is_bear_contraction: bool,
+) -> (i32, f64, f64, Option<String>, bool) {
     let bars_len = feat_opt.map(|f| f.bars_len).unwrap_or(bars.len());
     if bars_len >= 10 {
         let last_bar_close = feat_opt
@@ -212,15 +222,22 @@ pub(crate) fn compute_asset_trend_breakout_with_features(
             compute_rsi_and_range_position(bars, live_px)
         };
 
-        if alignment < 0 && (rsi_14 < 36.0 || range_pos < 0.22 || bouncing_from_low) {
-            return (0, surge_ratio, 0.0, None);
+        if alignment < 0
+            && short_guard_mode.blocks_short(
+                rsi_14,
+                range_pos,
+                bouncing_from_low,
+                is_bear_contraction,
+            )
+        {
+            return (0, surge_ratio, 0.0, None, true);
         }
         if alignment > 0
             && rsi_14 > 76.0
             && range_pos > 0.90
             && last_bar_open.is_some_and(|open| live_px < open)
         {
-            return (0, surge_ratio, 0.0, None);
+            return (0, surge_ratio, 0.0, None, false);
         }
 
         let is_breakout_surge = (alignment == 1
@@ -242,7 +259,7 @@ pub(crate) fn compute_asset_trend_breakout_with_features(
             0.0
         };
 
-        return (alignment, surge_ratio, raw_score, trigger);
+        return (alignment, surge_ratio, raw_score, trigger, false);
     }
 
     if asset.prev_day_price > 0.0 && asset.mark_price > 0.0 {
@@ -258,13 +275,14 @@ pub(crate) fn compute_asset_trend_breakout_with_features(
         let is_surge = alignment != 0 && (pct_24h.abs() >= 0.045 || surge_ratio >= 1.75);
         let trigger = is_surge.then(|| TRIGGER_LIVE_BREAKOUT_SURGE.to_string());
         let raw_score = (alignment as f64) * (pct_24h.abs() * 15.0).tanh() * surge_ratio.min(2.5);
-        return (alignment, surge_ratio, raw_score, trigger);
+        return (alignment, surge_ratio, raw_score, trigger, false);
     }
 
-    (0, 1.0, 0.0, None)
+    (0, 1.0, 0.0, None, false)
 }
 
 /// Evaluates Sleeve 2 using precomputed [`CycleFeatureCache`] and macro [`RegimeGateState`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_sleeve_s2_with_features<B: AsRef<[OhlcvBar]>>(
     assets: &[ExchangeAsset],
     bars_by_asset: &HashMap<i64, B>,
@@ -273,6 +291,8 @@ pub(crate) fn evaluate_sleeve_s2_with_features<B: AsRef<[OhlcvBar]>>(
     market_breadth_bull: f64,
     s2_budget: f64,
     top_k: usize,
+    short_guard_mode: ShortBottomGuardMode,
+    range_bottom_vetoed: Option<&mut HashSet<i64>>,
 ) -> HashMap<i64, TrendBreakoutMetrics> {
     evaluate_sleeve_s2_inner(
         assets,
@@ -282,6 +302,8 @@ pub(crate) fn evaluate_sleeve_s2_with_features<B: AsRef<[OhlcvBar]>>(
         market_breadth_bull,
         s2_budget,
         top_k,
+        short_guard_mode,
+        range_bottom_vetoed,
     )
 }
 
@@ -300,9 +322,12 @@ pub fn evaluate_sleeve_s2<B: AsRef<[OhlcvBar]>>(
         market_breadth_bull,
         s2_budget,
         8,
+        ShortBottomGuardMode::default(),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_sleeve_s2_inner<B: AsRef<[OhlcvBar]>>(
     assets: &[ExchangeAsset],
     bars_by_asset: &HashMap<i64, B>,
@@ -311,6 +336,8 @@ fn evaluate_sleeve_s2_inner<B: AsRef<[OhlcvBar]>>(
     market_breadth_bull: f64,
     s2_budget: f64,
     top_k: usize,
+    short_guard_mode: ShortBottomGuardMode,
+    mut range_bottom_vetoed: Option<&mut HashSet<i64>>,
 ) -> HashMap<i64, TrendBreakoutMetrics> {
     struct RawS2Item {
         asset_id: i64,
@@ -348,8 +375,24 @@ fn evaluate_sleeve_s2_inner<B: AsRef<[OhlcvBar]>>(
         let quality = feat_opt
             .map(|f| f.quality)
             .unwrap_or_else(|| evaluate_asset_liquidity_quality(asset, bars));
-        let (alignment, surge_ratio, raw_score, trigger) =
-            compute_asset_trend_breakout_with_features(asset, bars, feat_opt);
+        let is_bear_contraction = regime_gate.regime == MarketRegime::BearContraction;
+        let (alignment, surge_ratio, raw_score, trigger, s2_short_vetoed) =
+            compute_asset_trend_breakout_with_features(
+                asset,
+                bars,
+                feat_opt,
+                short_guard_mode,
+                is_bear_contraction,
+            );
+        if s2_short_vetoed
+            && quality.passes_quality
+            && asset.is_core_eligible
+            && !regime_gate.block_new_shorts
+        {
+            if let Some(ref mut vetoed) = range_bottom_vetoed {
+                vetoed.insert(asset.id);
+            }
+        }
 
         let eligible = quality.passes_quality
             && (asset.is_core_eligible || (asset.is_event_eligible && trigger.is_some()));

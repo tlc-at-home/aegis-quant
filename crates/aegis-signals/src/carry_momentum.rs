@@ -3,7 +3,8 @@
 //! Computes per-asset `s1_mom_score`, `s1_carry_score`, `market_beta`, `annualized_vol`,
 //! and risk-adjusted inverse-volatility weight `w_s1_carry_mom` across core-eligible Hyperliquid perps.
 
-use crate::breadth::RegimeGateState;
+use crate::allocator::ShortBottomGuardMode;
+use crate::breadth::{MarketRegime, RegimeGateState};
 use crate::features::{
     compute_market_beta_from_map, fallback_annualized_vol, fallback_beta, CycleFeatureCache,
 };
@@ -12,7 +13,7 @@ use crate::trend_breakout::compute_rsi_and_range_position;
 use aegis_core::indicators::{compute_annualized_vol_from_bars, infer_bar_hours, top_k_normalized};
 use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Computed Sleeve 1 metrics for a single Hyperliquid perpetual asset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +64,16 @@ pub fn compute_s1_momentum_score(
     asset: &ExchangeAsset,
     annualized_vol: f64,
 ) -> f64 {
-    compute_s1_momentum_score_with_rsi(bars, asset, annualized_vol, None, None)
+    compute_s1_momentum_score_with_rsi(
+        bars,
+        asset,
+        annualized_vol,
+        None,
+        None,
+        ShortBottomGuardMode::default(),
+        false,
+    )
+    .0
 }
 
 #[inline]
@@ -73,7 +83,9 @@ fn compute_s1_momentum_score_with_rsi(
     annualized_vol: f64,
     precomputed_rsi_range: Option<(f64, f64, bool)>,
     norm_mult_opt: Option<f64>,
-) -> f64 {
+    short_guard_mode: ShortBottomGuardMode,
+    is_bear_contraction: bool,
+) -> (f64, f64) {
     let vol_norm = annualized_vol.max(0.20);
     if bars.len() >= 8 {
         let n = bars.len();
@@ -98,26 +110,36 @@ fn compute_s1_momentum_score_with_rsi(
         let score = (composite_ret / (vol_norm * 0.18)).tanh().clamp(-1.0, 1.0);
         let (rsi_14, range_pos, bouncing_from_low) =
             precomputed_rsi_range.unwrap_or_else(|| compute_rsi_and_range_position(bars, last_px));
-        if score < 0.0 && (rsi_14 < 36.0 || range_pos < 0.22 || bouncing_from_low) {
-            return 0.0;
+        if score < 0.0
+            && short_guard_mode.blocks_short(
+                rsi_14,
+                range_pos,
+                bouncing_from_low,
+                is_bear_contraction,
+            )
+        {
+            return (0.0, round_dp(score, 4));
         }
         if score > 0.0
             && rsi_14 > 76.0
             && range_pos > 0.90
             && bars.last().is_some_and(|b| last_px < b.open)
         {
-            return round_dp(score * 0.25, 4);
+            let damped = round_dp(score * 0.25, 4);
+            return (damped, damped);
         }
-        return round_dp(score, 4);
+        let rounded = round_dp(score, 4);
+        return (rounded, rounded);
     }
 
     if asset.prev_day_price > 0.0 && asset.mark_price > 0.0 {
         let r_24h = (asset.mark_price / asset.prev_day_price).ln();
         let score = (r_24h / (vol_norm * 0.08)).tanh();
-        return round_dp(score.clamp(-1.0, 1.0), 4);
+        let rounded = round_dp(score.clamp(-1.0, 1.0), 4);
+        return (rounded, rounded);
     }
 
-    0.0
+    (0.0, 0.0)
 }
 
 /// Computes funding carry score in `[-1.0, +1.0]`.
@@ -131,6 +153,7 @@ pub fn compute_s1_carry_score(funding_rate_hourly: f64, mom_score: f64) -> f64 {
 }
 
 /// Evaluates Sleeve 1 using precomputed [`CycleFeatureCache`] and macro [`RegimeGateState`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_sleeve_s1_with_features<B: AsRef<[OhlcvBar]>>(
     assets: &[ExchangeAsset],
     bars_by_asset: &HashMap<i64, B>,
@@ -138,6 +161,8 @@ pub(crate) fn evaluate_sleeve_s1_with_features<B: AsRef<[OhlcvBar]>>(
     regime_gate: &RegimeGateState,
     s1_budget: f64,
     top_k: usize,
+    short_guard_mode: ShortBottomGuardMode,
+    range_bottom_vetoed: Option<&mut HashSet<i64>>,
 ) -> HashMap<i64, CarryMomentumMetrics> {
     evaluate_sleeve_s1_inner(
         assets,
@@ -147,6 +172,8 @@ pub(crate) fn evaluate_sleeve_s1_with_features<B: AsRef<[OhlcvBar]>>(
         regime_gate,
         s1_budget,
         top_k,
+        short_guard_mode,
+        range_bottom_vetoed,
     )
 }
 
@@ -165,9 +192,12 @@ pub fn evaluate_sleeve_s1<B: AsRef<[OhlcvBar]>>(
         &RegimeGateState::default(),
         s1_budget,
         8,
+        ShortBottomGuardMode::default(),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
     assets: &[ExchangeAsset],
     bars_by_asset: &HashMap<i64, B>,
@@ -176,6 +206,8 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
     regime_gate: &RegimeGateState,
     s1_budget: f64,
     top_k: usize,
+    short_guard_mode: ShortBottomGuardMode,
+    mut range_bottom_vetoed: Option<&mut HashSet<i64>>,
 ) -> HashMap<i64, CarryMomentumMetrics> {
     struct RawS1Metric {
         asset_id: i64,
@@ -229,14 +261,17 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             fallback_beta(asset)
         };
 
+        let is_bear_contraction = regime_gate.regime == MarketRegime::BearContraction;
         let rsi_range_opt = feat_opt.map(|f| (f.rsi_14, f.range_pos, f.bouncing_from_low));
         let norm_mult_opt = feat_opt.map(|f| f.norm_mult);
-        let s1_mom_score = compute_s1_momentum_score_with_rsi(
+        let (s1_mom_score, raw_s1_mom_score) = compute_s1_momentum_score_with_rsi(
             bars,
             asset,
             annualized_vol,
             rsi_range_opt,
             norm_mult_opt,
+            short_guard_mode,
+            is_bear_contraction,
         );
         let s1_carry_score = compute_s1_carry_score(asset.funding_rate_hourly, s1_mom_score);
 
@@ -248,9 +283,9 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             }
         });
         let at_range_bottom = if bars.len() >= 8 && last_px > 0.0 {
-            let (rsi_14, range_pos, bouncing_from_low) =
-                rsi_range_opt.unwrap_or_else(|| compute_rsi_and_range_position(bars, last_px));
-            rsi_14 < 36.0 || range_pos < 0.22 || bouncing_from_low
+            let (rsi_14, range_pos, bouncing_from_low) = rsi_range_opt
+                .unwrap_or_else(|| compute_rsi_and_range_position(bars, last_px));
+            short_guard_mode.blocks_short(rsi_14, range_pos, bouncing_from_low, is_bear_contraction)
         } else {
             false
         };
@@ -274,6 +309,20 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
         } else {
             0.0
         };
+        if at_range_bottom
+            && asset.is_core_eligible
+            && quality.passes_quality
+            && !regime_gate.block_new_shorts
+            && inv_vol_score.abs() <= 1e-6
+        {
+            let raw_carry = compute_s1_carry_score(asset.funding_rate_hourly, raw_s1_mom_score);
+            let raw_composite = 0.65 * raw_s1_mom_score + 0.35 * raw_carry;
+            if raw_composite.is_finite() && raw_composite <= -0.05 {
+                if let Some(ref mut vetoed) = range_bottom_vetoed {
+                    vetoed.insert(asset.id);
+                }
+            }
+        }
 
         raw_metrics.push(RawS1Metric {
             asset_id: asset.id,

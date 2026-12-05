@@ -3211,4 +3211,168 @@ mod tests {
             state.active_positions[&a_core.id].protective_stop_px
         );
     }
+
+    #[test]
+    fn test_short_bottom_guard_mode_from_config_map_unblocks_bear_flag_short_in_backtest() {
+        use aegis_signals::ShortBottomGuardMode;
+
+        // 1. Verify BacktestConfig::from_config_map wires short_bottom_guard_mode
+        let mut base_cm = ConfigMap::new();
+        base_cm.insert("risk_tier", "aggressive");
+        base_cm.insert("signal_timeframe", "4h");
+        base_cm.insert("backtest_warmup_bars", "36");
+        base_cm.insert("enable_chop_carry_rv", "false");
+        base_cm.insert("min_entry_interval_sec", "0");
+        base_cm.insert("min_position_hold_sec", "0");
+
+        let mut conj_cm = base_cm.clone();
+        conj_cm.insert("short_bottom_guard_mode", "bear_conjunctive");
+
+        let base_cfg = BacktestConfig::from_config_map(&base_cm, 10);
+        let conj_cfg = BacktestConfig::from_config_map(&conj_cm, 10);
+        assert_eq!(
+            base_cfg.allocator.short_bottom_guard_mode,
+            ShortBottomGuardMode::Disjunctive
+        );
+        assert_eq!(
+            conj_cfg.allocator.short_bottom_guard_mode,
+            ShortBottomGuardMode::BearConjunctive
+        );
+
+        // 2. Construct a 4-asset 4h dataset where:
+        //    - Warmup (bars 0..36): smooth downtrend (130 -> ~100.9) into a bear-flag consolidation
+        //      (bars 24..42: RSI >= 36, range_pos < 0.22, not bouncing) during BearContraction.
+        //    - Post-flag continuation (bars 42..50): clean breakdown leg down to ~90.
+        //    Under Disjunctive, the bear-flag window (bars 36..41) is blocked by range_pos < 0.22;
+        //    under BearConjunctive, it unblocks the bear-flag short during BearContraction!
+        let base_ts = 1_700_000_000_000i64;
+        let step_ms = 14_400_000i64;
+        let mut flag_closes = Vec::with_capacity(50);
+        let mut px = 130.0;
+        for _ in 0..24 {
+            px *= 0.9895;
+            flag_closes.push(px);
+        }
+        let flag_tail = [
+            101.4, 102.2, 101.5, 102.4, 101.7, 102.6, 101.8, 102.7, 102.0, 102.8, 102.1, 102.9,
+            102.2, 103.0, 102.4, 102.8, 102.5, 101.6,
+        ];
+        flag_closes.extend_from_slice(&flag_tail);
+        // Controlled continuation leg staying above 0.995 * min_low initially then following through
+        let cont_tail = [101.2, 101.0, 100.8, 99.6, 98.2, 96.8, 95.4, 94.0];
+        flag_closes.extend_from_slice(&cont_tail);
+
+        let mk_bars = |asset_id: i64, closes: &[f64]| -> Vec<OhlcvBar> {
+            closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    let open = if i == 0 { c * 1.004 } else { closes[i - 1] };
+                    OhlcvBar {
+                        id: (i + 1) as i64,
+                        asset_id,
+                        timeframe: "4h".to_string(),
+                        timestamp_ms: base_ts + (i as i64) * step_ms,
+                        open,
+                        high: open.max(c) * 1.005,
+                        low: open.min(c) * 0.995,
+                        close: c,
+                        volume: 500_000.0,
+                        funding_rate: 0.0,
+                        created_at_ms: base_ts,
+                        updated_at_ms: base_ts,
+                    }
+                })
+                .collect()
+        };
+
+        let mut assets = Vec::new();
+        let mut bars_by_asset = HashMap::new();
+        for id in 1..=4i64 {
+            let closes: Vec<f64> = if id == 1 {
+                flag_closes.clone()
+            } else {
+                // Co-bearish assets keeping breadth <= 0.32 (BearContraction) across the evaluation window
+                let mut c = Vec::with_capacity(flag_closes.len());
+                let mut p = 130.0;
+                for i in 0..flag_closes.len() {
+                    if i < 24 {
+                        p *= 0.990;
+                    } else if i < 42 {
+                        // Gently declining bear-flag peers so 24h return stays < -0.2%
+                        p *= if i % 2 == 0 { 0.994 } else { 1.002 };
+                    } else {
+                        p *= 0.990;
+                    }
+                    c.push(p);
+                }
+                c
+            };
+            let last_px = *closes.last().unwrap();
+            assets.push(ExchangeAsset {
+                id,
+                symbol: format!("BF{id}-USDC"),
+                coin: format!("BF{id}"),
+                asset_index: id as u32,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: last_px,
+                mid_price: last_px,
+                oracle_price: last_px,
+                funding_rate_hourly: 0.0,
+                day_volume_usdc: 25_000_000.0,
+                open_interest_usdc: 10_000_000.0,
+                prev_day_price: last_px * 1.03,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: false,
+                created_at_ms: base_ts,
+                updated_at_ms: base_ts,
+            });
+            bars_by_asset.insert(id, mk_bars(id, &closes));
+        }
+
+        // Evaluate strictly over the bear-flag window (bars 36..44) where BearContraction holds
+        let eval_start = base_ts + 36 * step_ms;
+        let eval_end = base_ts + 45 * step_ms;
+        let ds = HistoricalDataset {
+            source: "synthetic".to_string(),
+            timeframe: "4h".to_string(),
+            eval_start_ms: Some(eval_start),
+            eval_end_ms: Some(eval_end),
+            assets,
+            bars_by_asset,
+        };
+
+        let base_rep = BacktestEngine::new(base_cfg).run_dataset(&ds).unwrap();
+        let conj_rep = BacktestEngine::new(conj_cfg).run_dataset(&ds).unwrap();
+
+        let base_bf1_shorts = base_rep
+            .closed_positions
+            .iter()
+            .filter(|p| p.asset_id == 1 && p.side == "SHORT")
+            .count();
+        let conj_bf1_shorts = conj_rep
+            .closed_positions
+            .iter()
+            .filter(|p| p.asset_id == 1 && p.side == "SHORT")
+            .count();
+
+        assert_eq!(
+            base_bf1_shorts, 0,
+            "Baseline Disjunctive must keep bear-flag BF1 blocked during BearContraction"
+        );
+        assert!(
+            conj_bf1_shorts >= 1,
+            "BearConjunctive must unblock bear-flag BF1 SHORT during BearContraction (got {conj_bf1_shorts})"
+        );
+        assert!(
+            conj_rep.short_trades > base_rep.short_trades,
+            "BearConjunctive should capture more short trades ({}) than baseline Disjunctive ({})",
+            conj_rep.short_trades,
+            base_rep.short_trades
+        );
+    }
 }

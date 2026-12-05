@@ -498,6 +498,7 @@ pub fn default_v2_system_config_seeds(
         ("solo_s1_max_weight", "0.0", "float", "Maximum post-leverage weight cap for unconfirmed solo-S1 entries when S2 trend alignment is 0 (0.0 disables; 0.10 recommended)"),
         ("max_entry_24h_extension_pct", "0.0", "float", "Maximum same-direction 24h price extension fraction allowed for fresh non-S3 entries (0.0 disables; 0.07 recommended)"),
         ("max_entry_ema24_atr_dev", "0.0", "float", "Maximum same-direction EMA24 ATR-deviation multiple allowed for fresh non-S3 entries (0.0 disables; 2.5 recommended)"),
+        ("short_bottom_guard_mode", "disjunctive", "string", "Short range-bottom guard mode for S1/S2 ('disjunctive' baseline, 'bear_conjunctive' recommended for BearContraction bear-flag continuation, or 'conjunctive')"),
         ("enable_breadth_regime_gate", "true", "bool", "Gate counter-regime short/long entries when market breadth signals strong expansion/contraction"),
         ("breadth_bull_block_shorts_threshold", "0.68", "float", "Bullish breadth threshold above which counter-regime short entries are blocked"),
         ("breadth_bear_block_longs_threshold", "0.32", "float", "Bearish breadth threshold below which counter-regime long entries are blocked"),
@@ -934,6 +935,16 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "max_entry_ema24_atr_dev" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 10.0)?;
         }
+        "short_bottom_guard_mode" => {
+            if !matches!(
+                clean_val.to_ascii_lowercase().as_str(),
+                "disjunctive" | "bear_conjunctive" | "conjunctive"
+            ) {
+                return Err(AegisError::Validation(format!(
+                    "Invalid short_bottom_guard_mode '{clean_val}': expected disjunctive, bear_conjunctive, or conjunctive"
+                )));
+            }
+        }
         "protective_stop_atr_mult" => {
             parse_f64_bounded(clean_key, clean_val, 0.5, 15.0)?;
         }
@@ -1278,6 +1289,7 @@ mod tests {
         assert_eq!(find("solo_s1_max_weight"), Some("0.0"));
         assert_eq!(find("max_entry_24h_extension_pct"), Some("0.0"));
         assert_eq!(find("max_entry_ema24_atr_dev"), Some("0.0"));
+        assert_eq!(find("short_bottom_guard_mode"), Some("disjunctive"));
         assert_eq!(find("profit_lock_tier2_trigger_pct"), Some("0.0"));
         assert_eq!(find("profit_lock_tier2_floor_pct"), Some("0.0"));
         assert_eq!(find("profit_lock_tier3_trigger_pct"), Some("0.0"));
@@ -1633,6 +1645,23 @@ mod tests {
         assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "10.0").is_ok());
         assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "-0.1").is_err());
         assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "10.1").is_err());
+
+        assert!(validate_core_config_key_value("short_bottom_guard_mode", "disjunctive").is_ok());
+        assert!(
+            validate_core_config_key_value("short_bottom_guard_mode", "bear_conjunctive").is_ok()
+        );
+        assert!(validate_core_config_key_value("short_bottom_guard_mode", "conjunctive").is_ok());
+        assert!(
+            validate_core_config_key_value("short_bottom_guard_mode", "  BEAR_CONJUNCTIVE  ")
+                .is_ok()
+        );
+        assert!(validate_core_config_key_value("short_bottom_guard_mode", "Conjunctive").is_ok());
+        assert!(
+            validate_core_config_key_value("short_bottom_guard_mode", "bear_bounce_only").is_err()
+        );
+        assert!(validate_core_config_key_value("short_bottom_guard_mode", "disabled").is_err());
+        assert!(validate_core_config_key_value("short_bottom_guard_mode", "").is_err());
+        assert!(validate_core_config_key_value("short_bottom_guard_mode", "invalid").is_err());
 
         assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "0.0").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "0.025").is_ok());

@@ -13,7 +13,7 @@ use aegis_risk::{
 use aegis_signals::{
     effective_early_loser_threshold, SignalCycleOutput, SleeveSignalInput, ACTION_CLOSE,
     ACTION_COOLDOWN_BLOCKED, ACTION_FLIP, ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT,
-    ACTION_REDUCE, ACTION_REGIME_BLOCKED,
+    ACTION_OVEREXTENDED_BLOCKED, ACTION_RANGE_BOTTOM_BLOCKED, ACTION_REDUCE, ACTION_REGIME_BLOCKED,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -985,7 +985,10 @@ pub fn execute_rebalance_actions_with_duration(
             }
             continue;
         }
-        if sig.rebalance_action == ACTION_REGIME_BLOCKED {
+        if matches!(
+            sig.rebalance_action.as_str(),
+            ACTION_REGIME_BLOCKED | ACTION_OVEREXTENDED_BLOCKED | ACTION_RANGE_BOTTOM_BLOCKED
+        ) {
             continue;
         }
 

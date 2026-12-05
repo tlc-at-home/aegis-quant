@@ -18,7 +18,7 @@ use aegis_core::{
     PositionStatus, RiskTier,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Full evaluation output of a single 3s/1s multi-sleeve signal cycle across the universe.
@@ -128,31 +128,13 @@ impl SignalEngine {
         let gate_cfg = self.config.regime_gate_config();
         let initial_gate =
             features.initial_regime_gate_with_chop(bar_cache.in_rotational_chop, &gate_cfg);
-        let mut regime_gate = initial_gate.clone();
         let sleeve_top_k = self.config.max_open_positions.max(8);
 
-        let mut s1_map = evaluate_sleeve_s1_with_features(
-            assets,
-            bars_by_asset,
-            &features,
-            &regime_gate,
-            self.config.s1_carry_mom_budget,
-            sleeve_top_k,
-        );
-        let mut s2_map = evaluate_sleeve_s2_with_features(
-            assets,
-            bars_by_asset,
-            &features,
-            &regime_gate,
-            features.prelim_breadth_bull,
-            self.config.s2_trend_breakout_budget,
-            sleeve_top_k,
-        );
         let mut s3_map = evaluate_sleeve_s3_with_features(
             assets,
             bars_by_asset,
             &features,
-            &regime_gate,
+            &initial_gate,
             self.config.s3_event_reversion_budget,
             self.config.s3_strict_admission_enabled,
         );
@@ -161,7 +143,7 @@ impl SignalEngine {
             .values()
             .filter(|m| m.event_trigger.as_deref() == Some(TRIGGER_CAPITULATION_FLUSH))
             .count();
-        regime_gate = compute_regime_gate_state_with_chop(
+        let regime_gate = compute_regime_gate_state_with_chop(
             features.prelim_breadth_bull,
             features.eligible_coin_count,
             features.avg_eligible_funding,
@@ -177,23 +159,6 @@ impl SignalEngine {
             && (initial_gate.block_new_longs != regime_gate.block_new_longs
                 || initial_gate.block_new_shorts != regime_gate.block_new_shorts)
         {
-            s1_map = evaluate_sleeve_s1_with_features(
-                assets,
-                bars_by_asset,
-                &features,
-                &regime_gate,
-                self.config.s1_carry_mom_budget,
-                sleeve_top_k,
-            );
-            s2_map = evaluate_sleeve_s2_with_features(
-                assets,
-                bars_by_asset,
-                &features,
-                &regime_gate,
-                features.prelim_breadth_bull,
-                self.config.s2_trend_breakout_budget,
-                sleeve_top_k,
-            );
             s3_map = evaluate_sleeve_s3_with_features(
                 assets,
                 bars_by_asset,
@@ -204,8 +169,34 @@ impl SignalEngine {
             );
         }
 
+        // Evaluate S1/S2 once against the finalized regime_gate so `is_bear_contraction` and
+        // directional regime blocks are always consistent with the cycle's effective regime.
+        let mut range_bottom_vetoed = HashSet::new();
+        let mut s1_map = evaluate_sleeve_s1_with_features(
+            assets,
+            bars_by_asset,
+            &features,
+            &regime_gate,
+            self.config.s1_carry_mom_budget,
+            sleeve_top_k,
+            self.config.short_bottom_guard_mode,
+            Some(&mut range_bottom_vetoed),
+        );
+        let mut s2_map = evaluate_sleeve_s2_with_features(
+            assets,
+            bars_by_asset,
+            &features,
+            &regime_gate,
+            features.prelim_breadth_bull,
+            self.config.s2_trend_breakout_budget,
+            sleeve_top_k,
+            self.config.short_bottom_guard_mode,
+            Some(&mut range_bottom_vetoed),
+        );
+
         let lev_mult = self.config.effective_leverage_multiplier();
         if regime_gate.regime == MarketRegime::RotationalChop {
+            range_bottom_vetoed.clear();
             for m in s1_map.values_mut() {
                 m.w_s1_carry_mom = 0.0;
             }
@@ -278,6 +269,7 @@ impl SignalEngine {
             &self.config,
             &bar_ts_by_asset,
             &dev_24h_by_asset,
+            &range_bottom_vetoed,
             &mut bar_cache.exit_confirm_by_asset,
         );
 
@@ -1923,5 +1915,286 @@ mod tests {
         );
         assert_eq!(crash_out.breadth.market_regime_label, "CAPITULATION_SHOCK");
         assert!(!crash_cache.in_rotational_chop);
+    }
+
+    #[test]
+    fn test_short_bottom_guard_modes_across_regimes_and_veto_observability() {
+        use crate::allocator::{
+            ShortBottomGuardMode, ACTION_OVEREXTENDED_BLOCKED, ACTION_RANGE_BOTTOM_BLOCKED,
+        };
+        use crate::trend_breakout::compute_rsi_and_range_position;
+
+        // Build a 4h bear-flag bar series:
+        // 1. Initial downtrend from 130 -> 101 so EMA8 < EMA21 < EMA55 and S1 momentum < 0.
+        // 2. Sideways bear-flag consolidation around 101..104 so RSI-14 >= 36.0 while range_pos < 0.22.
+        // 3. Final red bar closing at 101.6 (above min_low * 0.995, not bouncing, no S3 flush).
+        let base_ts = 1_700_000_000_000i64;
+        let build_bear_flag_bars = |asset_id: i64| -> Vec<OhlcvBar> {
+            let mut closes = Vec::with_capacity(42);
+            let mut px = 130.0;
+            for _ in 0..24 {
+                px *= 0.9895; // 130 -> ~100.9
+                closes.push(px);
+            }
+            // Bear-flag consolidation: mild up/down swings keeping RSI >= 36 & range_pos < 0.22
+            let flag_tail = [
+                101.4, 102.2, 101.5, 102.4, 101.7, 102.6, 101.8, 102.7, 102.0, 102.8, 102.1,
+                102.9, 102.2, 103.0, 102.4, 102.8, 102.5, 101.6,
+            ];
+            closes.extend_from_slice(&flag_tail);
+            closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    let open = if i == 0 { c * 1.004 } else { closes[i - 1] };
+                    OhlcvBar {
+                        id: (i + 1) as i64,
+                        asset_id,
+                        timeframe: "4h".to_string(),
+                        timestamp_ms: base_ts + (i as i64) * 14_400_000,
+                        open,
+                        high: open.max(c) * 1.004,
+                        low: open.min(c) * 0.996,
+                        close: c,
+                        volume: 25_000.0,
+                        funding_rate: 0.0,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    }
+                })
+                .collect()
+        };
+
+        let flag_bars = build_bear_flag_bars(1);
+        let flag_px = flag_bars.last().unwrap().close;
+        let (rsi, rpos, bouncing) = compute_rsi_and_range_position(&flag_bars, flag_px);
+        assert!(
+            rsi >= 36.0 && rpos < 0.22 && !bouncing,
+            "Bear-flag fixture must satisfy rsi>=36 ({rsi:.2}), range_pos<0.22 ({rpos:.3}), !bouncing ({bouncing})"
+        );
+
+        let a1 = sample_asset(1, "BTC", flag_px, 105.0, 0.0, 40_000_000.0);
+
+        // 1. BearContraction universe (all 4 coins down -> breadth 0.0 <= 0.32, chop disabled)
+        let mut bear_assets = vec![a1.clone()];
+        let mut bear_bars = HashMap::new();
+        bear_bars.insert(1, flag_bars.clone());
+        for id in 2..=4i64 {
+            let b = build_trend_bars(id, 130.0, -0.008, 42, 1.0);
+            let px = b.last().unwrap().close;
+            bear_assets.push(sample_asset(id, &format!("BR{id}"), px, 120.0, 0.0, 20_000_000.0));
+            bear_bars.insert(id, b);
+        }
+
+        let eval_mode = |mode: ShortBottomGuardMode,
+                         assets: &[ExchangeAsset],
+                         bars: &HashMap<i64, Vec<OhlcvBar>>,
+                         held: &HashMap<i64, HeldPositionContext>,
+                         enable_chop: bool,
+                         max_atr_dev: f64|
+         -> SignalCycleOutput {
+            let mut cfg = AllocatorConfig {
+                short_bottom_guard_mode: mode,
+                max_entry_ema24_atr_dev: max_atr_dev,
+                ..AllocatorConfig::default()
+            };
+            cfg.chop_carry_rv.enable_chop_carry_rv = enable_chop;
+            let engine = SignalEngine::new(cfg);
+            engine.evaluate_universe_with_context(assets, bars, held, &[])
+        };
+
+        // BearContraction + Disjunctive -> vetoed & emits RANGE_BOTTOM_BLOCKED
+        let bear_disj = eval_mode(
+            ShortBottomGuardMode::Disjunctive,
+            &bear_assets,
+            &bear_bars,
+            &HashMap::new(),
+            false,
+            0.0,
+        );
+        assert_eq!(bear_disj.breadth.market_regime_label, "BEAR_CONTRACTION");
+        let s_disj = bear_disj.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_eq!(s_disj.s1_mom_score, 0.0);
+        assert_eq!(s_disj.s2_trend_alignment, 0);
+        assert_eq!(s_disj.target_weight, 0.0);
+        assert_eq!(s_disj.rebalance_action, ACTION_RANGE_BOTTOM_BLOCKED);
+
+        // BearContraction + BearConjunctive -> unblocked & emits OPEN_SHORT
+        let bear_conj = eval_mode(
+            ShortBottomGuardMode::BearConjunctive,
+            &bear_assets,
+            &bear_bars,
+            &HashMap::new(),
+            false,
+            0.0,
+        );
+        assert_eq!(bear_conj.breadth.market_regime_label, "BEAR_CONTRACTION");
+        let s_bconj = bear_conj.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert!(s_bconj.s1_mom_score < 0.0);
+        assert_eq!(s_bconj.s2_trend_alignment, -1);
+        assert!(s_bconj.target_weight < 0.0);
+        assert_eq!(s_bconj.rebalance_action, ACTION_OPEN_SHORT);
+
+        // BearContraction + Conjunctive -> unblocked & emits OPEN_SHORT
+        let bear_sym = eval_mode(
+            ShortBottomGuardMode::Conjunctive,
+            &bear_assets,
+            &bear_bars,
+            &HashMap::new(),
+            false,
+            0.0,
+        );
+        let s_sym = bear_sym.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert!(s_sym.target_weight < 0.0);
+        assert_eq!(s_sym.rebalance_action, ACTION_OPEN_SHORT);
+
+        // Held position remains unaffected by RANGE_BOTTOM_BLOCKED (Disjunctive) and OVEREXTENDED_BLOCKED (BearConjunctive)
+        let held_short = HashMap::from([(
+            1,
+            HeldPositionContext {
+                current_weight: -0.15,
+                unrealized_pnl_pct: 0.02,
+                entry_r0_pct: 0.04,
+                opened_at_ms: base_ts,
+                is_chop_pair: false,
+            },
+        )]);
+        let bear_disj_held = eval_mode(
+            ShortBottomGuardMode::Disjunctive,
+            &bear_assets,
+            &bear_bars,
+            &held_short,
+            false,
+            0.0,
+        );
+        let s_disj_held = bear_disj_held.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_ne!(
+            s_disj_held.rebalance_action, ACTION_RANGE_BOTTOM_BLOCKED,
+            "Held position must never emit RANGE_BOTTOM_BLOCKED"
+        );
+        assert_eq!(s_disj_held.rebalance_action, ACTION_HOLD);
+
+        // Tight overextension guard on BearConjunctive: flat -> OVEREXTENDED_BLOCKED, held -> HOLD
+        let bear_ext_flat = eval_mode(
+            ShortBottomGuardMode::BearConjunctive,
+            &bear_assets,
+            &bear_bars,
+            &HashMap::new(),
+            false,
+            0.1,
+        );
+        let s_ext_flat = bear_ext_flat.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_eq!(s_ext_flat.target_weight, 0.0);
+        assert_eq!(s_ext_flat.rebalance_action, ACTION_OVEREXTENDED_BLOCKED);
+
+        let bear_ext_held = eval_mode(
+            ShortBottomGuardMode::BearConjunctive,
+            &bear_assets,
+            &bear_bars,
+            &held_short,
+            false,
+            0.1,
+        );
+        let s_ext_held = bear_ext_held.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_eq!(s_ext_held.rebalance_action, ACTION_HOLD);
+        assert!((s_ext_held.target_weight + 0.15).abs() < 1e-6);
+
+        // 2. NeutralRotation universe (2 up + 2 down -> breadth 0.50):
+        //    BearConjunctive MUST behave identically to Disjunctive (vetoed), while Conjunctive unblocks!
+        let mut neut_assets = vec![a1.clone()];
+        let mut neut_bars = HashMap::new();
+        neut_bars.insert(1, flag_bars.clone());
+        let b2 = build_trend_bars(2, 130.0, -0.006, 42, 1.0);
+        neut_assets.push(sample_asset(2, "DN2", b2.last().unwrap().close, 120.0, 0.0, 20_000_000.0));
+        neut_bars.insert(2, b2);
+        for id in 3..=4i64 {
+            let b = build_trend_bars(id, 100.0, 0.008, 42, 1.0);
+            let px = b.last().unwrap().close;
+            neut_assets.push(sample_asset(id, &format!("UP{id}"), px, 100.0, 0.0, 20_000_000.0));
+            neut_bars.insert(id, b);
+        }
+
+        let neut_disj = eval_mode(
+            ShortBottomGuardMode::Disjunctive,
+            &neut_assets,
+            &neut_bars,
+            &HashMap::new(),
+            false,
+            0.0,
+        );
+        assert_eq!(neut_disj.breadth.market_regime_label, "NEUTRAL_ROTATION");
+        assert_eq!(
+            neut_disj.signals.iter().find(|s| s.asset_id == 1).unwrap().rebalance_action,
+            ACTION_RANGE_BOTTOM_BLOCKED
+        );
+
+        let neut_bconj = eval_mode(
+            ShortBottomGuardMode::BearConjunctive,
+            &neut_assets,
+            &neut_bars,
+            &HashMap::new(),
+            false,
+            0.0,
+        );
+        assert_eq!(neut_bconj.breadth.market_regime_label, "NEUTRAL_ROTATION");
+        let s_neut_bconj = neut_bconj.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_eq!(s_neut_bconj.target_weight, 0.0);
+        assert_eq!(s_neut_bconj.rebalance_action, ACTION_RANGE_BOTTOM_BLOCKED);
+
+        let neut_conj = eval_mode(
+            ShortBottomGuardMode::Conjunctive,
+            &neut_assets,
+            &neut_bars,
+            &HashMap::new(),
+            false,
+            0.0,
+        );
+        let s_neut_conj = neut_conj.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert!(s_neut_conj.target_weight < 0.0);
+        assert_eq!(s_neut_conj.rebalance_action, ACTION_OPEN_SHORT);
+
+        // 3. RotationalChop universe (alternating 1h series -> univ_er_12h <= 0.34, chop enabled):
+        //    S1/S2 weights are suspended so BearConjunctive does NOT open S1/S2 shorts or emit RANGE_BOTTOM_BLOCKED.
+        let mut chop_assets = vec![a1];
+        let mut chop_bars = HashMap::new();
+        chop_bars.insert(1, flag_bars);
+        for id in 2..=4i64 {
+            let b: Vec<OhlcvBar> = (0..30usize)
+                .map(|i| {
+                    let c = if i % 2 == 0 { 100.0 } else { 101.2 };
+                    let o = if i == 0 { 100.0 } else if i % 2 == 0 { 101.2 } else { 100.0 };
+                    OhlcvBar {
+                        id: (i + 1) as i64,
+                        asset_id: id,
+                        timeframe: "1h".to_string(),
+                        timestamp_ms: base_ts + (i as i64) * 3_600_000,
+                        open: o,
+                        high: o.max(c) * 1.003,
+                        low: o.min(c) * 0.997,
+                        close: c,
+                        volume: 50_000.0,
+                        funding_rate: 0.0,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    }
+                })
+                .collect();
+            let px = b.last().unwrap().close;
+            chop_assets.push(sample_asset(id, &format!("CHP{id}"), px, 100.0, 0.0, 20_000_000.0));
+            chop_bars.insert(id, b);
+        }
+        let chop_bconj = eval_mode(
+            ShortBottomGuardMode::BearConjunctive,
+            &chop_assets,
+            &chop_bars,
+            &HashMap::new(),
+            true,
+            0.0,
+        );
+        assert_eq!(chop_bconj.breadth.market_regime_label, "ROTATIONAL_CHOP");
+        let s_chop = chop_bconj.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_eq!(s_chop.w_s1_carry_mom, 0.0);
+        assert_eq!(s_chop.w_s2_trend_breakout, 0.0);
+        assert_ne!(s_chop.rebalance_action, ACTION_RANGE_BOTTOM_BLOCKED);
     }
 }

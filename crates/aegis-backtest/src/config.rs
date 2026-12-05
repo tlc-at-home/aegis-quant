@@ -379,6 +379,10 @@ mod tests {
     fn test_backtest_config_warmup_bars_from_config_map_clamping() {
         let default_cfg = BacktestConfig::from_config_map(&ConfigMap::new(), 30);
         assert_eq!(default_cfg.warmup_bars, 24);
+        assert_eq!(
+            default_cfg.allocator.short_bottom_guard_mode,
+            aegis_signals::ShortBottomGuardMode::Disjunctive
+        );
         assert!(default_cfg.enable_scale_in_out_rebalance);
         assert!(!default_cfg.enforce_slot_spread_weight_cap);
         assert_eq!(default_cfg.max_entries_per_bar, 0);
@@ -399,7 +403,12 @@ mod tests {
         cfg.insert("funding_entry_timing_enabled", "true");
         cfg.insert("funding_entry_defer_min_rate_hourly", "0.00025");
         cfg.insert("funding_entry_defer_window_sec", "600");
+        cfg.insert("short_bottom_guard_mode", "bear_conjunctive");
         let parsed = BacktestConfig::from_config_map(&cfg, 30);
+        assert_eq!(
+            parsed.allocator.short_bottom_guard_mode,
+            aegis_signals::ShortBottomGuardMode::BearConjunctive
+        );
         assert_eq!(parsed.warmup_bars, 480);
         assert_eq!(parsed.timeframe, "1h");
         assert!(!parsed.enable_scale_in_out_rebalance);

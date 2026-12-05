@@ -25,6 +25,8 @@ pub const ACTION_FLIP: &str = "FLIP";
 pub const ACTION_HOLD: &str = "HOLD";
 pub const ACTION_COOLDOWN_BLOCKED: &str = "COOLDOWN_BLOCKED";
 pub const ACTION_REGIME_BLOCKED: &str = "REGIME_BLOCKED";
+pub const ACTION_OVEREXTENDED_BLOCKED: &str = "OVEREXTENDED_BLOCKED";
+pub const ACTION_RANGE_BOTTOM_BLOCKED: &str = "RANGE_BOTTOM_BLOCKED";
 
 /// Extension trait adding `default_leverage_multiplier()` directly on `RiskTier`.
 pub trait RiskTierLeverageExt {
@@ -176,6 +178,50 @@ struct HeldHysteresisInput {
     s3_flush_atr_mult: f64,
 }
 
+/// Short range-bottom guard mode for S1/S2 entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShortBottomGuardMode {
+    /// Baseline disjunctive guard: `rsi_14 < 36.0 || range_pos < 0.22 || bouncing_from_low`.
+    #[default]
+    Disjunctive,
+    /// Conjunctive inside `BearContraction` (`bouncing_from_low || (rsi_14 < 36.0 && range_pos < 0.22)`);
+    /// baseline disjunctive outside `BearContraction`.
+    BearConjunctive,
+    /// Symmetric conjunctive guard across all regimes: `bouncing_from_low || (rsi_14 < 36.0 && range_pos < 0.22)`.
+    Conjunctive,
+}
+
+impl ShortBottomGuardMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bear_conjunctive" => Self::BearConjunctive,
+            "conjunctive" => Self::Conjunctive,
+            _ => Self::Disjunctive,
+        }
+    }
+
+    #[inline]
+    pub fn blocks_short(
+        self,
+        rsi_14: f64,
+        range_pos: f64,
+        bouncing_from_low: bool,
+        is_bear_contraction: bool,
+    ) -> bool {
+        match self {
+            Self::Disjunctive => rsi_14 < 36.0 || range_pos < 0.22 || bouncing_from_low,
+            Self::BearConjunctive => {
+                if is_bear_contraction {
+                    bouncing_from_low || (rsi_14 < 36.0 && range_pos < 0.22)
+                } else {
+                    rsi_14 < 36.0 || range_pos < 0.22 || bouncing_from_low
+                }
+            }
+            Self::Conjunctive => bouncing_from_low || (rsi_14 < 36.0 && range_pos < 0.22),
+        }
+    }
+}
+
 /// Allocator configuration parameters loaded from `system_config` or defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AllocatorConfig {
@@ -227,6 +273,8 @@ pub struct AllocatorConfig {
     pub hysteresis: HysteresisConfig,
     #[serde(default)]
     pub chop_carry_rv: ChopCarryRvConfig,
+    #[serde(default)]
+    pub short_bottom_guard_mode: ShortBottomGuardMode,
 }
 
 fn default_true() -> bool {
@@ -296,6 +344,7 @@ impl Default for AllocatorConfig {
             chop_suppress_in_bear_breadth: false,
             hysteresis: HysteresisConfig::default(),
             chop_carry_rv: ChopCarryRvConfig::default(),
+            short_bottom_guard_mode: ShortBottomGuardMode::default(),
         }
     }
 }
@@ -376,6 +425,9 @@ impl AllocatorConfig {
                     .clamp(0.0, 500.0),
             },
             chop_carry_rv: ChopCarryRvConfig::from_config_map(cfg),
+            short_bottom_guard_mode: ShortBottomGuardMode::parse(
+                &cfg.get_str("short_bottom_guard_mode", "disjunctive"),
+            ),
         }
     }
 
@@ -784,6 +836,7 @@ pub fn allocate_multi_sleeve_weights_with_context(
     let mut empty_confirm = HashMap::new();
     let empty_ts = HashMap::new();
     let empty_dev = HashMap::new();
+    let empty_vetoed = HashSet::new();
     allocate_multi_sleeve_weights_with_exit_confirm(
         assets,
         s1_map,
@@ -795,11 +848,13 @@ pub fn allocate_multi_sleeve_weights_with_context(
         cfg,
         &empty_ts,
         &empty_dev,
+        &empty_vetoed,
         &mut empty_confirm,
     )
 }
 
-/// Internal allocator entrypoint supporting persistent `BarCloseCache` N2 exit confirmation state.
+/// Internal allocator entrypoint supporting persistent `BarCloseCache` N2 exit confirmation state
+/// and explicit signal-veto observability (`ACTION_OVEREXTENDED_BLOCKED`, `ACTION_RANGE_BOTTOM_BLOCKED`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
     assets: &[ExchangeAsset],
@@ -812,6 +867,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
     cfg: &AllocatorConfig,
     bar_ts_by_asset: &HashMap<i64, i64>,
     dev_24h_by_asset: &HashMap<i64, f64>,
+    range_bottom_vetoed_ids: &HashSet<i64>,
     exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
 ) -> Vec<SleeveSignalInput> {
     let lev_mult = cfg.effective_leverage_multiplier();
@@ -851,6 +907,8 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
         current_weight: f64,
         in_cooldown: bool,
         regime_blocked: bool,
+        overextended_blocked: bool,
+        range_bottom_blocked: bool,
         event_trigger: Option<String>,
     }
 
@@ -1141,6 +1199,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
         }
 
         // Overextension / Post-Crash Exhaustion Entry Guard for fresh non-S3 entries and scale-ins
+        let mut overextended_blocked = false;
         if w_s3.abs() < 1e-6 && capped_single.abs() > 1e-6 {
             let dir_sign = if capped_single > 0.0 { 1.0 } else { -1.0 };
             let ext_24h = cfg.max_entry_24h_extension_pct.is_finite()
@@ -1159,6 +1218,9 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
                     .is_some_and(|d| d.is_finite() && dir_sign * d >= cfg.max_entry_ema24_atr_dev);
             if ext_24h || ext_atr {
                 if cur_w.abs() < 1e-4 {
+                    if capped_single.abs() >= eff_min_delta {
+                        overextended_blocked = true;
+                    }
                     capped_single = 0.0;
                     effective_desired_weight = 0.0;
                     post_cooldown_weight = 0.0;
@@ -1167,6 +1229,11 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
                 }
             }
         }
+        let range_bottom_blocked = cur_w.abs() < 1e-4
+            && quality_ok
+            && asset_eligible
+            && raw_combined_weight.abs() < 1e-4
+            && range_bottom_vetoed_ids.contains(&asset.id);
 
         // R14-W2: Breakeven-plus hysteresis on non-emergency signal ACTION_REDUCE trims.
         // Suppress calm partial trims until unrealized PnL clears round-trip cost + reduce_min_net_edge_bps,
@@ -1257,6 +1324,8 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
             current_weight: cur_w,
             in_cooldown,
             regime_blocked,
+            overextended_blocked,
+            range_bottom_blocked,
             event_trigger,
         });
     }
@@ -1382,7 +1451,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
         let w_s1_scaled = round_dp(d.w_s1 * eff_sleeve_scale, 4);
         let w_s2_scaled = round_dp(d.w_s2 * eff_sleeve_scale, 4);
         let w_s3_scaled = round_dp(d.w_s3 * eff_sleeve_scale, 4);
-        let rebalance_action = classify_rebalance_action_with_gates(
+        let mut rebalance_action = classify_rebalance_action_with_gates(
             d.current_weight,
             target_weight,
             d.effective_desired_weight,
@@ -1390,6 +1459,16 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
             d.regime_blocked,
             eff_min_delta,
         );
+        if rebalance_action == ACTION_HOLD
+            && d.current_weight.abs() < 1e-4
+            && target_weight.abs() < 1e-4
+        {
+            if d.overextended_blocked {
+                rebalance_action = ACTION_OVEREXTENDED_BLOCKED.to_string();
+            } else if d.range_bottom_blocked {
+                rebalance_action = ACTION_RANGE_BOTTOM_BLOCKED.to_string();
+            }
+        }
 
         results.push(SleeveSignalInput {
             asset_id: d.asset.id,
@@ -2820,6 +2899,7 @@ mod tests {
             &cfg,
             &bar_ts,
             &HashMap::new(),
+            &HashSet::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -2852,6 +2932,7 @@ mod tests {
             &cfg,
             &bar_ts,
             &HashMap::new(),
+            &HashSet::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -2884,6 +2965,7 @@ mod tests {
             &cfg,
             &bar_ts,
             &HashMap::new(),
+            &HashSet::new(),
             &mut confirm_extreme,
         );
         assert_eq!(
@@ -3104,6 +3186,7 @@ mod tests {
             &cfg,
             &bar_ts,
             &HashMap::new(),
+            &HashSet::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -3138,6 +3221,7 @@ mod tests {
             &cfg,
             &bar_ts,
             &HashMap::new(),
+            &HashSet::new(),
             &mut confirm_map,
         );
         assert_eq!(
@@ -3175,6 +3259,7 @@ mod tests {
             &cfg,
             &bar_ts,
             &HashMap::new(),
+            &HashSet::new(),
             &mut confirm_hard,
         );
         assert_eq!(
@@ -3212,6 +3297,7 @@ mod tests {
             &cfg,
             &bar_ts,
             &HashMap::new(),
+            &HashSet::new(),
             &mut confirm_deep,
         );
         assert_eq!(deep_bar1[0].rebalance_action, ACTION_CLOSE);
@@ -3748,22 +3834,35 @@ mod tests {
             &cfg,
             &HashMap::new(),
             &dev_map,
+            &HashSet::new(),
             &mut confirm_map,
         );
+        let sig_ext_short = ext_out.iter().find(|s| s.asset_id == 10).unwrap();
         assert_eq!(
-            ext_out.iter().find(|s| s.asset_id == 10).unwrap().target_weight,
-            0.0,
+            sig_ext_short.target_weight, 0.0,
             "Fresh chasing short past 24h extension limit must be blocked"
         );
         assert_eq!(
-            ext_out.iter().find(|s| s.asset_id == 11).unwrap().target_weight,
-            0.0,
+            sig_ext_short.rebalance_action, ACTION_OVEREXTENDED_BLOCKED,
+            "Flat 24h-extended vetoed short must emit OVEREXTENDED_BLOCKED"
+        );
+        let sig_ext_atr = ext_out.iter().find(|s| s.asset_id == 11).unwrap();
+        assert_eq!(
+            sig_ext_atr.target_weight, 0.0,
             "Fresh chasing long past EMA24 ATR dev limit must be blocked"
         );
         assert_eq!(
-            ext_out.iter().find(|s| s.asset_id == 12).unwrap().target_weight,
-            -0.10,
+            sig_ext_atr.rebalance_action, ACTION_OVEREXTENDED_BLOCKED,
+            "Flat EMA24-ATR-extended vetoed long must emit OVEREXTENDED_BLOCKED"
+        );
+        let sig_held_ext = ext_out.iter().find(|s| s.asset_id == 12).unwrap();
+        assert_eq!(
+            sig_held_ext.target_weight, -0.10,
             "Held extended winner must hold without scaling up or closing"
+        );
+        assert_eq!(
+            sig_held_ext.rebalance_action, ACTION_HOLD,
+            "Held extended winner must remain HOLD (never OVEREXTENDED_BLOCKED)"
         );
         assert!(
             ext_out.iter().find(|s| s.asset_id == 13).unwrap().target_weight < -0.10,
@@ -3855,6 +3954,150 @@ mod tests {
         assert!(
             bull_longs.iter().find(|s| s.asset_id == 20).unwrap().target_weight > 0.0,
             "Solo-S1 LONG is permitted once BULL_TREND confirms"
+        );
+    }
+
+    #[test]
+    fn test_short_bottom_guard_mode_matrix_and_veto_action_precedence() {
+        // 1. SQL VARCHAR(32) safety check for all new veto action constants
+        assert!(ACTION_OVEREXTENDED_BLOCKED.len() <= 32);
+        assert!(ACTION_RANGE_BOTTOM_BLOCKED.len() <= 32);
+
+        // 2. Parsing & ConfigMap wiring
+        assert_eq!(
+            ShortBottomGuardMode::parse("disjunctive"),
+            ShortBottomGuardMode::Disjunctive
+        );
+        assert_eq!(
+            ShortBottomGuardMode::parse("  BEAR_CONJUNCTIVE "),
+            ShortBottomGuardMode::BearConjunctive
+        );
+        assert_eq!(
+            ShortBottomGuardMode::parse("Conjunctive"),
+            ShortBottomGuardMode::Conjunctive
+        );
+        assert_eq!(
+            ShortBottomGuardMode::parse("unknown"),
+            ShortBottomGuardMode::Disjunctive
+        );
+        assert_eq!(
+            AllocatorConfig::from_config_map(&ConfigMap::new()).short_bottom_guard_mode,
+            ShortBottomGuardMode::Disjunctive
+        );
+        let mut cm = ConfigMap::new();
+        cm.insert("short_bottom_guard_mode", "bear_conjunctive");
+        assert_eq!(
+            AllocatorConfig::from_config_map(&cm).short_bottom_guard_mode,
+            ShortBottomGuardMode::BearConjunctive
+        );
+
+        // 3. Truth table across modes & regimes
+        // Bear-flag continuation: rsi >= 36, range_pos < 0.22, not bouncing
+        assert!(ShortBottomGuardMode::Disjunctive.blocks_short(42.0, 0.14, false, true));
+        assert!(ShortBottomGuardMode::Disjunctive.blocks_short(42.0, 0.14, false, false));
+        assert!(!ShortBottomGuardMode::BearConjunctive.blocks_short(42.0, 0.14, false, true));
+        assert!(ShortBottomGuardMode::BearConjunctive.blocks_short(42.0, 0.14, false, false));
+        assert!(!ShortBottomGuardMode::Conjunctive.blocks_short(42.0, 0.14, false, true));
+        assert!(!ShortBottomGuardMode::Conjunctive.blocks_short(42.0, 0.14, false, false));
+
+        // Oversold mid-range: rsi < 36, range_pos >= 0.22, not bouncing
+        assert!(ShortBottomGuardMode::Disjunctive.blocks_short(30.0, 0.35, false, true));
+        assert!(!ShortBottomGuardMode::BearConjunctive.blocks_short(30.0, 0.35, false, true));
+        assert!(ShortBottomGuardMode::BearConjunctive.blocks_short(30.0, 0.35, false, false));
+        assert!(!ShortBottomGuardMode::Conjunctive.blocks_short(30.0, 0.35, false, false));
+
+        // Deep oversold at range bottom: BOTH rsi < 36 and range_pos < 0.22 -> blocked by all modes
+        for mode in [
+            ShortBottomGuardMode::Disjunctive,
+            ShortBottomGuardMode::BearConjunctive,
+            ShortBottomGuardMode::Conjunctive,
+        ] {
+            assert!(mode.blocks_short(30.0, 0.14, false, true));
+            assert!(mode.blocks_short(30.0, 0.14, false, false));
+            // Confirmed green bounce off range bottom -> blocked by all modes
+            assert!(mode.blocks_short(48.0, 0.18, true, true));
+            assert!(mode.blocks_short(48.0, 0.18, true, false));
+        }
+
+        // 4. Allocator observability & precedence for RANGE_BOTTOM_BLOCKED vs COOLDOWN_BLOCKED vs active S3 vs held
+        let cfg = AllocatorConfig::default();
+        let a_flat_vetoed = test_asset(1, 10_000_000.0);
+        let a_cd_vetoed = test_asset(2, 10_000_000.0);
+        let a_s3_active = test_asset(3, 10_000_000.0);
+        let a_held_vetoed = test_asset(4, 10_000_000.0);
+        let assets = vec![
+            a_flat_vetoed.clone(),
+            a_cd_vetoed.clone(),
+            a_s3_active.clone(),
+            a_held_vetoed.clone(),
+        ];
+        let s3 = HashMap::from([(
+            3,
+            EventReversionMetrics {
+                asset_id: 3,
+                symbol: a_s3_active.symbol.clone(),
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: -2.4,
+                w_s3_event_reversion: 0.10,
+                event_trigger: Some("CAPITULATION_FLUSH".to_string()),
+                passes_quality: true,
+            },
+        )]);
+        let held = HashMap::from([(
+            4,
+            HeldPositionContext {
+                current_weight: -0.15,
+                unrealized_pnl_pct: 0.02,
+                entry_r0_pct: 0.04,
+                opened_at_ms: 1_700_000_000_000,
+                is_chop_pair: false,
+            },
+        )]);
+        let cd = CooldownAssetView {
+            cooldown_id: 1,
+            asset_id: 2,
+            symbol: a_cd_vetoed.symbol.clone(),
+            coin: a_cd_vetoed.coin.clone(),
+            cooldown_type: "STOP_OUT".to_string(),
+            reason: "stop".to_string(),
+            triggered_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_001_800_000,
+            remaining_seconds: 1800,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let vetoed_ids = HashSet::from([1, 2, 3, 4]);
+        let mut confirm_map = HashMap::new();
+        let out = allocate_multi_sleeve_weights_with_exit_confirm(
+            &assets,
+            &HashMap::new(),
+            &HashMap::new(),
+            &s3,
+            &held,
+            &[cd],
+            &RegimeGateState::default(),
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &vetoed_ids,
+            &mut confirm_map,
+        );
+        let sig1 = out.iter().find(|s| s.asset_id == 1).unwrap();
+        let sig2 = out.iter().find(|s| s.asset_id == 2).unwrap();
+        let sig3 = out.iter().find(|s| s.asset_id == 3).unwrap();
+        let sig4 = out.iter().find(|s| s.asset_id == 4).unwrap();
+        assert_eq!(sig1.target_weight, 0.0);
+        assert_eq!(sig1.rebalance_action, ACTION_RANGE_BOTTOM_BLOCKED);
+        assert_eq!(
+            sig2.rebalance_action, ACTION_COOLDOWN_BLOCKED,
+            "Active cooldown must take precedence over RANGE_BOTTOM_BLOCKED"
+        );
+        assert_eq!(
+            sig3.rebalance_action, ACTION_OPEN_LONG,
+            "Active S3 LONG signal must not be masked by RANGE_BOTTOM_BLOCKED"
+        );
+        assert_eq!(
+            sig4.rebalance_action, ACTION_CLOSE,
+            "Held position with no remaining signal must close normally (never RANGE_BOTTOM_BLOCKED)"
         );
     }
 }
