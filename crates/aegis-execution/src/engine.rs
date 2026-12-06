@@ -221,6 +221,7 @@ const DEFAULT_MIN_L2_DEPTH_USDC: f64 = 150.0;
 struct EntryGateThresholds {
     max_spread_bps: f64,
     max_oracle_deviation_pct: f64,
+    max_mark_mid_bps: f64,
     min_l2_depth_mult: f64,
     min_l2_depth_usdc: f64,
 }
@@ -363,7 +364,29 @@ pub fn passes_entry_oracle_deviation_gate(
     Ok(())
 }
 
-/// Pure pre-entry L2 liquidity gate checking bid-ask spread and configurable two-sided 15 bps depth
+/// Validates mark-vs-mid dislocation against `max_entry_mark_mid_bps` prior to L2 checks (`0.0` disables).
+pub fn passes_entry_mark_mid_gate(
+    asset: &ExchangeAsset,
+    max_mark_mid_bps: f64,
+) -> std::result::Result<(), String> {
+    if !max_mark_mid_bps.is_finite() || max_mark_mid_bps <= 0.0 {
+        return Ok(());
+    }
+    if !asset.mark_price.is_finite() || asset.mark_price <= 0.0 {
+        return Err("ENTRY_MARK_PRICE_UNAVAILABLE".to_string());
+    }
+    if !asset.mid_price.is_finite() || asset.mid_price <= 0.0 {
+        return Err("ENTRY_MID_PRICE_UNAVAILABLE".to_string());
+    }
+    let mark_mid_bps = ((asset.mark_price - asset.mid_price).abs() / asset.mid_price) * 10_000.0;
+    if !mark_mid_bps.is_finite() || mark_mid_bps > max_mark_mid_bps {
+        return Err(format!(
+            "ENTRY_MARK_MID_DEVIATION: mark={:.6}, mid={:.6}, dev={:.2}bps > max={:.2}bps",
+            asset.mark_price, asset.mid_price, mark_mid_bps, max_mark_mid_bps
+        ));
+    }
+    Ok(())
+}
 /// (`min_depth_mult` default `1.5`, `min_depth_usdc` default `$150`) (`P0-Liq`).
 pub fn passes_entry_l2_liquidity_gate_with_thresholds(
     book: &L2BookDepthSnapshot,
@@ -2701,6 +2724,14 @@ impl ExecutionEngine {
             );
             return Err(false);
         }
+        if let Err(reason) = passes_entry_mark_mid_gate(asset, thresholds.max_mark_mid_bps) {
+            tracing::debug!(
+                symbol = %asset.symbol,
+                reason = %reason,
+                "Skipping candidate due to pre-L2 mark-mid deviation gate"
+            );
+            return Err(false);
+        }
         let book_res = if let Some(ws_book) = self.ws_cache.get_fresh_l2_book_depth(&asset.coin) {
             Ok(Some(ws_book))
         } else {
@@ -3107,6 +3138,9 @@ impl ExecutionEngine {
         let max_entry_oracle_deviation_pct = cfg
             .get_f64("max_entry_oracle_deviation_pct", 0.015)
             .clamp(0.001, 0.25);
+        let max_entry_mark_mid_bps = cfg
+            .get_f64("max_entry_mark_mid_bps", 0.0)
+            .clamp(0.0, 500.0);
         let min_l2_depth_mult = cfg
             .get_f64("min_entry_l2_depth_mult", DEFAULT_MIN_L2_DEPTH_MULT)
             .max(0.0);
@@ -3400,6 +3434,7 @@ impl ExecutionEngine {
                 let thresholds = EntryGateThresholds {
                     max_spread_bps: max_entry_spread_bps,
                     max_oracle_deviation_pct: max_entry_oracle_deviation_pct,
+                    max_mark_mid_bps: max_entry_mark_mid_bps,
                     min_l2_depth_mult,
                     min_l2_depth_usdc,
                 };
@@ -5505,7 +5540,7 @@ mod tests {
         )
         .is_ok());
 
-        // Oracle deviation gate rejects invalid oracle & >1.5% divergence
+        // Oracle deviation gate rejects invalid oracle & >1.5% / >90bps divergence
         let mut met = sample_met_asset();
         assert!(passes_entry_oracle_deviation_gate(&met, 0.015).is_err());
         met.mark_price = 0.251;
@@ -5513,6 +5548,27 @@ mod tests {
         assert!(passes_entry_oracle_deviation_gate(&met, 0.015).is_ok());
         met.oracle_price = 0.0;
         assert!(passes_entry_oracle_deviation_gate(&met, 0.015).is_err());
+
+        // Tightened 90 bps oracle basis gate + mark-vs-mid dislocation gate (`Item 4`)
+        let mut near_like = sample_met_asset();
+        near_like.symbol = "NEAR-USDC".to_string();
+        near_like.coin = "NEAR".to_string();
+        near_like.oracle_price = 2.5614;
+        near_like.mark_price = 2.5868; // ~99.2 bps vs oracle
+        near_like.mid_price = 2.5860;
+        assert!(passes_entry_oracle_deviation_gate(&near_like, 0.009).is_err());
+        assert!(passes_entry_oracle_deviation_gate(&near_like, 0.015).is_ok());
+
+        let mut bnb_like = sample_met_asset();
+        bnb_like.oracle_price = 411.85;
+        bnb_like.mark_price = 409.58; // ~55.1 bps vs oracle
+        bnb_like.mid_price = 409.50; // ~2.0 bps vs mark
+        assert!(passes_entry_oracle_deviation_gate(&bnb_like, 0.009).is_ok());
+        assert!(passes_entry_mark_mid_gate(&bnb_like, 40.0).is_ok());
+        assert!(passes_entry_mark_mid_gate(&bnb_like, 0.0).is_ok()); // 0 disables
+
+        bnb_like.mid_price = 412.00; // ~58.7 bps mark-vs-mid dislocation
+        assert!(passes_entry_mark_mid_gate(&bnb_like, 40.0).is_err());
     }
 
     #[test]

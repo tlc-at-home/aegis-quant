@@ -462,6 +462,7 @@ pub fn default_v2_system_config_seeds(
         ("signal_exit_min_net_profit_pct", "0.0025", "float", "Minimum estimated net profit fraction of entry notional (0.25% default) required before signal CLOSE may exit an open position when profit_gate_signal_exits=true"),
         ("max_entry_spread_bps", "10.0", "float", "Maximum allowed L2 bid-ask spread in basis points for new WORKING orders (10.0 bps default)"),
         ("max_entry_oracle_deviation_pct", "0.015", "float", "Maximum fractional divergence allowed between entry mid/mark price and oracle price (1.5% default)"),
+        ("max_entry_mark_mid_bps", "0.0", "float", "Maximum mark-vs-mid dislocation in basis points allowed for fresh non-chop entries (0.0 disables; 40.0 recommended)"),
         ("min_entry_l2_depth_mult", "1.5", "float", "Minimum 15bps L2 book depth multiplier relative to target order notional on both sides"),
         ("min_entry_l2_depth_usdc", "150.0", "float", "Minimum absolute 15bps L2 book depth floor in USDC on both bid and ask sides"),
         ("max_daily_drawdown_pct", "0.15", "float", "Maximum 24h peak-to-trough uncapped equity drawdown fraction before halting new entries"),
@@ -507,9 +508,13 @@ pub fn default_v2_system_config_seeds(
         ("chop_testnet_max_abs_funding_hourly", "0.0", "float", "Testnet/paper distress filter: max absolute hourly funding rate allowed on chop pair candidates (0.0 disables; 0.00060 recommended)"),
         ("chop_unhedged_max_hold_hours", "0.0", "float", "Maximum hold hours to retain an unhedged CHOP_CARRY_RV_PAIR leg when no opposite hedge exists (0.0 disables; 2.0 recommended)"),
         ("chop_suppress_in_bear_breadth", "false", "bool", "Suppress RotationalChop activation when underlying macro breadth is BearContraction"),
+        ("chop_exit_counter_breadth_directional", "false", "bool", "Immediately close non-chop directional positions inside RotationalChop when breadth flips strongly against them"),
+        ("chop_directional_short_exit_breadth", "0.55", "float", "Breadth threshold at or above which non-chop directional SHORTs close inside RotationalChop (symmetric 1.0 - x closes LONGs)"),
+        ("regime_entry_confirm_bars", "1", "int", "Consecutive closed bars in a new Bull/Bear macro regime bias before opening fresh directional S1/S2 entries (1-6)"),
         ("require_s2_confirm_longs_outside_bull", "false", "bool", "Require S2 bullish trend alignment (> 0) for fresh non-S3 LONG entries outside bull regimes"),
         ("solo_s1_max_weight", "0.0", "float", "Maximum post-leverage weight cap for unconfirmed solo-S1 entries when S2 trend alignment is 0 (0.0 disables; 0.10 recommended)"),
         ("max_entry_24h_extension_pct", "0.0", "float", "Maximum same-direction 24h price extension fraction allowed for fresh non-S3 entries (0.0 disables; 0.07 recommended)"),
+        ("max_entry_72h_extension_pct", "0.0", "float", "Maximum same-direction 72h range-extreme extension fraction allowed for fresh non-S3 entries when near 72h extreme (0.0 disables; 0.12 recommended)"),
         ("max_entry_ema24_atr_dev", "0.0", "float", "Maximum same-direction EMA24 ATR-deviation multiple allowed for fresh non-S3 entries (0.0 disables; 2.5 recommended)"),
         ("short_bottom_guard_mode", "disjunctive", "string", "Short range-bottom guard mode for S1/S2 ('disjunctive' baseline, 'bear_conjunctive' recommended for BearContraction bear-flag continuation, or 'conjunctive')"),
         ("enable_breadth_regime_gate", "true", "bool", "Gate counter-regime short/long entries when market breadth signals strong expansion/contraction"),
@@ -738,7 +743,8 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "funding_entry_timing_enabled"
         | "enable_chop_carry_rv"
         | "require_s2_confirm_longs_outside_bull"
-        | "chop_suppress_in_bear_breadth" => {
+        | "chop_suppress_in_bear_breadth"
+        | "chop_exit_counter_breadth_directional" => {
             parse_bool_strict(clean_key, clean_val)?;
         }
         "signal_timeframe" => {
@@ -930,8 +936,14 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "chop_exit_cooldown_sec" => {
             parse_i64_bounded(clean_key, clean_val, 0, 86_400)?;
         }
-        "chop_max_oracle_basis_bps" | "chop_max_mark_mid_bps" => {
+        "chop_max_oracle_basis_bps" | "chop_max_mark_mid_bps" | "max_entry_mark_mid_bps" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 500.0)?;
+        }
+        "chop_directional_short_exit_breadth" => {
+            parse_f64_bounded(clean_key, clean_val, 0.45, 0.95)?;
+        }
+        "regime_entry_confirm_bars" => {
+            parse_i64_bounded(clean_key, clean_val, 1, 6)?;
         }
         "chop_testnet_max_abs_funding_hourly" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 0.05)?;
@@ -942,7 +954,7 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "solo_s1_max_weight" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 1.0)?;
         }
-        "max_entry_24h_extension_pct" => {
+        "max_entry_24h_extension_pct" | "max_entry_72h_extension_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 0.50)?;
         }
         "max_entry_ema24_atr_dev" => {
@@ -1295,10 +1307,15 @@ mod tests {
         assert_eq!(find("chop_testnet_max_abs_funding_hourly"), Some("0.0"));
         assert_eq!(find("chop_unhedged_max_hold_hours"), Some("0.0"));
         assert_eq!(find("chop_suppress_in_bear_breadth"), Some("false"));
+        assert_eq!(find("chop_exit_counter_breadth_directional"), Some("false"));
+        assert_eq!(find("chop_directional_short_exit_breadth"), Some("0.55"));
+        assert_eq!(find("regime_entry_confirm_bars"), Some("1"));
         assert_eq!(find("require_s2_confirm_longs_outside_bull"), Some("false"));
         assert_eq!(find("solo_s1_max_weight"), Some("0.0"));
         assert_eq!(find("max_entry_24h_extension_pct"), Some("0.0"));
+        assert_eq!(find("max_entry_72h_extension_pct"), Some("0.0"));
         assert_eq!(find("max_entry_ema24_atr_dev"), Some("0.0"));
+        assert_eq!(find("max_entry_mark_mid_bps"), Some("0.0"));
         assert_eq!(find("short_bottom_guard_mode"), Some("disjunctive"));
         assert_eq!(find("profit_lock_tier2_trigger_pct"), Some("0.0"));
         assert_eq!(find("profit_lock_tier2_floor_pct"), Some("0.0"));
@@ -1742,11 +1759,47 @@ mod tests {
         for bool_key in [
             "require_s2_confirm_longs_outside_bull",
             "chop_suppress_in_bear_breadth",
+            "chop_exit_counter_breadth_directional",
         ] {
             assert!(validate_core_config_key_value(bool_key, "true").is_ok());
             assert!(validate_core_config_key_value(bool_key, "false").is_ok());
             assert!(validate_core_config_key_value(bool_key, "yes").is_err());
         }
+
+        // v2.3 Anti-Whipsaw, Multi-Day Exhaustion, and Thin-Liquidity Config Keys
+        assert!(
+            validate_core_config_key_value("chop_directional_short_exit_breadth", "0.45").is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("chop_directional_short_exit_breadth", "0.55").is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("chop_directional_short_exit_breadth", "0.95").is_ok()
+        );
+        assert!(
+            validate_core_config_key_value("chop_directional_short_exit_breadth", "0.44").is_err()
+        );
+        assert!(
+            validate_core_config_key_value("chop_directional_short_exit_breadth", "0.96").is_err()
+        );
+
+        assert!(validate_core_config_key_value("regime_entry_confirm_bars", "1").is_ok());
+        assert!(validate_core_config_key_value("regime_entry_confirm_bars", "2").is_ok());
+        assert!(validate_core_config_key_value("regime_entry_confirm_bars", "6").is_ok());
+        assert!(validate_core_config_key_value("regime_entry_confirm_bars", "0").is_err());
+        assert!(validate_core_config_key_value("regime_entry_confirm_bars", "7").is_err());
+
+        assert!(validate_core_config_key_value("max_entry_72h_extension_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_entry_72h_extension_pct", "0.12").is_ok());
+        assert!(validate_core_config_key_value("max_entry_72h_extension_pct", "0.50").is_ok());
+        assert!(validate_core_config_key_value("max_entry_72h_extension_pct", "-0.001").is_err());
+        assert!(validate_core_config_key_value("max_entry_72h_extension_pct", "0.501").is_err());
+
+        assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "40.0").is_ok());
+        assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "500.0").is_ok());
+        assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "-0.1").is_err());
+        assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "500.1").is_err());
     }
 
     #[test]

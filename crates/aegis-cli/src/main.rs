@@ -267,6 +267,22 @@ enum Commands {
         /// Parity cap on maximum new entries allowed per signal bar (`0..=100`; 0 disables cap)
         #[arg(long)]
         max_entries_per_bar: Option<usize>,
+
+        /// Immediately close non-chop directional positions inside RotationalChop on counter breadth (`true` or `false`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        chop_exit_counter_breadth: Option<bool>,
+
+        /// Breadth threshold triggering counter-breadth exit for directional SHORTs inside RotationalChop (`0.45..=0.95`)
+        #[arg(long)]
+        chop_short_exit_breadth: Option<f64>,
+
+        /// Consecutive closed bars required before fresh Bull/Bear macro entries (`1..=6`)
+        #[arg(long)]
+        regime_confirm_bars: Option<usize>,
+
+        /// Max same-direction 72h range-extreme extension allowed for fresh non-S3 entries (`0.0..=0.50`)
+        #[arg(long)]
+        max_entry_72h_ext: Option<f64>,
     },
 
     /// Print live MariaDB 13.0 health, 7 SQL Views summary, risk tier, and portfolio snapshot status
@@ -629,6 +645,10 @@ struct BacktestRunOptions {
     maker_first_entries: Option<bool>,
     funding_timing: Option<bool>,
     max_entries_per_bar: Option<usize>,
+    chop_exit_counter_breadth: Option<bool>,
+    chop_short_exit_breadth: Option<f64>,
+    regime_confirm_bars: Option<usize>,
+    max_entry_72h_ext: Option<f64>,
 }
 
 enum BacktestCommandOutcome {
@@ -795,6 +815,36 @@ fn apply_backtest_config_overrides(cfg: &mut ConfigMap, opts: &BacktestRunOption
             )));
         }
         cfg.insert("max_entries_per_bar", v.to_string());
+    }
+    if let Some(v) = opts.chop_exit_counter_breadth {
+        cfg.insert(
+            "chop_exit_counter_breadth_directional",
+            if v { "true" } else { "false" },
+        );
+    }
+    if let Some(v) = opts.chop_short_exit_breadth {
+        if !v.is_finite() || !(0.45..=0.95).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --chop-short-exit-breadth '{v}': must be finite and within 0.45..=0.95"
+            )));
+        }
+        cfg.insert("chop_directional_short_exit_breadth", format!("{v}"));
+    }
+    if let Some(v) = opts.regime_confirm_bars {
+        if !(1..=6).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --regime-confirm-bars '{v}': must be within 1..=6"
+            )));
+        }
+        cfg.insert("regime_entry_confirm_bars", v.to_string());
+    }
+    if let Some(v) = opts.max_entry_72h_ext {
+        if !v.is_finite() || !(0.0..=0.50).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --max-entry-72h-ext '{v}': must be finite and within 0.0..=0.50"
+            )));
+        }
+        cfg.insert("max_entry_72h_extension_pct", format!("{v}"));
     }
     Ok(())
 }
@@ -982,6 +1032,10 @@ fn run_backtest_blocking(
             maker_first_entries: None,
             funding_timing: None,
             max_entries_per_bar: None,
+            chop_exit_counter_breadth: None,
+            chop_short_exit_breadth: None,
+            regime_confirm_bars: None,
+            max_entry_72h_ext: None,
         },
     )
 }
@@ -1507,6 +1561,10 @@ async fn main() -> anyhow::Result<()> {
         maker_first_entries,
         funding_timing,
         max_entries_per_bar,
+        chop_exit_counter_breadth,
+        chop_short_exit_breadth,
+        regime_confirm_bars,
+        max_entry_72h_ext,
     }) = cli.command.clone()
     {
         let anchor_clone = cli.db.clone();
@@ -1551,6 +1609,10 @@ async fn main() -> anyhow::Result<()> {
                         maker_first_entries,
                         funding_timing,
                         max_entries_per_bar,
+                        chop_exit_counter_breadth,
+                        chop_short_exit_breadth,
+                        regime_confirm_bars,
+                        max_entry_72h_ext,
                     },
                 )?;
                 Ok(outcome)
@@ -1926,6 +1988,10 @@ mod tests {
                 maker_first_entries: None,
                 funding_timing: None,
                 max_entries_per_bar: None,
+                chop_exit_counter_breadth: None,
+                chop_short_exit_breadth: None,
+                regime_confirm_bars: None,
+                max_entry_72h_ext: None,
             })
         ));
 
@@ -2032,6 +2098,10 @@ mod tests {
                 maker_first_entries,
                 funding_timing,
                 max_entries_per_bar,
+                chop_exit_counter_breadth: _,
+                chop_short_exit_breadth: _,
+                regime_confirm_bars: _,
+                max_entry_72h_ext: _,
             }) => {
                 assert_eq!(days, 7);
                 assert_eq!(source, BacktestSource::Mainnet);
@@ -2126,6 +2196,10 @@ mod tests {
             maker_first_entries: None,
             funding_timing: None,
             max_entries_per_bar: None,
+            chop_exit_counter_breadth: None,
+            chop_short_exit_breadth: None,
+            regime_confirm_bars: None,
+            max_entry_72h_ext: None,
         };
 
         let mut cfg = ConfigMap::from_defaults();
@@ -2142,6 +2216,10 @@ mod tests {
         valid_opts.maker_first_entries = Some(true);
         valid_opts.funding_timing = Some(true);
         valid_opts.max_entries_per_bar = Some(2);
+        valid_opts.chop_exit_counter_breadth = Some(true);
+        valid_opts.chop_short_exit_breadth = Some(0.58);
+        valid_opts.regime_confirm_bars = Some(2);
+        valid_opts.max_entry_72h_ext = Some(0.12);
         apply_backtest_config_overrides(&mut cfg, &valid_opts).unwrap();
         assert_eq!(cfg.get_i64("backtest_warmup_bars", 0), 480);
         assert_eq!(cfg.get_usize("max_open_positions", 0), 10);
@@ -2155,6 +2233,12 @@ mod tests {
         assert!(cfg.get_bool("maker_first_low_urgency_entries", false));
         assert!(cfg.get_bool("funding_entry_timing_enabled", false));
         assert_eq!(cfg.get_usize("max_entries_per_bar", 0), 2);
+        assert!(cfg.get_bool("chop_exit_counter_breadth_directional", false));
+        assert!(
+            (cfg.get_f64("chop_directional_short_exit_breadth", -1.0) - 0.58).abs() < 1e-9
+        );
+        assert_eq!(cfg.get_i64("regime_entry_confirm_bars", 0), 2);
+        assert!((cfg.get_f64("max_entry_72h_extension_pct", -1.0) - 0.12).abs() < 1e-9);
 
         let bt = BacktestEngine::from_config_map(&cfg, 14);
         assert_eq!(bt.config.warmup_bars, 480);
@@ -2336,6 +2420,30 @@ mod tests {
             },
             BacktestRunOptions {
                 walk_forward_folds: Some(0),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                chop_short_exit_breadth: Some(0.44),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                chop_short_exit_breadth: Some(0.96),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                regime_confirm_bars: Some(0),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                regime_confirm_bars: Some(7),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                max_entry_72h_ext: Some(-0.01),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                max_entry_72h_ext: Some(0.51),
                 ..base_opts()
             },
         ];

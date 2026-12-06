@@ -4,8 +4,8 @@
 //! Cross-Sectional Market Breadth (`breadth`), and Risk-Tier Portfolio Allocation (`allocator`).
 
 use crate::allocator::{
-    allocate_multi_sleeve_weights_with_exit_confirm, AllocatorConfig, HeldPositionContext,
-    RiskTierLeverageExt, SleeveSignalInput,
+    allocate_multi_sleeve_weights_full, AllocatorConfig, HeldPositionContext, RiskTierLeverageExt,
+    SleeveSignalInput,
 };
 use crate::breadth::{compute_regime_gate_state_with_chop, MarketBreadthSnapshot, MarketRegime};
 use crate::carry_momentum::evaluate_sleeve_s1_with_features;
@@ -153,6 +153,24 @@ impl SignalEngine {
             &gate_cfg,
         );
         bar_cache.in_rotational_chop = regime_gate.regime == MarketRegime::RotationalChop;
+        let macro_bias = match regime_gate.regime {
+            MarketRegime::BullExpansion | MarketRegime::BullCarry | MarketRegime::BullTrend => 1_i8,
+            MarketRegime::BearContraction => -1_i8,
+            MarketRegime::CapitulationShock
+            | MarketRegime::NeutralRotation
+            | MarketRegime::DefensiveChop
+            | MarketRegime::RotationalChop => 0_i8,
+        };
+        let confirmed_regime_bars =
+            bar_cache.update_regime_confirm(macro_bias, features.latest_bar_ts_ms());
+        let unconfirmed_regime_bias = if self.config.regime_entry_confirm_bars > 1
+            && macro_bias != 0
+            && confirmed_regime_bars < self.config.regime_entry_confirm_bars
+        {
+            macro_bias
+        } else {
+            0
+        };
 
         if regime_gate.regime == MarketRegime::CapitulationShock
             && initial_gate.regime != MarketRegime::CapitulationShock
@@ -258,7 +276,13 @@ impl SignalEngine {
             })
             .collect();
 
-        let signals = allocate_multi_sleeve_weights_with_exit_confirm(
+        let ext_72h_by_asset: HashMap<i64, (f64, f64, f64)> = features
+            .per_asset
+            .iter()
+            .map(|(&aid, feat)| (aid, (feat.min_low_72, feat.max_high_72, feat.range_pos)))
+            .collect();
+
+        let signals = allocate_multi_sleeve_weights_full(
             assets,
             &s1_map,
             &s2_map,
@@ -269,7 +293,9 @@ impl SignalEngine {
             &self.config,
             &bar_ts_by_asset,
             &dev_24h_by_asset,
+            &ext_72h_by_asset,
             &range_bottom_vetoed,
+            unconfirmed_regime_bias,
             &mut bar_cache.exit_confirm_by_asset,
         );
 
@@ -461,7 +487,7 @@ mod tests {
     use super::*;
     use crate::allocator::{
         classify_rebalance_action, ACTION_CLOSE, ACTION_COOLDOWN_BLOCKED, ACTION_FLIP, ACTION_HOLD,
-        ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE,
+        ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE, ACTION_REGIME_BLOCKED,
     };
     use crate::event_reversion::{TRIGGER_CAPITULATION_FLUSH, TRIGGER_FUNDING_SQUEEZE};
     use crate::trend_breakout::TRIGGER_LIVE_BREAKOUT_SURGE;
@@ -2247,5 +2273,139 @@ mod tests {
         assert_eq!(s_chop.w_s1_carry_mom, 0.0);
         assert_eq!(s_chop.w_s2_trend_breakout, 0.0);
         assert_ne!(s_chop.rebalance_action, ACTION_RANGE_BOTTOM_BLOCKED);
+    }
+
+    #[test]
+    fn test_v23_regime_entry_confirm_bars_intra_bar_stability_and_bar_unlock() {
+        // Item 2 end-to-end: BearContraction flip with regime_entry_confirm_bars = 2
+        // must hold at 1 across multiple 3s intra-bar ticks (same last_bar_ts_ms),
+        // then unlock fresh directional entries once a second closed bar arrives,
+        // while never delaying exits.
+        let mut cache = BarCloseCache::new();
+        let bar1_ts = 1_700_000_000_000_i64;
+        assert_eq!(cache.update_regime_confirm(-1, bar1_ts), 1);
+        // Repeated intra-bar live ticks on the same bar1_ts stay at 1
+        assert_eq!(cache.update_regime_confirm(-1, bar1_ts), 1);
+        assert_eq!(cache.update_regime_confirm(-1, bar1_ts), 1);
+        // Advancing bar advances confirmation to 2
+        assert_eq!(cache.update_regime_confirm(-1, bar1_ts + 3_600_000), 2);
+        // Flipping to Neutral/Chop resets confirmation counter to 0
+        assert_eq!(cache.update_regime_confirm(0, bar1_ts + 7_200_000), 0);
+        // Flipping to Bull restarts at 1
+        assert_eq!(cache.update_regime_confirm(1, bar1_ts + 10_800_000), 1);
+
+        // Integration through SignalEngine::evaluate_universe_with_cache (42-bar BearContraction universe)
+        let mut cfg = ConfigMap::from_defaults();
+        cfg.insert("enable_chop_carry_rv", "false");
+        cfg.insert("regime_entry_confirm_bars", "2");
+        cfg.insert("short_bottom_guard_mode", "bear_conjunctive");
+        let sig_engine = SignalEngine::from_config_map(&cfg);
+
+        // Asset 1: 24-bar drop + 18-bar bear-flag consolidation -> EMA8 < EMA21 < EMA55, RSI >= 36
+        let mut flag_closes = Vec::with_capacity(42);
+        let mut px = 130.0;
+        for _ in 0..24 {
+            px *= 0.9895;
+            flag_closes.push(px);
+        }
+        flag_closes.extend_from_slice(&[
+            101.4, 102.2, 101.5, 102.4, 101.7, 102.6, 101.8, 102.7, 102.0, 102.8, 102.1, 102.9,
+            102.2, 103.0, 102.4, 102.8, 102.5, 101.6,
+        ]);
+        let bars_1: Vec<OhlcvBar> = flag_closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let open = if i == 0 { c * 1.004 } else { flag_closes[i - 1] };
+                OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: 1,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: bar1_ts + (i as i64) * 14_400_000,
+                    open,
+                    high: open.max(c) * 1.004,
+                    low: open.min(c) * 0.996,
+                    close: c,
+                    volume: 25_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                }
+            })
+            .collect();
+        let px1 = bars_1.last().unwrap().close;
+        let mut assets = vec![sample_asset(1, "BTC", px1, 105.0, 0.0, 40_000_000.0)];
+        let mut bars_by_asset = HashMap::from([(1_i64, bars_1)]);
+        for id in 2..=4_i64 {
+            let b = build_trend_bars(id, 130.0, -0.008, 42, 1.0);
+            let p = b.last().unwrap().close;
+            assets.push(sample_asset(id, &format!("BR{id}"), p, 120.0, 0.0, 20_000_000.0));
+            bars_by_asset.insert(id, b);
+        }
+
+        let mut bar_cache = BarCloseCache::new();
+        // Tick 1 on bar 1 -> unconfirmed -> asset 1 fresh SHORT blocked with REGIME_BLOCKED
+        let out_t1 = sig_engine.evaluate_universe_with_cache(
+            &assets,
+            &bars_by_asset,
+            &HashMap::new(),
+            &[],
+            &mut bar_cache,
+        );
+        assert_eq!(out_t1.breadth.market_regime_label, "BEAR_CONTRACTION");
+        let s1_t1 = out_t1.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_eq!(s1_t1.target_weight, 0.0);
+        assert_eq!(s1_t1.rebalance_action, ACTION_REGIME_BLOCKED);
+
+        // Tick 2 intra-bar (same bar timestamps, only live mark nudged) -> still bar 1 -> still blocked!
+        let mut assets_tick2 = assets.clone();
+        assets_tick2[0].mark_price *= 0.999;
+        let out_t2 = sig_engine.evaluate_universe_with_cache(
+            &assets_tick2,
+            &bars_by_asset,
+            &HashMap::new(),
+            &[],
+            &mut bar_cache,
+        );
+        let s1_t2 = out_t2.signals.iter().find(|s| s.asset_id == 1).unwrap();
+        assert_eq!(s1_t2.target_weight, 0.0);
+        assert_eq!(s1_t2.rebalance_action, ACTION_REGIME_BLOCKED);
+
+        // Append bar 2 across all 4 assets -> confirmed bars = 2 -> fresh SHORT unlocks on asset 1!
+        let last_ts = bars_by_asset[&1].last().unwrap().timestamp_ms;
+        for id in 1..=4_i64 {
+            let b_vec = bars_by_asset.get_mut(&id).unwrap();
+            let prev = b_vec.last().unwrap().close;
+            let next_c = prev * 0.996;
+            b_vec.push(OhlcvBar {
+                id: 43,
+                asset_id: id,
+                timeframe: "4h".to_string(),
+                timestamp_ms: last_ts + 14_400_000,
+                open: prev,
+                high: prev * 1.001,
+                low: next_c * 0.998,
+                close: next_c,
+                volume: 25_000.0,
+                funding_rate: 0.0,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+            assets_tick2[(id - 1) as usize].mark_price = next_c;
+        }
+        let out_bar2 = sig_engine.evaluate_universe_with_cache(
+            &assets_tick2,
+            &bars_by_asset,
+            &HashMap::new(),
+            &[],
+            &mut bar_cache,
+        );
+        assert!(
+            out_bar2
+                .signals
+                .iter()
+                .any(|s| s.target_weight < 0.0 && s.rebalance_action == ACTION_OPEN_SHORT),
+            "Confirmed Bear bar 2 must unlock fresh OPEN_SHORT entries"
+        );
     }
 }

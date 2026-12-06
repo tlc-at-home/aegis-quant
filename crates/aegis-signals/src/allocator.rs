@@ -5,7 +5,7 @@
 //! applies asymmetric exit hysteresis for held winners vs underwater losers,
 //! enforces single-asset (`0.15`) and gross leverage caps, and classifies `rebalance_action`.
 
-use crate::breadth::{MarketRegime, RegimeGateConfig, RegimeGateState};
+use crate::breadth::{MarketRegime, RegimeGateConfig, RegimeGateState, MIN_REGIME_GATE_COINS};
 use crate::carry_momentum::CarryMomentumMetrics;
 use crate::chop_carry_rv::{ChopCarryRvConfig, TRIGGER_CHOP_CARRY_RV_PAIR};
 use crate::event_reversion::EventReversionMetrics;
@@ -169,6 +169,7 @@ struct HeldHysteresisInput {
     has_signal_eval: bool,
     is_downward_flush: bool,
     counter_regime_held: bool,
+    chop_counter_breadth_exit: bool,
     is_chop_leg: bool,
     s1_mom_score: f64,
     s1_carry_score: f64,
@@ -270,6 +271,14 @@ pub struct AllocatorConfig {
     #[serde(default)]
     pub chop_suppress_in_bear_breadth: bool,
     #[serde(default)]
+    pub chop_exit_counter_breadth_directional: bool,
+    #[serde(default = "default_chop_directional_short_exit_breadth")]
+    pub chop_directional_short_exit_breadth: f64,
+    #[serde(default = "default_regime_entry_confirm_bars")]
+    pub regime_entry_confirm_bars: u32,
+    #[serde(default)]
+    pub max_entry_72h_extension_pct: f64,
+    #[serde(default)]
     pub hysteresis: HysteresisConfig,
     #[serde(default)]
     pub chop_carry_rv: ChopCarryRvConfig,
@@ -313,6 +322,14 @@ fn default_one() -> f64 {
     1.0
 }
 
+fn default_chop_directional_short_exit_breadth() -> f64 {
+    0.55
+}
+
+fn default_regime_entry_confirm_bars() -> u32 {
+    1
+}
+
 impl Default for AllocatorConfig {
     fn default() -> Self {
         Self {
@@ -342,6 +359,10 @@ impl Default for AllocatorConfig {
             max_entry_ema24_atr_dev: 0.0,
             require_s2_confirm_longs_outside_bull: false,
             chop_suppress_in_bear_breadth: false,
+            chop_exit_counter_breadth_directional: false,
+            chop_directional_short_exit_breadth: 0.55,
+            regime_entry_confirm_bars: 1,
+            max_entry_72h_extension_pct: 0.0,
             hysteresis: HysteresisConfig::default(),
             chop_carry_rv: ChopCarryRvConfig::default(),
             short_bottom_guard_mode: ShortBottomGuardMode::default(),
@@ -402,6 +423,16 @@ impl AllocatorConfig {
             require_s2_confirm_longs_outside_bull: cfg
                 .get_bool("require_s2_confirm_longs_outside_bull", false),
             chop_suppress_in_bear_breadth: cfg.get_bool("chop_suppress_in_bear_breadth", false),
+            chop_exit_counter_breadth_directional: cfg
+                .get_bool("chop_exit_counter_breadth_directional", false),
+            chop_directional_short_exit_breadth: cfg
+                .get_f64("chop_directional_short_exit_breadth", 0.55)
+                .clamp(0.45, 0.95),
+            regime_entry_confirm_bars: cfg.get_i64("regime_entry_confirm_bars", 1).clamp(1, 6)
+                as u32,
+            max_entry_72h_extension_pct: cfg
+                .get_f64("max_entry_72h_extension_pct", 0.0)
+                .clamp(0.0, 0.50),
             hysteresis: HysteresisConfig {
                 min_rebalance_delta_weight,
                 early_loser_invalidation_enabled: cfg
@@ -623,6 +654,9 @@ fn apply_held_exit_hysteresis(
     if !input.has_signal_eval {
         return (input.unblocked_scaled_weight, false, false);
     }
+    if input.chop_counter_breadth_exit {
+        return (0.0, false, true);
+    }
 
     let short_flush_emergency =
         (input.cur_w < 0.0 && input.is_downward_flush) || input.s3_flush_atr_mult <= -3.5;
@@ -834,8 +868,9 @@ pub fn allocate_multi_sleeve_weights_with_context(
     let mut empty_confirm = HashMap::new();
     let empty_ts = HashMap::new();
     let empty_dev = HashMap::new();
+    let empty_ext72 = HashMap::new();
     let empty_vetoed = HashSet::new();
-    allocate_multi_sleeve_weights_with_exit_confirm(
+    allocate_multi_sleeve_weights_full(
         assets,
         s1_map,
         s2_map,
@@ -846,7 +881,9 @@ pub fn allocate_multi_sleeve_weights_with_context(
         cfg,
         &empty_ts,
         &empty_dev,
+        &empty_ext72,
         &empty_vetoed,
+        0,
         &mut empty_confirm,
     )
 }
@@ -854,6 +891,7 @@ pub fn allocate_multi_sleeve_weights_with_context(
 /// Internal allocator entrypoint supporting persistent `BarCloseCache` N2 exit confirmation state
 /// and explicit signal-veto observability (`ACTION_OVEREXTENDED_BLOCKED`, `ACTION_RANGE_BOTTOM_BLOCKED`).
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
     assets: &[ExchangeAsset],
     s1_map: &HashMap<i64, CarryMomentumMetrics>,
@@ -866,6 +904,43 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
     bar_ts_by_asset: &HashMap<i64, i64>,
     dev_24h_by_asset: &HashMap<i64, f64>,
     range_bottom_vetoed_ids: &HashSet<i64>,
+    exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
+) -> Vec<SleeveSignalInput> {
+    let empty_ext72 = HashMap::new();
+    allocate_multi_sleeve_weights_full(
+        assets,
+        s1_map,
+        s2_map,
+        s3_map,
+        held_contexts,
+        active_cooldowns,
+        regime_gate,
+        cfg,
+        bar_ts_by_asset,
+        dev_24h_by_asset,
+        &empty_ext72,
+        range_bottom_vetoed_ids,
+        0,
+        exit_confirm_by_asset,
+    )
+}
+
+/// Full internal allocator entrypoint with 72h range-extreme stats and macro regime confirmation gating.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn allocate_multi_sleeve_weights_full(
+    assets: &[ExchangeAsset],
+    s1_map: &HashMap<i64, CarryMomentumMetrics>,
+    s2_map: &HashMap<i64, TrendBreakoutMetrics>,
+    s3_map: &HashMap<i64, EventReversionMetrics>,
+    held_contexts: &HashMap<i64, HeldPositionContext>,
+    active_cooldowns: &[CooldownAssetView],
+    regime_gate: &RegimeGateState,
+    cfg: &AllocatorConfig,
+    bar_ts_by_asset: &HashMap<i64, i64>,
+    dev_24h_by_asset: &HashMap<i64, f64>,
+    ext_72h_by_asset: &HashMap<i64, (f64, f64, f64)>,
+    range_bottom_vetoed_ids: &HashSet<i64>,
+    unconfirmed_regime_bias: i8,
     exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
 ) -> Vec<SleeveSignalInput> {
     let lev_mult = cfg.effective_leverage_multiplier();
@@ -1065,6 +1140,18 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
             || (cur_w < 0.0 && regime_gate.block_new_shorts))
             && allow_counter_regime_emergency;
 
+        let in_rotational_chop = regime_gate.regime == MarketRegime::RotationalChop
+            || regime_gate.regime_label == "ROTATIONAL_CHOP";
+        let short_exit_br = cfg.chop_directional_short_exit_breadth.clamp(0.45, 0.95);
+        let long_exit_br = 1.0 - short_exit_br;
+        let chop_counter_breadth_exit = cfg.chop_exit_counter_breadth_directional
+            && in_rotational_chop
+            && regime_gate.eligible_coin_count >= MIN_REGIME_GATE_COINS
+            && !is_chop_leg
+            && w_s3.abs() < 1e-6
+            && ((cur_w < 0.0 && regime_gate.breadth_bull >= short_exit_br)
+                || (cur_w > 0.0 && regime_gate.breadth_bull <= long_exit_br));
+
         let hyst_input = HeldHysteresisInput {
             cur_w,
             unblocked_scaled_weight,
@@ -1075,6 +1162,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
             has_signal_eval: s1.is_some() || s2.is_some() || s3.is_some(),
             is_downward_flush,
             counter_regime_held,
+            chop_counter_breadth_exit,
             is_chop_leg,
             s1_mom_score,
             s1_carry_score,
@@ -1086,45 +1174,34 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
         let (mut effective_desired_weight, mut hysteresis_held, emergency_exit_bypass) =
             apply_held_exit_hysteresis(&hyst_input, &hyst_cfg);
 
-        // Defense-in-depth Breadth Regime Gate (`P1-Strat`): NEVER blocks CLOSE or REDUCE!
+        // Defense-in-depth Breadth Regime Gate (`P1-Strat`) + unconfirmed macro regime flip gate:
+        // NEVER blocks CLOSE or REDUCE!
         let mut regime_blocked = false;
-        let post_regime_weight = if regime_gate.block_new_shorts {
-            if cur_w.abs() < 1e-4 && effective_desired_weight < 0.0 {
-                if effective_desired_weight.abs() >= eff_min_delta {
-                    regime_blocked = true;
+        let apply_side_block = |desired: f64, block_dir: f64, blocked_flag: &mut bool| -> f64 {
+            if cur_w.abs() < 1e-4 && desired * block_dir > 0.0 {
+                if desired.abs() >= eff_min_delta {
+                    *blocked_flag = true;
                 }
                 0.0
-            } else if cur_w > 0.0 && effective_desired_weight < 0.0 {
-                // Held LONG flipping into blocked SHORT -> CLOSE instead of FLIP
+            } else if cur_w * block_dir < 0.0 && desired * block_dir > 0.0 {
+                // Opposite-side held position flipping into blocked direction -> CLOSE instead of FLIP
                 0.0
-            } else if cur_w < 0.0 && effective_desired_weight < cur_w {
-                if (effective_desired_weight - cur_w).abs() >= eff_min_delta {
-                    regime_blocked = true;
-                }
-                cur_w
-            } else {
-                effective_desired_weight
-            }
-        } else if regime_gate.block_new_longs {
-            if cur_w.abs() < 1e-4 && effective_desired_weight > 0.0 {
-                if effective_desired_weight.abs() >= eff_min_delta {
-                    regime_blocked = true;
-                }
-                0.0
-            } else if cur_w < 0.0 && effective_desired_weight > 0.0 {
-                // Held SHORT flipping into blocked LONG -> CLOSE instead of FLIP
-                0.0
-            } else if cur_w > 0.0 && effective_desired_weight > cur_w {
-                if (effective_desired_weight - cur_w).abs() >= eff_min_delta {
-                    regime_blocked = true;
+            } else if cur_w * block_dir > 0.0 && desired * block_dir > cur_w * block_dir {
+                if (desired - cur_w).abs() >= eff_min_delta {
+                    *blocked_flag = true;
                 }
                 cur_w
             } else {
-                effective_desired_weight
+                desired
             }
-        } else {
-            effective_desired_weight
         };
+        let mut post_regime_weight = effective_desired_weight;
+        if regime_gate.block_new_shorts || (w_s3.abs() < 1e-6 && unconfirmed_regime_bias < 0) {
+            post_regime_weight = apply_side_block(post_regime_weight, -1.0, &mut regime_blocked);
+        }
+        if regime_gate.block_new_longs || (w_s3.abs() < 1e-6 && unconfirmed_regime_bias > 0) {
+            post_regime_weight = apply_side_block(post_regime_weight, 1.0, &mut regime_blocked);
+        }
 
         // Block new entries or position increases when the asset is in active cooldown
         let post_cooldown_weight = if in_cooldown {
@@ -1214,7 +1291,31 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
                     .get(&asset.id)
                     .copied()
                     .is_some_and(|d| d.is_finite() && dir_sign * d >= cfg.max_entry_ema24_atr_dev);
-            if ext_24h || ext_atr {
+            let ext_72h = cfg.max_entry_72h_extension_pct.is_finite()
+                && cfg.max_entry_72h_extension_pct > 0.0
+                && asset.mark_price.is_finite()
+                && asset.mark_price > 0.0
+                && ext_72h_by_asset.get(&asset.id).copied().is_some_and(
+                    |(min_low_72, max_high_72, range_pos)| {
+                        if max_high_72 <= min_low_72
+                            || !min_low_72.is_finite()
+                            || !max_high_72.is_finite()
+                            || min_low_72 <= 0.0
+                        {
+                            return false;
+                        }
+                        if capped_single < 0.0 {
+                            ((max_high_72 - asset.mark_price) / max_high_72)
+                                >= cfg.max_entry_72h_extension_pct
+                                && range_pos <= 0.35
+                        } else {
+                            ((asset.mark_price - min_low_72) / min_low_72)
+                                >= cfg.max_entry_72h_extension_pct
+                                && range_pos >= 0.65
+                        }
+                    },
+                );
+            if ext_24h || ext_atr || ext_72h {
                 if cur_w.abs() < 1e-4 {
                     if capped_single.abs() >= eff_min_delta {
                         overextended_blocked = true;
@@ -4116,5 +4217,275 @@ mod tests {
             sig4.rebalance_action, ACTION_CLOSE,
             "Held position with no remaining signal must close normally (never RANGE_BOTTOM_BLOCKED)"
         );
+    }
+
+    #[test]
+    fn test_v23_chop_counter_breadth_exit_unconfirmed_regime_and_72h_extension() {
+        // Item 1: Held directional SHORT inside RotationalChop with breadth >= 0.55 closes on bar 1
+        // even when profitable and signal_exit_confirm_bars = 2, while S3 is_chop_pair stays HOLD.
+        let mut a_dir_short = test_asset(1, 20_000_000.0);
+        a_dir_short.mark_price = 100.0;
+        let mut a_chop_short = test_asset(2, 20_000_000.0);
+        a_chop_short.mark_price = 100.0;
+        let mut a_dir_long = test_asset(3, 20_000_000.0);
+        a_dir_long.mark_price = 100.0;
+
+        let mut cfg = AllocatorConfig {
+            chop_exit_counter_breadth_directional: true,
+            chop_directional_short_exit_breadth: 0.55,
+            signal_exit_confirm_bars: 2,
+            ..Default::default()
+        };
+
+        let s1_support = HashMap::from([
+            (
+                1,
+                CarryMomentumMetrics {
+                    asset_id: 1,
+                    symbol: a_dir_short.symbol.clone(),
+                    annualized_vol: 0.50,
+                    market_beta: 1.0,
+                    s1_mom_score: -0.05,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.0, // suspended inside RotationalChop
+                    passes_quality: true,
+                },
+            ),
+            (
+                3,
+                CarryMomentumMetrics {
+                    asset_id: 3,
+                    symbol: a_dir_long.symbol.clone(),
+                    annualized_vol: 0.50,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.05,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        let s3_chop = HashMap::from([(
+            2,
+            EventReversionMetrics {
+                asset_id: 2,
+                symbol: a_chop_short.symbol.clone(),
+                s3_funding_zscore: 1.2,
+                s3_flush_atr_mult: 0.0,
+                w_s3_event_reversion: -0.08,
+                event_trigger: Some(TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
+                passes_quality: true,
+            },
+        )]);
+        let held = HashMap::from([
+            (
+                1,
+                HeldPositionContext {
+                    current_weight: -0.15,
+                    unrealized_pnl_pct: 0.015, // winning directional short
+                    entry_r0_pct: 0.04,
+                    opened_at_ms: 1_700_000_000_000,
+                    is_chop_pair: false,
+                },
+            ),
+            (
+                2,
+                HeldPositionContext {
+                    current_weight: -0.15,
+                    unrealized_pnl_pct: 0.005,
+                    entry_r0_pct: 0.026,
+                    opened_at_ms: 1_700_000_000_000,
+                    is_chop_pair: true,
+                },
+            ),
+            (
+                3,
+                HeldPositionContext {
+                    current_weight: 0.15,
+                    unrealized_pnl_pct: 0.015,
+                    entry_r0_pct: 0.04,
+                    opened_at_ms: 1_700_000_000_000,
+                    is_chop_pair: false,
+                },
+            ),
+        ]);
+        let chop_gate_high_br = RegimeGateState {
+            breadth_bull: 0.60, // >= 0.55 exits directional SHORT, keeps directional LONG
+            eligible_coin_count: 6,
+            regime_label: "ROTATIONAL_CHOP".to_string(),
+            regime: MarketRegime::RotationalChop,
+            block_new_shorts: false,
+            block_new_longs: false,
+            long_weight_mult: 1.0,
+            short_weight_mult: 1.0,
+            univ_er_12h: 0.25,
+        };
+        let mut confirm = HashMap::new();
+        let out_chop = allocate_multi_sleeve_weights_full(
+            &[a_dir_short.clone(), a_chop_short.clone(), a_dir_long.clone()],
+            &s1_support,
+            &HashMap::new(),
+            &s3_chop,
+            &held,
+            &[],
+            &chop_gate_high_br,
+            &cfg,
+            &HashMap::from([(1, 1000), (2, 1000), (3, 1000)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut confirm,
+        );
+        let d_short = out_chop.iter().find(|s| s.asset_id == 1).unwrap();
+        let c_short = out_chop.iter().find(|s| s.asset_id == 2).unwrap();
+        let d_long = out_chop.iter().find(|s| s.asset_id == 3).unwrap();
+        assert_eq!(d_short.rebalance_action, ACTION_CLOSE);
+        assert_eq!(d_short.target_weight, 0.0);
+        assert_eq!(
+            c_short.rebalance_action, ACTION_HOLD,
+            "S3 CHOP_CARRY_RV_PAIR short leg must NOT be closed by chop_counter_breadth_exit"
+        );
+        assert_eq!(
+            d_long.rebalance_action, ACTION_HOLD,
+            "Directional LONG must hold when breadth is high (0.60 > 0.45)"
+        );
+
+        // Item 1 symmetric: breadth <= 0.45 inside RotationalChop closes directional LONG immediately
+        let chop_gate_low_br = RegimeGateState {
+            breadth_bull: 0.40,
+            ..chop_gate_high_br
+        };
+        let out_chop_low = allocate_multi_sleeve_weights_full(
+            &[a_dir_long.clone()],
+            &s1_support,
+            &HashMap::new(),
+            &HashMap::new(),
+            &held,
+            &[],
+            &chop_gate_low_br,
+            &cfg,
+            &HashMap::from([(3, 2000)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut confirm,
+        );
+        assert_eq!(out_chop_low[0].rebalance_action, ACTION_CLOSE);
+        assert_eq!(out_chop_low[0].target_weight, 0.0);
+
+        // Item 2: unconfirmed_regime_bias = -1 blocks fresh SHORT & SHORT scale-in, preserves CLOSE
+        let s1_bear = HashMap::from([(
+            1,
+            CarryMomentumMetrics {
+                asset_id: 1,
+                symbol: a_dir_short.symbol.clone(),
+                annualized_vol: 0.50,
+                market_beta: 1.0,
+                s1_mom_score: -0.35,
+                s1_carry_score: 0.0,
+                w_s1_carry_mom: -0.10,
+                passes_quality: true,
+            },
+        )]);
+        let bear_gate = RegimeGateState {
+            breadth_bull: 0.14,
+            eligible_coin_count: 6,
+            regime_label: "BEAR_CONTRACTION".to_string(),
+            regime: MarketRegime::BearContraction,
+            block_new_shorts: false,
+            block_new_longs: true,
+            long_weight_mult: 0.0,
+            short_weight_mult: 1.0,
+            univ_er_12h: 0.50,
+        };
+        let mut confirm2 = HashMap::new();
+        let unconfirmed_out = allocate_multi_sleeve_weights_full(
+            &[a_dir_short.clone()],
+            &s1_bear,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &bear_gate,
+            &cfg,
+            &HashMap::from([(1, 1000)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            -1,
+            &mut confirm2,
+        );
+        assert_eq!(unconfirmed_out[0].target_weight, 0.0);
+        assert_eq!(unconfirmed_out[0].rebalance_action, ACTION_REGIME_BLOCKED);
+
+        // Once confirmed (unconfirmed_regime_bias = 0) & no 72h ext yet -> opens short normally
+        let confirmed_out = allocate_multi_sleeve_weights_full(
+            &[a_dir_short.clone()],
+            &s1_bear,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &bear_gate,
+            &cfg,
+            &HashMap::from([(1, 2000)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut confirm2,
+        );
+        assert!(confirmed_out[0].target_weight < 0.0);
+        assert_eq!(confirmed_out[0].rebalance_action, ACTION_OPEN_SHORT);
+
+        // Item 3: 72h crash exhaustion guard blocks flat short when 24h return is 0% (prev_day == mark)
+        // but mark is -15% below 72h high AND near range bottom (range_pos = 0.15 <= 0.35),
+        // while allowing shorts on mid-range bounce (range_pos = 0.50 > 0.35) and leaving held intact.
+        cfg.max_entry_24h_extension_pct = 0.07;
+        cfg.max_entry_72h_extension_pct = 0.12;
+        let mut crashed_flat = a_dir_short.clone();
+        crashed_flat.mark_price = 85.0;
+        crashed_flat.prev_day_price = 85.0; // 24h reset to 0%!
+        let mut crashed_mid = a_dir_long.clone();
+        crashed_mid.mark_price = 90.0;
+        crashed_mid.prev_day_price = 90.0;
+        let s1_both = HashMap::from([
+            (1, s1_bear[&1].clone()),
+            (
+                3,
+                CarryMomentumMetrics {
+                    asset_id: 3,
+                    ..s1_bear[&1].clone()
+                },
+            ),
+        ]);
+        let ext_72h = HashMap::from([
+            (1, (82.0, 100.0, 0.15)), // (100 - 85)/100 = 15% >= 12% and range_pos 0.15 <= 0.35 -> BLOCK
+            (3, (78.0, 102.5, 0.50)), // (102.5 - 90)/102.5 = 12.2% >= 12% but range_pos 0.50 > 0.35 -> ALLOW
+        ]);
+        let ext72_out = allocate_multi_sleeve_weights_full(
+            &[crashed_flat.clone(), crashed_mid],
+            &s1_both,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &bear_gate,
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &ext_72h,
+            &HashSet::new(),
+            0,
+            &mut confirm2,
+        );
+        let b_sig = ext72_out.iter().find(|s| s.asset_id == 1).unwrap();
+        let a_sig = ext72_out.iter().find(|s| s.asset_id == 3).unwrap();
+        assert_eq!(b_sig.target_weight, 0.0);
+        assert_eq!(b_sig.rebalance_action, ACTION_OVEREXTENDED_BLOCKED);
+        assert!(a_sig.target_weight < 0.0);
+        assert_eq!(a_sig.rebalance_action, ACTION_OPEN_SHORT);
     }
 }

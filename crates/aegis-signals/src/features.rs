@@ -29,6 +29,15 @@ pub struct ExitConfirmState {
     pub last_bar_ts_ms: i64,
 }
 
+/// Consecutive closed-bar confirmation state for macro Bull/Bear regime flips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegimeConfirmState {
+    /// `-1` = BearContraction, `0` = Neutral/Chop, `+1` = BullExpansion/BullCarry/BullTrend
+    pub directional_bias: i8,
+    pub consecutive_bars: u32,
+    pub last_bar_ts_ms: i64,
+}
+
 /// Stack-allocated causal 14-period RSI, 72-bar lookback range position, and bounce detector.
 #[inline]
 pub(crate) fn compute_rsi_and_range_from_parts(
@@ -388,6 +397,8 @@ pub struct BarCloseCache {
     pub(crate) exit_confirm_by_asset: HashMap<i64, ExitConfirmState>,
     #[serde(default)]
     pub in_rotational_chop: bool,
+    #[serde(default)]
+    pub regime_confirm: RegimeConfirmState,
 }
 
 impl BarCloseCache {
@@ -401,6 +412,7 @@ impl BarCloseCache {
         self.btc_close_by_ts.clear();
         self.exit_confirm_by_asset.clear();
         self.in_rotational_chop = false;
+        self.regime_confirm = RegimeConfirmState::default();
     }
 
     pub fn len(&self) -> usize {
@@ -413,6 +425,33 @@ impl BarCloseCache {
 
     pub fn exit_confirm_state(&self, asset_id: i64) -> Option<ExitConfirmState> {
         self.exit_confirm_by_asset.get(&asset_id).copied()
+    }
+
+    /// Updates closed-bar confirmation count for macro directional regime flips without
+    /// double-counting multiple live 3s ticks within the same bar timestamp.
+    pub fn update_regime_confirm(&mut self, bias: i8, latest_bar_ts_ms: i64) -> u32 {
+        if bias == 0 {
+            self.regime_confirm = RegimeConfirmState {
+                directional_bias: 0,
+                consecutive_bars: 0,
+                last_bar_ts_ms: latest_bar_ts_ms,
+            };
+            return 0;
+        }
+        if bias != self.regime_confirm.directional_bias {
+            self.regime_confirm = RegimeConfirmState {
+                directional_bias: bias,
+                consecutive_bars: 1,
+                last_bar_ts_ms: latest_bar_ts_ms,
+            };
+            return 1;
+        }
+        if latest_bar_ts_ms > self.regime_confirm.last_bar_ts_ms {
+            self.regime_confirm.consecutive_bars =
+                self.regime_confirm.consecutive_bars.saturating_add(1);
+            self.regime_confirm.last_bar_ts_ms = latest_bar_ts_ms;
+        }
+        self.regime_confirm.consecutive_bars
     }
 
     fn get_or_build_btc_map(&mut self, btc_bars: &[OhlcvBar]) -> (u64, &HashMap<i64, f64>) {
@@ -1003,6 +1042,16 @@ impl CycleFeatureCache {
             avg_eligible_funding,
             univ_er_12h,
         }
+    }
+
+    /// Returns the newest closed-bar timestamp observed across cached assets in this cycle.
+    pub fn latest_bar_ts_ms(&self) -> i64 {
+        self.per_asset
+            .values()
+            .map(|f| f.last_bar_ts_ms)
+            .filter(|&ts| ts > 0)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Computes initial [`RegimeGateState`] prior to running sleeves.
