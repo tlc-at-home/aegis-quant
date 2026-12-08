@@ -49,6 +49,8 @@ struct RawParsedAsset {
 fn finalize_asset_upsert_inputs(
     parsed: Vec<RawParsedAsset>,
     cfg: &ConfigMap,
+    prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
+    active_symbols: Option<&HashSet<String>>,
 ) -> Vec<AssetUpsertInput> {
     let is_testnet = is_testnet_configured(cfg);
     let (core_min_vol, event_min_vol, core_min_oi, event_min_oi) = if is_testnet {
@@ -73,15 +75,48 @@ fn finalize_asset_upsert_inputs(
                 .max(0.0),
         )
     };
+    let exit_mult = cfg
+        .get_f64("eligibility_exit_hysteresis_mult", 0.75)
+        .clamp(0.50, 1.00);
 
     let mut inputs = Vec::with_capacity(parsed.len());
     for p in parsed {
         let lot_step_size = 10_f64.powi(-(p.sz_decimals as i32)).max(1e-6);
         let tick_size = infer_tick_size(p.mark_price, p.sz_decimals);
-        let passes_core_liquidity =
-            p.day_volume_usdc >= core_min_vol && p.open_interest_usdc >= core_min_oi;
-        let passes_event_liquidity =
-            p.day_volume_usdc >= event_min_vol && p.open_interest_usdc >= event_min_oi;
+
+        let sym_key = normalize_hyperliquid_symbol(&p.coin)
+            .map(|(sym, _)| sym)
+            .unwrap_or_else(|_| format!("{}-USDC", p.coin.to_ascii_uppercase()));
+        let sym_upper = sym_key.to_ascii_uppercase();
+        let (was_core, was_event) = prev_eligibility
+            .and_then(|m| m.get(&sym_key).or_else(|| m.get(&sym_upper)))
+            .copied()
+            .unwrap_or((false, false));
+        let is_active =
+            active_symbols.is_some_and(|s| s.contains(&sym_key) || s.contains(&sym_upper));
+
+        let had_core = was_core || is_active;
+        let had_event = was_event || is_active;
+        let has_live_volume = p.day_volume_usdc > 0.0;
+
+        let passes_core_liquidity = if had_core {
+            has_live_volume
+                && p.day_volume_usdc >= core_min_vol * exit_mult
+                && p.open_interest_usdc >= core_min_oi * exit_mult
+        } else {
+            has_live_volume
+                && p.day_volume_usdc >= core_min_vol
+                && p.open_interest_usdc >= core_min_oi
+        };
+        let passes_event_liquidity = if had_event {
+            has_live_volume
+                && p.day_volume_usdc >= event_min_vol * exit_mult
+                && p.open_interest_usdc >= event_min_oi * exit_mult
+        } else {
+            has_live_volume
+                && p.day_volume_usdc >= event_min_vol
+                && p.open_interest_usdc >= event_min_oi
+        };
         let is_core = passes_core_liquidity;
         let is_event = is_core || passes_event_liquidity;
 
@@ -190,17 +225,11 @@ impl MarketWatcher {
 
         let expired_cooldowns = self.db.expire_finished_cooldowns().unwrap_or(0);
 
-        let (mut raw_inputs, live_connected) = match self.fetch_live_asset_inputs(&cfg) {
-            Some(list) if !list.is_empty() => (list, true),
-            _ => {
-                let existing = self.db.list_exchange_assets().unwrap_or_default();
-                if existing.is_empty() {
-                    (Self::build_offline_fallback_assets(), false)
-                } else {
-                    (Vec::new(), false)
-                }
-            }
-        };
+        let existing_assets = self.db.list_exchange_assets().unwrap_or_default();
+        let prev_eligibility: HashMap<String, (bool, bool)> = existing_assets
+            .iter()
+            .map(|a| (a.symbol.clone(), (a.is_core_eligible, a.is_event_eligible)))
+            .collect();
 
         let mut active_asset_ids: HashSet<i64> = HashSet::new();
         let mut active_symbols: HashSet<String> = HashSet::new();
@@ -212,6 +241,21 @@ impl MarketWatcher {
             active_asset_ids.insert(o.asset_id);
             active_symbols.insert(o.symbol);
         }
+
+        let (mut raw_inputs, live_connected) = match self.fetch_live_asset_inputs_with_prev(
+            &cfg,
+            Some(&prev_eligibility),
+            Some(&active_symbols),
+        ) {
+            Some(list) if !list.is_empty() => (list, true),
+            _ => {
+                if existing_assets.is_empty() {
+                    (Self::build_offline_fallback_assets(), false)
+                } else {
+                    (Vec::new(), false)
+                }
+            }
+        };
 
         // Preserve 1s priority surveillance on any currently held or working-order symbol even if
         // its live 24h volume/OI dips below Core/Event eligibility floors.
@@ -350,6 +394,18 @@ impl MarketWatcher {
     /// normalized [`AssetUpsertInput`] records, reducing REST `metaAndAssetCtxs` polling to 60s
     /// universe discovery whenever Market WS is connected and fresh (`R14-H4` Phase 2).
     pub fn fetch_live_asset_inputs(&self, cfg: &ConfigMap) -> Option<Vec<AssetUpsertInput>> {
+        self.fetch_live_asset_inputs_with_prev(cfg, None, None)
+    }
+
+    /// Parses live `metaAndAssetCtxs` or fresh Market WS cache (`allMids` + `activeAssetCtx`) with
+    /// optional prior eligibility state and active held/ordered symbols for Schmitt-trigger
+    /// exit hysteresis.
+    pub fn fetch_live_asset_inputs_with_prev(
+        &self,
+        cfg: &ConfigMap,
+        prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
+        active_symbols: Option<&HashSet<String>>,
+    ) -> Option<Vec<AssetUpsertInput>> {
         if !crate::engine::is_live_exchange_active(&self.db, cfg) {
             return None;
         }
@@ -380,6 +436,8 @@ impl MarketWatcher {
                 ws_mids.as_ref(),
                 ws_ctxs.as_ref(),
                 cfg,
+                prev_eligibility,
+                active_symbols,
             );
             if !inputs.is_empty() {
                 return Some(inputs);
@@ -393,6 +451,8 @@ impl MarketWatcher {
                     ws_mids.as_ref(),
                     ws_ctxs.as_ref(),
                     cfg,
+                    prev_eligibility,
+                    active_symbols,
                 );
                 if !inputs.is_empty() {
                     return Some(inputs);
@@ -417,7 +477,14 @@ impl MarketWatcher {
         } else {
             self.http.fetch_all_mids(cfg).unwrap_or_default()
         };
-        Self::parse_live_asset_inputs_with_ws_ctx(&meta_ctxs, &mids, ws_ctxs.as_ref(), cfg)
+        Self::parse_live_asset_inputs_with_ws_ctx(
+            &meta_ctxs,
+            &mids,
+            ws_ctxs.as_ref(),
+            cfg,
+            prev_eligibility,
+            active_symbols,
+        )
     }
 
     fn build_asset_inputs_from_ws_overlay(
@@ -425,6 +492,8 @@ impl MarketWatcher {
         ws_mids: Option<&HashMap<String, f64>>,
         ws_ctxs: Option<&HashMap<String, WsActiveAssetCtx>>,
         cfg: &ConfigMap,
+        prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
+        active_symbols: Option<&HashSet<String>>,
     ) -> Vec<AssetUpsertInput> {
         let mut parsed = Vec::with_capacity(existing.len());
         for asset in existing {
@@ -490,7 +559,7 @@ impl MarketWatcher {
                 prev_day_price,
             });
         }
-        finalize_asset_upsert_inputs(parsed, cfg)
+        finalize_asset_upsert_inputs(parsed, cfg, prev_eligibility, active_symbols)
     }
 
     /// Pure parser and 24h volume + open-interest liquidity gate for Hyperliquid `metaAndAssetCtxs` + `allMids`.
@@ -499,7 +568,7 @@ impl MarketWatcher {
         mids: &HashMap<String, f64>,
         cfg: &ConfigMap,
     ) -> Option<Vec<AssetUpsertInput>> {
-        Self::parse_live_asset_inputs_with_ws_ctx(meta_ctxs, mids, None, cfg)
+        Self::parse_live_asset_inputs_with_ws_ctx(meta_ctxs, mids, None, cfg, None, None)
     }
 
     fn parse_live_asset_inputs_with_ws_ctx(
@@ -507,6 +576,8 @@ impl MarketWatcher {
         mids: &HashMap<String, f64>,
         ws_ctxs: Option<&HashMap<String, WsActiveAssetCtx>>,
         cfg: &ConfigMap,
+        prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
+        active_symbols: Option<&HashSet<String>>,
     ) -> Option<Vec<AssetUpsertInput>> {
         let arr = meta_ctxs.as_array()?;
         if arr.len() < 2 {
@@ -620,7 +691,12 @@ impl MarketWatcher {
             return None;
         }
 
-        Some(finalize_asset_upsert_inputs(parsed, cfg))
+        Some(finalize_asset_upsert_inputs(
+            parsed,
+            cfg,
+            prev_eligibility,
+            active_symbols,
+        ))
     }
 
     /// Refreshes 1h and 4h OHLCV bars for up to `max_assets_per_tick` active, priority-watched,
@@ -1738,5 +1814,367 @@ mod tests {
                 .unwrap(),
             6
         );
+    }
+
+    #[test]
+    fn test_eligibility_schmitt_trigger_hysteresis_prevents_boundary_flicker() {
+        // Part 1: Pure Schmitt-trigger gating on Testnet ($50k entry floor, 0.75 mult -> $37.5k exit floor)
+        let mut cfg = ConfigMap::new();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert("testnet_core_min_day_volume_usdc", "50000.0");
+        cfg.insert("testnet_event_min_day_volume_usdc", "50000.0");
+        cfg.insert("testnet_core_min_open_interest_usdc", "50000.0");
+        cfg.insert("testnet_event_min_open_interest_usdc", "50000.0");
+        cfg.insert("eligibility_exit_hysteresis_mult", "0.75");
+
+        let payload = build_meta_and_ctxs(&[
+            // New asset at $49.8k (< $50k) -> must stay ineligible
+            ("NEWBNB", 600.0, 600.0, 0.0, 49_800.0, 100_000.0),
+            // Previously Core+Event eligible at $49.8k (>= $37.5k) -> stays eligible
+            ("BNB", 600.0, 600.0, 0.0, 49_800.0, 100_000.0),
+            // Previously eligible at exact $37.5k vol & OI exit floor -> stays eligible
+            ("EDGE", 10.0, 10.0, 0.0, 37_500.0, 37_500.0),
+            // Previously eligible dropping to $35k vol (< $37.5k) -> becomes ineligible
+            ("DROP", 10.0, 10.0, 0.0, 35_000.0, 100_000.0),
+            // Previously eligible dropping to $35k OI (< $37.5k) -> becomes ineligible
+            ("DROPOI", 10.0, 10.0, 0.0, 45_000.0, 35_000.0),
+            // Held asset (not in prev_eligibility, in active_symbols) at $40k (>= $37.5k) -> stays eligible
+            ("HELD", 20.0, 20.0, 0.0, 40_000.0, 40_000.0),
+            // Dead zero-volume asset that is BOTH previously eligible AND held -> MUST drop out
+            ("DEAD", 5.0, 5.0, 0.0, 0.0, 100_000.0),
+            // k-prefix canonical symbol previously eligible at $49.8k -> stays eligible
+            ("kPEPE", 0.01, 0.01, 0.0, 49_800.0, 100_000.0),
+        ]);
+
+        let mut prev_eligibility: HashMap<String, (bool, bool)> = HashMap::new();
+        prev_eligibility.insert("BNB-USDC".to_string(), (true, true));
+        prev_eligibility.insert("EDGE-USDC".to_string(), (true, true));
+        prev_eligibility.insert("DROP-USDC".to_string(), (true, true));
+        prev_eligibility.insert("DROPOI-USDC".to_string(), (true, true));
+        prev_eligibility.insert("DEAD-USDC".to_string(), (true, true));
+        prev_eligibility.insert("kPEPE-USDC".to_string(), (true, true));
+
+        let mut active_symbols: HashSet<String> = HashSet::new();
+        active_symbols.insert("HELD-USDC".to_string());
+        active_symbols.insert("DEAD-USDC".to_string());
+
+        let parsed = MarketWatcher::parse_live_asset_inputs_with_ws_ctx(
+            &payload,
+            &HashMap::new(),
+            None,
+            &cfg,
+            Some(&prev_eligibility),
+            Some(&active_symbols),
+        )
+        .expect("parsed testnet hysteresis inputs");
+        let by_coin: HashMap<&str, &AssetUpsertInput> = parsed
+            .iter()
+            .map(|a| (a.raw_symbol_or_coin.as_str(), a))
+            .collect();
+
+        assert!(!by_coin["NEWBNB"].is_core_eligible);
+        assert!(!by_coin["NEWBNB"].is_event_eligible);
+
+        assert!(by_coin["BNB"].is_core_eligible);
+        assert!(by_coin["BNB"].is_event_eligible);
+
+        assert!(by_coin["EDGE"].is_core_eligible);
+        assert!(by_coin["EDGE"].is_event_eligible);
+
+        assert!(!by_coin["DROP"].is_core_eligible);
+        assert!(!by_coin["DROP"].is_event_eligible);
+
+        assert!(!by_coin["DROPOI"].is_core_eligible);
+        assert!(!by_coin["DROPOI"].is_event_eligible);
+
+        assert!(by_coin["HELD"].is_core_eligible);
+        assert!(by_coin["HELD"].is_event_eligible);
+
+        assert!(!by_coin["DEAD"].is_core_eligible);
+        assert!(!by_coin["DEAD"].is_event_eligible);
+
+        assert!(by_coin["kPEPE"].is_core_eligible);
+        assert!(by_coin["kPEPE"].is_event_eligible);
+
+        // Part 2: Symmetric Event-only hysteresis on Mainnet ($2M/$250k Core, $500k/$100k Event -> $375k/$75k Event exit)
+        let mut mainnet_cfg = ConfigMap::new();
+        mainnet_cfg.insert("execution_mode", "LIVE");
+        mainnet_cfg.insert("eligibility_exit_hysteresis_mult", "0.75");
+        let mainnet_payload = build_meta_and_ctxs(&[
+            // Previously Event-only at $1.6M/$200k: must NOT enter Core (< $2M), stays Event
+            ("EVONLY", 10.0, 10.0, 0.0, 1_600_000.0, 200_000.0),
+            // Previously Event-only at $400k/$80k (>= $375k/$75k): stays Event
+            ("EVSTAY", 10.0, 10.0, 0.0, 400_000.0, 80_000.0),
+            // Previously Event-only at $350k/$80k (< $375k): drops out
+            ("EVDROP", 10.0, 10.0, 0.0, 350_000.0, 80_000.0),
+        ]);
+        let mut mainnet_prev = HashMap::new();
+        mainnet_prev.insert("EVONLY-USDC".to_string(), (false, true));
+        mainnet_prev.insert("EVSTAY-USDC".to_string(), (false, true));
+        mainnet_prev.insert("EVDROP-USDC".to_string(), (false, true));
+
+        let mainnet_parsed = MarketWatcher::parse_live_asset_inputs_with_ws_ctx(
+            &mainnet_payload,
+            &HashMap::new(),
+            None,
+            &mainnet_cfg,
+            Some(&mainnet_prev),
+            None,
+        )
+        .expect("parsed mainnet hysteresis inputs");
+        let m_by_coin: HashMap<&str, &AssetUpsertInput> = mainnet_parsed
+            .iter()
+            .map(|a| (a.raw_symbol_or_coin.as_str(), a))
+            .collect();
+        assert!(!m_by_coin["EVONLY"].is_core_eligible);
+        assert!(m_by_coin["EVONLY"].is_event_eligible);
+        assert!(!m_by_coin["EVSTAY"].is_core_eligible);
+        assert!(m_by_coin["EVSTAY"].is_event_eligible);
+        assert!(!m_by_coin["EVDROP"].is_core_eligible);
+        assert!(!m_by_coin["EVDROP"].is_event_eligible);
+
+        // Part 3: Multiplier clamping (0.10 -> 0.50; 1.50 -> 1.00) and zero-volume guard even with 0 floor
+        let mut clamp_low_cfg = cfg.clone();
+        clamp_low_cfg.insert("eligibility_exit_hysteresis_mult", "0.10");
+        let clamp_payload = build_meta_and_ctxs(&[
+            // Clamped to 0.50 -> $25k exit floor: $25k passes, $24k fails
+            ("BNB", 600.0, 600.0, 0.0, 25_000.0, 25_000.0),
+            ("DROP", 10.0, 10.0, 0.0, 24_000.0, 100_000.0),
+        ]);
+        let clamp_low = MarketWatcher::parse_live_asset_inputs_with_ws_ctx(
+            &clamp_payload,
+            &HashMap::new(),
+            None,
+            &clamp_low_cfg,
+            Some(&prev_eligibility),
+            None,
+        )
+        .expect("parsed clamped-low inputs");
+        let cl_map: HashMap<&str, &AssetUpsertInput> = clamp_low
+            .iter()
+            .map(|a| (a.raw_symbol_or_coin.as_str(), a))
+            .collect();
+        assert!(cl_map["BNB"].is_core_eligible);
+        assert!(!cl_map["DROP"].is_core_eligible);
+
+        let mut zero_floor_cfg = cfg.clone();
+        zero_floor_cfg.insert("testnet_core_min_day_volume_usdc", "0.0");
+        zero_floor_cfg.insert("testnet_event_min_day_volume_usdc", "0.0");
+        let dead_only = build_meta_and_ctxs(&[("DEAD", 5.0, 5.0, 0.0, 0.0, 100_000.0)]);
+        let dead_parsed = MarketWatcher::parse_live_asset_inputs_with_ws_ctx(
+            &dead_only,
+            &HashMap::new(),
+            None,
+            &zero_floor_cfg,
+            Some(&prev_eligibility),
+            Some(&active_symbols),
+        )
+        .expect("parsed dead zero-floor inputs");
+        assert!(!dead_parsed[0].is_core_eligible);
+        assert!(!dead_parsed[0].is_event_eligible);
+
+        // Part 4: WS overlay path applies identical Schmitt-trigger hysteresis
+        let make_existing = |coin: &str, was_core: bool, was_event: bool| ExchangeAsset {
+            id: 1,
+            symbol: format!("{coin}-USDC"),
+            coin: coin.to_string(),
+            asset_index: 1,
+            sz_decimals: 2,
+            tick_size: 0.01,
+            lot_step_size: 0.01,
+            max_leverage: 20.0,
+            mark_price: 100.0,
+            mid_price: 100.0,
+            oracle_price: 100.0,
+            funding_rate_hourly: 0.0,
+            day_volume_usdc: 55_000.0,
+            open_interest_usdc: 100_000.0,
+            prev_day_price: 100.0,
+            is_core_eligible: was_core,
+            is_event_eligible: was_event,
+            is_priority_watched: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let existing_ws = vec![
+            make_existing("BNB", true, true),
+            make_existing("NEWBNB", false, false),
+            make_existing("DROP", true, true),
+            make_existing("DEAD", true, true),
+        ];
+        let mut ws_ctxs = HashMap::new();
+        for (coin, vol) in [
+            ("BNB", 49_800.0),
+            ("NEWBNB", 49_800.0),
+            ("DROP", 35_000.0),
+            ("DEAD", 0.0),
+        ] {
+            ws_ctxs.insert(
+                coin.to_string(),
+                WsActiveAssetCtx {
+                    coin: coin.to_string(),
+                    mark_px: 100.0,
+                    oracle_px: 100.0,
+                    mid_px: 100.0,
+                    prev_day_px: 100.0,
+                    funding_rate_hourly: 0.0,
+                    open_interest: 1_000.0,
+                    day_ntl_vlm: vol,
+                },
+            );
+        }
+        let ws_out = MarketWatcher::build_asset_inputs_from_ws_overlay(
+            &existing_ws,
+            None,
+            Some(&ws_ctxs),
+            &cfg,
+            Some(&prev_eligibility),
+            Some(&active_symbols),
+        );
+        let ws_by_coin: HashMap<&str, &AssetUpsertInput> = ws_out
+            .iter()
+            .map(|a| (a.raw_symbol_or_coin.as_str(), a))
+            .collect();
+        assert!(ws_by_coin["BNB"].is_core_eligible);
+        assert!(!ws_by_coin["NEWBNB"].is_core_eligible);
+        assert!(!ws_by_coin["DROP"].is_core_eligible);
+        assert!(!ws_by_coin["DEAD"].is_core_eligible);
+        assert!(!ws_by_coin["DEAD"].is_event_eligible);
+    }
+
+    #[test]
+    fn test_run_3s_exchange_scan_applies_eligibility_hysteresis_from_db() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+
+        let shared_payload = Arc::new(Mutex::new(build_meta_and_ctxs(&[
+            ("BNB", 600.0, 600.0, 0.0, 55_000.0, 100_000.0),
+            ("NEWCOIN", 10.0, 10.0, 0.0, 49_800.0, 100_000.0),
+            ("HELD", 20.0, 20.0, 0.0, 49_800.0, 100_000.0),
+            ("DEAD", 5.0, 5.0, 0.0, 55_000.0, 100_000.0),
+        ])));
+        let server_payload = Arc::clone(&shared_payload);
+        let server = MockHttpServer::start_json(move |_, body| {
+            let req_type = body.get("type").and_then(Value::as_str).unwrap_or("");
+            if req_type == "metaAndAssetCtxs" {
+                (200, server_payload.lock().clone())
+            } else {
+                (200, json!([]))
+            }
+        });
+
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &server.base_url(), None)
+            .unwrap();
+        db.set_config_value("eligibility_exit_hysteresis_mult", "0.75", None)
+            .unwrap();
+
+        let watcher = MarketWatcher::new(db.clone(), HyperliquidHttpClient::new(2));
+
+        // Scan 1: BNB & DEAD qualify at $55k; NEWCOIN & HELD at $49.8k stay ineligible initially
+        let r1 = watcher.run_3s_exchange_scan().unwrap();
+        assert!(r1.live_exchange_connected);
+        let assets1: HashMap<String, ExchangeAsset> = db
+            .list_exchange_assets()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.symbol.clone(), a))
+            .collect();
+        assert!(assets1["BNB-USDC"].is_core_eligible);
+        assert!(!assets1["NEWCOIN-USDC"].is_core_eligible);
+        assert!(!assets1["HELD-USDC"].is_core_eligible);
+        assert!(assets1["DEAD-USDC"].is_core_eligible);
+
+        // Open held positions on HELD-USDC and DEAD-USDC so both are in active_symbols
+        db.sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+            asset_id: assets1["HELD-USDC"].id,
+            coin: "HELD",
+            side: OrderSide::Long,
+            entry_price: 20.0,
+            mark_price: 20.0,
+            quantity: 5.0,
+            committed_notional_usdc: 100.0,
+            unrealized_pnl_usdc: 0.0,
+            portfolio_weight: 0.05,
+            protective_stop_px: 18.0,
+            take_profit_px: 22.0,
+            funding_accrued_usdc: 0.0,
+            opened_at_ms: Some(now_ms() - 60_000),
+        })
+        .unwrap();
+        db.sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+            asset_id: assets1["DEAD-USDC"].id,
+            coin: "DEAD",
+            side: OrderSide::Long,
+            entry_price: 5.0,
+            mark_price: 5.0,
+            quantity: 10.0,
+            committed_notional_usdc: 50.0,
+            unrealized_pnl_usdc: 0.0,
+            portfolio_weight: 0.05,
+            protective_stop_px: 4.5,
+            take_profit_px: 5.5,
+            funding_accrued_usdc: 0.0,
+            opened_at_ms: Some(now_ms() - 60_000),
+        })
+        .unwrap();
+
+        // Scan 2: BNB dips to $49.8k -> stays eligible via prev_eligibility; NEWCOIN stays ineligible;
+        // HELD at $40k -> stays eligible via active_symbols; DEAD at $0.0 -> drops out even while held
+        *shared_payload.lock() = build_meta_and_ctxs(&[
+            ("BNB", 600.0, 600.0, 0.0, 49_800.0, 100_000.0),
+            ("NEWCOIN", 10.0, 10.0, 0.0, 49_800.0, 100_000.0),
+            ("HELD", 20.0, 20.0, 0.0, 40_000.0, 40_000.0),
+            ("DEAD", 5.0, 5.0, 0.0, 0.0, 100_000.0),
+        ]);
+        watcher.run_3s_exchange_scan().unwrap();
+        let assets2: HashMap<String, ExchangeAsset> = db
+            .list_exchange_assets()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.symbol.clone(), a))
+            .collect();
+        assert!(assets2["BNB-USDC"].is_core_eligible);
+        assert!(assets2["BNB-USDC"].is_event_eligible);
+        assert!(!assets2["NEWCOIN-USDC"].is_core_eligible);
+        assert!(assets2["HELD-USDC"].is_core_eligible);
+        assert!(assets2["HELD-USDC"].is_event_eligible);
+        assert!(!assets2["DEAD-USDC"].is_core_eligible);
+        assert!(!assets2["DEAD-USDC"].is_event_eligible);
+
+        // Scan 3: BNB drops to $35k (< $37.5k exit floor) -> becomes ineligible
+        *shared_payload.lock() = build_meta_and_ctxs(&[
+            ("BNB", 600.0, 600.0, 0.0, 35_000.0, 100_000.0),
+            ("NEWCOIN", 10.0, 10.0, 0.0, 49_800.0, 100_000.0),
+            ("HELD", 20.0, 20.0, 0.0, 40_000.0, 40_000.0),
+            ("DEAD", 5.0, 5.0, 0.0, 0.0, 100_000.0),
+        ]);
+        watcher.run_3s_exchange_scan().unwrap();
+        let assets3: HashMap<String, ExchangeAsset> = db
+            .list_exchange_assets()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.symbol.clone(), a))
+            .collect();
+        assert!(!assets3["BNB-USDC"].is_core_eligible);
+        assert!(!assets3["BNB-USDC"].is_event_eligible);
+
+        // Scan 4: BNB bounces back to $49.8k after dropping out -> requires full $50k to re-enter
+        *shared_payload.lock() = build_meta_and_ctxs(&[
+            ("BNB", 600.0, 600.0, 0.0, 49_800.0, 100_000.0),
+            ("NEWCOIN", 10.0, 10.0, 0.0, 49_800.0, 100_000.0),
+            ("HELD", 20.0, 20.0, 0.0, 40_000.0, 40_000.0),
+            ("DEAD", 5.0, 5.0, 0.0, 0.0, 100_000.0),
+        ]);
+        watcher.run_3s_exchange_scan().unwrap();
+        let assets4: HashMap<String, ExchangeAsset> = db
+            .list_exchange_assets()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.symbol.clone(), a))
+            .collect();
+        assert!(!assets4["BNB-USDC"].is_core_eligible);
+        assert!(!assets4["BNB-USDC"].is_event_eligible);
     }
 }

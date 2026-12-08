@@ -426,6 +426,51 @@ pub fn extract_open_coins_and_szi(ch_state: &Value) -> (HashSet<String>, HashMap
     (open_coins, open_szi_by_coin)
 }
 
+/// Extracts `(coin_upper, leverage)` for every open position (`|szi| > 1e-9`) in
+/// Hyperliquid `clearinghouseState.assetPositions` whose `leverage.type == "isolated"`.
+pub fn extract_isolated_open_positions(ch_state: &Value) -> Vec<(String, u32)> {
+    let mut isolated = Vec::new();
+    let Some(arr) = ch_state.get("assetPositions").and_then(Value::as_array) else {
+        return isolated;
+    };
+    for item in arr {
+        let pos = item.get("position").unwrap_or(item);
+        let raw_coin = pos.get("coin").and_then(Value::as_str).unwrap_or("").trim();
+        let szi = parse_hl_f64(pos.get("szi"));
+        if raw_coin.is_empty() || szi.abs() <= 1e-9 {
+            continue;
+        }
+        let lev_type = pos
+            .pointer("/leverage/type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if lev_type != "isolated" {
+            continue;
+        }
+        let Ok((_, coin)) = normalize_hyperliquid_symbol(raw_coin) else {
+            continue;
+        };
+        let coin_upper = coin.to_ascii_uppercase();
+        let raw_lev = parse_hl_f64(pos.pointer("/leverage/value"));
+        let lev = if raw_lev.is_finite() && raw_lev >= 1.0 {
+            raw_lev.round().clamp(1.0, u32::MAX as f64) as u32
+        } else {
+            let margin_used = parse_hl_f64(pos.get("marginUsed")).max(0.0);
+            let pos_val = parse_hl_f64(pos.get("positionValue")).abs();
+            if pos_val > 0.0 && margin_used > 1e-6 {
+                (pos_val / margin_used).round().clamp(1.0, 200.0) as u32
+            } else {
+                0
+            }
+        };
+        isolated.push((coin_upper, lev));
+    }
+    isolated.sort_by(|a, b| a.0.cmp(&b.0));
+    isolated
+}
+
 /// Returns `true` when Hyperliquid `clearinghouseState` contains at least one finite equity field.
 pub fn has_valid_perp_equity_payload(ch_state: &Value) -> bool {
     parse_hl_f64_opt(ch_state.pointer("/marginSummary/accountValue")).is_some()
@@ -1769,6 +1814,11 @@ mod tests {
         assert!((eth.margin_used_usdc - 12.5).abs() < 1e-6);
         assert_eq!(eth.leverage_type, "cross");
         assert!(eth.open);
+
+        assert_eq!(
+            extract_isolated_open_positions(&ch_state),
+            vec![("BTC".to_string(), 20)]
+        );
     }
 
     #[test]

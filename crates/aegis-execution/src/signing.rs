@@ -424,6 +424,30 @@ pub struct BatchModifyAction {
     pub modifies: Vec<ModifyWire>,
 }
 
+/// Hyperliquid L1 `updateLeverage` action with canonical MessagePack field order:
+/// `type` -> `asset` -> `isCross` -> `leverage`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateLeverageAction {
+    #[serde(rename = "type")]
+    pub action_type: String,
+    pub asset: u32,
+    #[serde(rename = "isCross")]
+    pub is_cross: bool,
+    pub leverage: u32,
+}
+
+impl UpdateLeverageAction {
+    /// Builds a canonical Hyperliquid L1 `updateLeverage` action payload.
+    pub fn new(asset: u32, is_cross: bool, leverage: u32) -> Self {
+        Self {
+            action_type: "updateLeverage".to_string(),
+            asset,
+            is_cross,
+            leverage,
+        }
+    }
+}
+
 /// Builds a Hyperliquid L1 limit `OrderWire` (`"Alo"`, `"Ioc"`, or `"Gtc"`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_limit_order_wire(
@@ -897,5 +921,99 @@ mod tests {
             let n_ok = state_retry.next_nonce_with_clock(Some(&db), 1_000, t0, true);
             assert!(n_ok > n4);
         }
+    }
+
+    #[test]
+    fn test_update_leverage_action_msgpack_order_and_eip712_signature() {
+        let action = UpdateLeverageAction::new(0, true, 10);
+        assert_eq!(action.action_type, "updateLeverage");
+        assert_eq!(action.asset, 0);
+        assert!(action.is_cross);
+        assert_eq!(action.leverage, 10);
+
+        // Exact Hyperliquid canonical Msgpack wire bytes:
+        // fixmap(4): "type" -> "updateLeverage", "asset" -> 0, "isCross" -> true, "leverage" -> 10
+        let encoded = rmp_serde::encode::to_vec_named(&action).unwrap();
+        let mut expected = Vec::new();
+        expected.push(0x84); // fixmap(4)
+        expected.push(0xa4);
+        expected.extend_from_slice(b"type");
+        expected.push(0xae); // fixstr(14)
+        expected.extend_from_slice(b"updateLeverage");
+        expected.push(0xa5);
+        expected.extend_from_slice(b"asset");
+        expected.push(0x00); // uint 0
+        expected.push(0xa7);
+        expected.extend_from_slice(b"isCross");
+        expected.push(0xc3); // bool true
+        expected.push(0xa8);
+        expected.extend_from_slice(b"leverage");
+        expected.push(0x0a); // uint 10
+        assert_eq!(
+            encoded, expected,
+            "UpdateLeverageAction Msgpack bytes must match exact Hyperliquid field order & types"
+        );
+
+        // Verify non-fixint asset (>= 128) and isolated (false) encoding
+        let iso_action = UpdateLeverageAction::new(150, false, 40);
+        let iso_encoded = rmp_serde::encode::to_vec_named(&iso_action).unwrap();
+        let mut iso_expected = Vec::new();
+        iso_expected.push(0x84);
+        iso_expected.push(0xa4);
+        iso_expected.extend_from_slice(b"type");
+        iso_expected.push(0xae);
+        iso_expected.extend_from_slice(b"updateLeverage");
+        iso_expected.push(0xa5);
+        iso_expected.extend_from_slice(b"asset");
+        iso_expected.push(0xcc); // uint8 prefix
+        iso_expected.push(150u8);
+        iso_expected.push(0xa7);
+        iso_expected.extend_from_slice(b"isCross");
+        iso_expected.push(0xc2); // bool false
+        iso_expected.push(0xa8);
+        iso_expected.extend_from_slice(b"leverage");
+        iso_expected.push(40u8); // positive fixint 40
+        assert_eq!(iso_encoded, iso_expected);
+
+        // Verify JSON representation
+        let json_val = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            json_val,
+            json!({
+                "type": "updateLeverage",
+                "asset": 0,
+                "isCross": true,
+                "leverage": 10
+            })
+        );
+
+        // Verify action_hash matches raw Msgpack || nonce_be || 0x00
+        let nonce = 1_700_000_000_000u64;
+        let action_hash = compute_l1_action_hash(&action, None, nonce, None).unwrap();
+        let mut raw_preimage = expected;
+        raw_preimage.extend_from_slice(&nonce.to_be_bytes());
+        raw_preimage.push(0x00);
+        let expected_hash: [u8; 32] = Keccak256::digest(&raw_preimage).into();
+        assert_eq!(action_hash, expected_hash);
+
+        // Verify deterministic EIP-712 signature on Testnet & Mainnet
+        let pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let sig_testnet_1 = sign_l1_action(pk, &action, None, nonce, None, false).unwrap();
+        let sig_testnet_2 = sign_l1_action(pk, &action, None, nonce, None, false).unwrap();
+        let sig_mainnet = sign_l1_action(pk, &action, None, nonce, None, true).unwrap();
+
+        assert_eq!(sig_testnet_1, sig_testnet_2);
+        assert_eq!(
+            sig_testnet_1["signer"].as_str().unwrap(),
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+        );
+        assert_eq!(
+            sig_testnet_1["connection_id"].as_str().unwrap(),
+            format!("0x{}", hex::encode(expected_hash))
+        );
+        assert_eq!(sig_testnet_1["connection_id"], sig_mainnet["connection_id"]);
+        assert_ne!(sig_testnet_1["r"], sig_mainnet["r"]);
+        let v = sig_testnet_1["v"].as_u64().unwrap();
+        assert!(v == 27 || v == 28);
     }
 }

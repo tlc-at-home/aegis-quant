@@ -18,14 +18,16 @@ pub use auxiliary::{
     MAX_VAULTS_TO_FETCH, USER_FEES_SYNC_INTERVAL_MS,
 };
 pub use equity::{
-    parse_spot_usdc_balance, parse_spot_usdc_details, ABSTRACTION_SYNC_MIN_INTERVAL_MS,
-    DEFAULT_MODE_ABSTRACTION_SYNC_MIN_INTERVAL_MS, EQUITY_CLIFF_DROP_PCT,
-    EQUITY_CLIFF_MIN_BASELINE_USDC, UNIFIED_SPOT_SYNC_MIN_INTERVAL_MS, VAULT_SYNC_MIN_INTERVAL_MS,
+    extract_isolated_open_positions, parse_spot_usdc_balance, parse_spot_usdc_details,
+    ABSTRACTION_SYNC_MIN_INTERVAL_MS, DEFAULT_MODE_ABSTRACTION_SYNC_MIN_INTERVAL_MS,
+    EQUITY_CLIFF_DROP_PCT, EQUITY_CLIFF_MIN_BASELINE_USDC, UNIFIED_SPOT_SYNC_MIN_INTERVAL_MS,
+    VAULT_SYNC_MIN_INTERVAL_MS,
 };
 pub use orders::{find_orphan_orders_to_cancel, find_orphan_orders_to_cancel_with_metadata};
 
 use crate::http_client::{
-    is_testnet_configured, HyperliquidHttpClient, OpenOrdersSnapshot, RequestOptions,
+    is_testnet_configured, CrossMarginCheckOutcome, HyperliquidHttpClient, OpenOrdersSnapshot,
+    RequestOptions,
 };
 use crate::lock_guard::acquire_execution_lock;
 use crate::ws_client::WsStateCache;
@@ -39,6 +41,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use equity::{
@@ -59,9 +62,12 @@ use positions::{
 
 const RECONCILE_WARN_DEDUP_WINDOW_MS: i64 = 60_000;
 const RECONCILE_INFO_HEARTBEAT_INTERVAL_MS: i64 = 60_000;
+const ISOLATED_POS_ALERT_DEDUP_WINDOW_MS: i64 = 300_000;
+const STARTUP_CROSS_MARGIN_SWEEP_LIMIT: usize = 20;
 
 type ReconcileWarnDedupMap = HashMap<(String, String), (i64, u32)>;
 type ReconcileInfoHeartbeatMap = HashMap<(String, String), (i64, usize, String)>;
+type IsolatedPosAlertDedupMap = HashMap<(String, String, String), (i64, u32)>;
 
 /// Structured report produced by [`CutoverReconciler::run_cutover_reconciliation`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -91,6 +97,8 @@ pub struct CutoverReconciler {
     ws_cache: Option<Arc<WsStateCache>>,
     warn_dedup: Arc<Mutex<ReconcileWarnDedupMap>>,
     info_heartbeat: Arc<Mutex<ReconcileInfoHeartbeatMap>>,
+    isolated_pos_alert_dedup: Arc<Mutex<IsolatedPosAlertDedupMap>>,
+    startup_cross_margin_swept: Arc<AtomicBool>,
 }
 
 impl CutoverReconciler {
@@ -103,6 +111,8 @@ impl CutoverReconciler {
             ws_cache: None,
             warn_dedup: Arc::new(Mutex::new(HashMap::new())),
             info_heartbeat: Arc::new(Mutex::new(HashMap::new())),
+            isolated_pos_alert_dedup: Arc::new(Mutex::new(HashMap::new())),
+            startup_cross_margin_swept: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -218,6 +228,55 @@ impl CutoverReconciler {
             );
         }
         should_log
+    }
+
+    /// Evaluates whether an `ISOLATED_MARGIN_OPEN_POSITION` `ERROR` telemetry alert should be emitted
+    /// for `(db_name, wallet, coin_upper)` at `ts_ms`, suppressing repeats within 5 minutes.
+    fn evaluate_isolated_alert_dedup(
+        &self,
+        cache_key: &(String, String),
+        coin_upper: &str,
+        ts_ms: i64,
+    ) -> Option<u32> {
+        let key = (
+            cache_key.0.clone(),
+            cache_key.1.clone(),
+            coin_upper.to_string(),
+        );
+        let mut guard = self.isolated_pos_alert_dedup.lock();
+        if !guard.contains_key(&key) && guard.len() >= 256 {
+            guard.clear();
+        }
+        match guard.get_mut(&key) {
+            Some((last_logged_ms, suppressed_repeats)) => {
+                if ts_ms.saturating_sub(*last_logged_ms) >= ISOLATED_POS_ALERT_DEDUP_WINDOW_MS {
+                    let prior_suppressed = *suppressed_repeats;
+                    *last_logged_ms = ts_ms;
+                    *suppressed_repeats = 0;
+                    Some(prior_suppressed)
+                } else {
+                    *suppressed_repeats = suppressed_repeats.saturating_add(1);
+                    None
+                }
+            }
+            None => {
+                guard.insert(key, (ts_ms, 0));
+                Some(0)
+            }
+        }
+    }
+
+    fn clear_resolved_isolated_alert_dedup(
+        &self,
+        cache_key: &(String, String),
+        active_isolated_coins: &HashSet<String>,
+    ) {
+        let mut guard = self.isolated_pos_alert_dedup.lock();
+        guard.retain(|(db_name, wallet, coin), _| {
+            !(db_name == &cache_key.0
+                && wallet == &cache_key.1
+                && !active_isolated_coins.contains(coin))
+        });
     }
 
     fn run_reconciliation_internal(
@@ -400,6 +459,44 @@ impl CutoverReconciler {
         };
 
         let (open_coins, open_szi_by_coin) = extract_open_coins_and_szi(&ch_state);
+        let isolated_open_positions = extract_isolated_open_positions(&ch_state);
+        let isolated_coins_set: HashSet<String> = isolated_open_positions
+            .iter()
+            .map(|(coin, _)| coin.clone())
+            .collect();
+        self.clear_resolved_isolated_alert_dedup(&cache_key, &isolated_coins_set);
+        for (iso_coin, iso_lev) in &isolated_open_positions {
+            if let Some(asset) = assets_by_symbol.get(iso_coin) {
+                self.http.invalidate_cross_margin_cache(asset.asset_index);
+            }
+            let detail = format!(
+                "ISOLATED_MARGIN_OPEN_POSITION: {iso_coin} has an open position in isolated {iso_lev}x margin (Hyperliquid forbids switching margin mode until flat)"
+            );
+            report.details.push(detail.clone());
+            if let Some(suppressed_repeats) =
+                self.evaluate_isolated_alert_dedup(&cache_key, iso_coin, snapshot_ts_ms)
+            {
+                tracing::error!(
+                    coin = %iso_coin,
+                    leverage = iso_lev,
+                    suppressed_repeats,
+                    "{detail}"
+                );
+                let mut payload = json!({
+                    "event": "ISOLATED_MARGIN_OPEN_POSITION",
+                    "coin": iso_coin,
+                    "leverage": iso_lev,
+                });
+                if suppressed_repeats > 0 {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("suppressed_repeats".to_string(), json!(suppressed_repeats));
+                    }
+                }
+                let _ =
+                    self.db
+                        .log_telemetry("ERROR", "execution.reconcile", &detail, Some(payload));
+            }
+        }
         let equity_eval = evaluate_equity_snapshot_unlocked(
             &self.http,
             self.db.db_name(),
@@ -715,6 +812,11 @@ impl CutoverReconciler {
         };
 
         // Phase 4: Unlocked batched TP/SL synchronization
+        for (iso_coin, _) in &isolated_open_positions {
+            if let Some(asset) = assets_by_symbol.get(iso_coin) {
+                self.http.invalidate_cross_margin_cache(asset.asset_index);
+            }
+        }
         sync_tpsl_unlocked(
             &self.http,
             &self.db,
@@ -722,6 +824,136 @@ impl CutoverReconciler {
             open_orders_fetch_ok.then_some(&remaining_open_orders_snap),
             &post_cfg,
         );
+
+        // Startup / once-per-boot cross-margin sweep: proactively repair up to 20 flat core-eligible
+        // assets from isolated -> cross on explicit cutover (`force_ledger_replay == true`) or once
+        // on the first reachable `sync_db_with_hyperliquid()` pass after daemon boot.
+        if crate::engine::is_live_exchange_active(&self.db, &post_cfg)
+            && !private_key.trim().is_empty()
+            && post_cfg.get_bool("enforce_cross_margin_before_entry", true)
+            && (force_ledger_replay || !self.startup_cross_margin_swept.load(Ordering::Acquire))
+        {
+            let mut flat_core_assets: Vec<ExchangeAsset> = assets_by_id
+                .values()
+                .filter(|a| {
+                    a.is_core_eligible && !open_coins.contains(&a.coin.to_ascii_uppercase())
+                })
+                .cloned()
+                .collect();
+            let should_sweep = !flat_core_assets.is_empty()
+                && if force_ledger_replay {
+                    self.startup_cross_margin_swept
+                        .store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    self.startup_cross_margin_swept
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                };
+            if should_sweep {
+                flat_core_assets.sort_by(|a, b| {
+                    b.day_volume_usdc
+                        .total_cmp(&a.day_volume_usdc)
+                        .then_with(|| a.asset_index.cmp(&b.asset_index))
+                });
+                flat_core_assets.truncate(STARTUP_CROSS_MARGIN_SWEEP_LIMIT);
+
+                for asset in flat_core_assets {
+                    match self.http.ensure_asset_cross_margin(
+                        &asset,
+                        &wallet,
+                        &private_key,
+                        Some(&self.db),
+                        &post_cfg,
+                    ) {
+                        Ok(CrossMarginCheckOutcome::SwitchedFromIsolated { from, to }) => {
+                            let detail = format!(
+                                "Startup cross-margin repair: switched {} from isolated {}x to cross {}x via updateLeverage",
+                                asset.symbol, from, to
+                            );
+                            tracing::info!(
+                                symbol = %asset.symbol,
+                                asset_index = asset.asset_index,
+                                from_leverage = from,
+                                to_leverage = to,
+                                "{detail}"
+                            );
+                            report.details.push(detail.clone());
+                            let _ = self.db.log_telemetry(
+                                "WARN",
+                                "execution.reconcile",
+                                &detail,
+                                Some(json!({
+                                    "event": "STARTUP_CROSS_MARGIN_REPAIRED",
+                                    "symbol": asset.symbol,
+                                    "coin": asset.coin,
+                                    "asset_index": asset.asset_index,
+                                    "from_mode": "isolated",
+                                    "from_leverage": from,
+                                    "to_mode": "cross",
+                                    "to_leverage": to,
+                                })),
+                            );
+                        }
+                        Ok(CrossMarginCheckOutcome::EnforcedFallback(to)) => {
+                            let detail = format!(
+                                "Startup cross-margin repair: enforced cross {}x on {} via fallback updateLeverage",
+                                to, asset.symbol
+                            );
+                            tracing::info!(
+                                symbol = %asset.symbol,
+                                asset_index = asset.asset_index,
+                                to_leverage = to,
+                                "{detail}"
+                            );
+                            report.details.push(detail.clone());
+                            let _ = self.db.log_telemetry(
+                                "INFO",
+                                "execution.reconcile",
+                                &detail,
+                                Some(json!({
+                                    "event": "STARTUP_CROSS_MARGIN_REPAIRED",
+                                    "symbol": asset.symbol,
+                                    "coin": asset.coin,
+                                    "asset_index": asset.asset_index,
+                                    "to_mode": "cross",
+                                    "to_leverage": to,
+                                })),
+                            );
+                        }
+                        Ok(
+                            CrossMarginCheckOutcome::CachedCross(_)
+                            | CrossMarginCheckOutcome::AlreadyCross(_),
+                        ) => {}
+                        Err(e) => {
+                            let detail = format!(
+                                "Startup cross-margin check failed on {}: {e}",
+                                asset.symbol
+                            );
+                            tracing::warn!(
+                                symbol = %asset.symbol,
+                                asset_index = asset.asset_index,
+                                error = %e,
+                                "{detail}"
+                            );
+                            report.details.push(detail.clone());
+                            let _ = self.db.log_telemetry(
+                                "WARN",
+                                "execution.reconcile",
+                                &detail,
+                                Some(json!({
+                                    "event": "STARTUP_CROSS_MARGIN_CHECK_FAILED",
+                                    "symbol": asset.symbol,
+                                    "coin": asset.coin,
+                                    "asset_index": asset.asset_index,
+                                    "error": e.to_string(),
+                                })),
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         if self.evaluate_info_heartbeat(&cache_key, snapshot_ts_ms, &report, force_ledger_replay) {
             let _ = self.db.log_telemetry(
@@ -870,7 +1102,6 @@ impl CutoverReconciler {
 mod tests {
     use super::*;
     use aegis_test_support::mock_http::{MockHttpResponse, MockHttpServer};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn test_reconcile_warn_dedup_and_info_heartbeat_state_machine() {
@@ -1060,5 +1291,398 @@ mod tests {
             .filter(|r| r.level == "INFO" && r.component == "execution.reconcile")
             .collect();
         assert_eq!(info_rows_after_cutover.len(), 2);
+    }
+
+    #[test]
+    fn test_startup_reconcile_repairs_flat_isolated_asset_and_alerts_on_open_isolated() {
+        use aegis_db::AssetUpsertInput;
+
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+
+        let seed_asset = |coin: &str, idx: u32, max_lev: f64, px: f64, vol: f64, core: bool| {
+            let id = db
+                .upsert_exchange_asset(&AssetUpsertInput {
+                    raw_symbol_or_coin: coin.to_string(),
+                    asset_index: idx,
+                    sz_decimals: 2,
+                    tick_size: 0.01,
+                    lot_step_size: 0.01,
+                    max_leverage: max_lev,
+                    mark_price: px,
+                    mid_price: px,
+                    oracle_price: px,
+                    funding_rate_hourly: 0.0,
+                    day_volume_usdc: vol,
+                    open_interest_usdc: vol * 0.5,
+                    prev_day_price: px,
+                    is_core_eligible: core,
+                    is_event_eligible: core,
+                    is_priority_watched: false,
+                })
+                .unwrap();
+            db.get_asset_by_id(id).unwrap().unwrap()
+        };
+
+        let _btc = seed_asset("BTC", 0, 40.0, 90_000.0, 500_000.0, true);
+        let eth = seed_asset("ETH", 1, 25.0, 3_000.0, 400_000.0, true);
+        let _sol = seed_asset("SOL", 3, 20.0, 180.0, 200_000.0, true);
+        let _doge = seed_asset("DOGE", 4, 10.0, 0.20, 900_000.0, false);
+
+        let aa_queried: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let update_lev_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let eth_prewarm_cross = Arc::new(AtomicBool::new(true));
+
+        let aa_srv = Arc::clone(&aa_queried);
+        let upd_srv = Arc::clone(&update_lev_calls);
+        let eth_prewarm_srv = Arc::clone(&eth_prewarm_cross);
+
+        let server = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let action = req.json_body.get("action").cloned().unwrap_or(Value::Null);
+                if action.get("type").and_then(Value::as_str) == Some("updateLeverage") {
+                    upd_srv.lock().push(action);
+                    return MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": { "type": "default" }
+                    }));
+                }
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "order", "data": { "statuses": [{ "waitingForTrigger": { "oid": 9001u64 } }] } }
+                }));
+            }
+
+            let typ = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match typ {
+                "clearinghouseState" => MockHttpResponse::ok_json(&json!({
+                    "marginSummary": { "accountValue": "2000.0", "totalMarginUsed": "60.0" },
+                    "withdrawable": "1940.0",
+                    "assetPositions": [{
+                        "type": "oneWay",
+                        "position": {
+                            "coin": "ETH",
+                            "szi": "0.5",
+                            "entryPx": "3000.0",
+                            "positionValue": "1500.0",
+                            "marginUsed": "60.0",
+                            "leverage": { "type": "isolated", "value": 25 }
+                        }
+                    }]
+                })),
+                "userAbstraction" => MockHttpResponse::ok_json(&json!("default")),
+                "spotClearinghouseState" => MockHttpResponse::ok_json(&json!({ "balances": [] })),
+                "frontendOpenOrders" | "openOrders" => MockHttpResponse::ok_json(&json!([])),
+                "userFillsByTime" => MockHttpResponse::ok_json(&json!([])),
+                "activeAssetData" => {
+                    let coin = req
+                        .json_body
+                        .get("coin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    aa_srv.lock().push(coin.clone());
+                    match coin.as_str() {
+                        "BTC" => MockHttpResponse::ok_json(&json!({
+                            "coin": "BTC",
+                            "leverage": { "type": "isolated", "value": 40 }
+                        })),
+                        "ETH" => {
+                            if eth_prewarm_srv.load(Ordering::SeqCst) {
+                                MockHttpResponse::ok_json(&json!({
+                                    "coin": "ETH",
+                                    "leverage": { "type": "cross", "value": 20 }
+                                }))
+                            } else {
+                                MockHttpResponse::ok_json(&json!({
+                                    "coin": "ETH",
+                                    "leverage": { "type": "isolated", "value": 25 }
+                                }))
+                            }
+                        }
+                        _ => MockHttpResponse::ok_json(&json!({
+                            "coin": coin,
+                            "leverage": { "type": "cross", "value": 20 }
+                        })),
+                    }
+                }
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        let wallet = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23";
+        let pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &server.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value("wallet_address", wallet, None).unwrap();
+        db.set_config_value("private_key", pk, None).unwrap();
+        db.set_config_value("enforce_cross_margin_before_entry", "true", None)
+            .unwrap();
+        db.set_config_value("target_cross_leverage", "10", None)
+            .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let cfg = db.load_config_or_default();
+
+        // Pre-warm ETH in the cross-margin cache to prove reconcile invalidates it when ETH is isolated
+        let prewarm = http
+            .ensure_asset_cross_margin(&eth, wallet, pk, Some(&db), &cfg)
+            .unwrap();
+        assert_eq!(prewarm, CrossMarginCheckOutcome::AlreadyCross(20));
+        eth_prewarm_cross.store(false, Ordering::SeqCst);
+        aa_queried.lock().clear();
+
+        let reconciler = CutoverReconciler::new(db.clone(), http.clone());
+
+        // 1. Startup cutover sweeps flat core-eligible assets (BTC, SOL) sorted by day_volume DESC,
+        //    repairs BTC isolated 40x -> cross 10x, skips open ETH & non-core DOGE, and alerts on open isolated ETH.
+        let rep = reconciler.run_cutover_reconciliation(false).unwrap();
+        assert!(rep.exchange_reachable);
+        assert_eq!(
+            *aa_queried.lock(),
+            vec!["BTC".to_string(), "SOL".to_string()]
+        );
+        assert_eq!(
+            *update_lev_calls.lock(),
+            vec![json!({
+                "type": "updateLeverage",
+                "asset": 0,
+                "isCross": true,
+                "leverage": 10
+            })]
+        );
+        assert!(rep.details.iter().any(|d| d.contains("BTC-USDC")
+            && d.contains("isolated 40x")
+            && d.contains("cross 10x")));
+        assert!(rep
+            .details
+            .iter()
+            .any(|d| d.contains("ISOLATED_MARGIN_OPEN_POSITION") && d.contains("ETH")));
+
+        let telemetry = db.list_recent_telemetry(50).unwrap();
+        let iso_err_rows: Vec<_> = telemetry
+            .iter()
+            .filter(|r| {
+                r.level == "ERROR"
+                    && r.component == "execution.reconcile"
+                    && r.message.contains("ISOLATED_MARGIN_OPEN_POSITION")
+            })
+            .collect();
+        assert_eq!(iso_err_rows.len(), 1);
+        let repair_rows: Vec<_> = telemetry
+            .iter()
+            .filter(|r| {
+                r.component == "execution.reconcile"
+                    && r.message.contains("Startup cross-margin repair")
+                    && r.message.contains("BTC-USDC")
+            })
+            .collect();
+        assert_eq!(repair_rows.len(), 1);
+
+        // Verify ETH cache entry was invalidated: querying ETH again hits activeAssetData instead of CachedCross
+        aa_queried.lock().clear();
+        let _ = http.fetch_active_asset_data(wallet, "ETH", &cfg).unwrap();
+        aa_queried.lock().clear();
+        // Calling ensure_asset_cross_margin on ETH now must NOT return CachedCross(20)
+        let eth_after = http
+            .ensure_asset_cross_margin(&eth, wallet, pk, Some(&db), &cfg)
+            .unwrap();
+        assert_eq!(
+            eth_after,
+            CrossMarginCheckOutcome::SwitchedFromIsolated { from: 25, to: 10 }
+        );
+        assert_eq!(*aa_queried.lock(), vec!["ETH".to_string()]);
+
+        // 2. Immediate steady-state sync deduplicates ISOLATED_MARGIN_OPEN_POSITION ERROR telemetry
+        //    and does NOT run the startup flat-asset sweep.
+        aa_queried.lock().clear();
+        update_lev_calls.lock().clear();
+        let _sync_rep = reconciler.sync_db_with_hyperliquid().unwrap();
+        assert!(aa_queried.lock().is_empty());
+        assert!(update_lev_calls.lock().is_empty());
+        let iso_err_after_sync: Vec<_> = db
+            .list_recent_telemetry(50)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.level == "ERROR"
+                    && r.component == "execution.reconcile"
+                    && r.message.contains("ISOLATED_MARGIN_OPEN_POSITION")
+            })
+            .collect();
+        assert_eq!(
+            iso_err_after_sync.len(),
+            1,
+            "duplicate ISOLATED_MARGIN_OPEN_POSITION ERROR telemetry must be suppressed within dedup window"
+        );
+
+        // 3. Startup sweep caps at STARTUP_CROSS_MARGIN_SWEEP_LIMIT (20) flat core assets sorted by day_volume DESC
+        for i in 10u32..32u32 {
+            let vol = 1_000_000.0 + (i as f64) * 10_000.0;
+            let _ = seed_asset(&format!("TKN{i}"), i, 10.0, 5.0, vol, true);
+        }
+        // Invalidate BTC & SOL caches so all flat core assets are eligible to be queried on cutover
+        http.invalidate_cross_margin_cache(0);
+        http.invalidate_cross_margin_cache(3);
+        aa_queried.lock().clear();
+        let _rep_capped = reconciler.run_cutover_reconciliation(false).unwrap();
+        let queried = aa_queried.lock().clone();
+        assert_eq!(queried.len(), STARTUP_CROSS_MARGIN_SWEEP_LIMIT);
+        assert_eq!(queried.first().map(String::as_str), Some("TKN31"));
+        assert_eq!(queried.last().map(String::as_str), Some("TKN12"));
+        assert!(!queried.contains(&"TKN11".to_string()));
+        assert!(!queried.contains(&"TKN10".to_string()));
+    }
+
+    #[test]
+    fn test_first_sync_runs_once_per_boot_cross_margin_sweep_and_skips_second_sync() {
+        use aegis_db::AssetUpsertInput;
+
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+
+        let _ = db
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "BTC".to_string(),
+                asset_index: 0,
+                sz_decimals: 4,
+                tick_size: 0.5,
+                lot_step_size: 0.0001,
+                max_leverage: 40.0,
+                mark_price: 90_000.0,
+                mid_price: 90_000.0,
+                oracle_price: 90_000.0,
+                funding_rate_hourly: 0.0,
+                day_volume_usdc: 500_000.0,
+                open_interest_usdc: 250_000.0,
+                prev_day_price: 90_000.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: false,
+            })
+            .unwrap();
+
+        let fail_ch = Arc::new(AtomicBool::new(true));
+        let aa_queried: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let update_lev_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let fail_ch_srv = Arc::clone(&fail_ch);
+        let aa_srv = Arc::clone(&aa_queried);
+        let upd_srv = Arc::clone(&update_lev_calls);
+
+        let server = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let action = req.json_body.get("action").cloned().unwrap_or(Value::Null);
+                if action.get("type").and_then(Value::as_str) == Some("updateLeverage") {
+                    upd_srv.lock().push(action);
+                }
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "default" }
+                }));
+            }
+            let typ = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match typ {
+                "clearinghouseState" => {
+                    if fail_ch_srv.load(Ordering::SeqCst) {
+                        MockHttpResponse::json(503, &json!({ "error": "boot_transient" }))
+                    } else {
+                        MockHttpResponse::ok_json(&json!({
+                            "marginSummary": { "accountValue": "2000.0", "totalMarginUsed": "0.0" },
+                            "withdrawable": "2000.0",
+                            "assetPositions": []
+                        }))
+                    }
+                }
+                "userAbstraction" => MockHttpResponse::ok_json(&json!("default")),
+                "spotClearinghouseState" => MockHttpResponse::ok_json(&json!({ "balances": [] })),
+                "frontendOpenOrders" | "openOrders" | "userFillsByTime" => {
+                    MockHttpResponse::ok_json(&json!([]))
+                }
+                "activeAssetData" => {
+                    let coin = req
+                        .json_body
+                        .get("coin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    aa_srv.lock().push(coin.clone());
+                    MockHttpResponse::ok_json(&json!({
+                        "coin": coin,
+                        "leverage": { "type": "isolated", "value": 40 }
+                    }))
+                }
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        let wallet = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23";
+        let pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &server.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value("wallet_address", wallet, None).unwrap();
+        db.set_config_value("private_key", pk, None).unwrap();
+        db.set_config_value("enforce_cross_margin_before_entry", "true", None)
+            .unwrap();
+        db.set_config_value("target_cross_leverage", "10", None)
+            .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let reconciler = CutoverReconciler::new(db.clone(), http.clone());
+
+        // 1. Unreachable first sync must NOT trip startup_cross_margin_swept
+        let unreach = reconciler.sync_db_with_hyperliquid().unwrap();
+        assert!(!unreach.exchange_reachable);
+        assert!(!reconciler
+            .startup_cross_margin_swept
+            .load(Ordering::Acquire));
+        assert!(aa_queried.lock().is_empty());
+
+        // 2. First reachable sync_db_with_hyperliquid() (force_ledger_replay == false) sweeps once
+        //    and switches flat isolated BTC 40x -> cross 10x.
+        fail_ch.store(false, Ordering::SeqCst);
+        let sync1 = reconciler.sync_db_with_hyperliquid().unwrap();
+        assert!(sync1.exchange_reachable);
+        assert!(reconciler
+            .startup_cross_margin_swept
+            .load(Ordering::Acquire));
+        assert_eq!(*aa_queried.lock(), vec!["BTC".to_string()]);
+        assert_eq!(
+            *update_lev_calls.lock(),
+            vec![json!({
+                "type": "updateLeverage",
+                "asset": 0,
+                "isCross": true,
+                "leverage": 10
+            })]
+        );
+        assert!(sync1.details.iter().any(|d| d.contains("BTC-USDC")
+            && d.contains("isolated 40x")
+            && d.contains("cross 10x")));
+
+        // 3. Subsequent 15s sync_db_with_hyperliquid() skips sweep even if cache is invalidated
+        http.invalidate_cross_margin_cache(0);
+        aa_queried.lock().clear();
+        update_lev_calls.lock().clear();
+        let sync2 = reconciler.sync_db_with_hyperliquid().unwrap();
+        assert!(sync2.exchange_reachable);
+        assert!(aa_queried.lock().is_empty());
+        assert!(update_lev_calls.lock().is_empty());
     }
 }

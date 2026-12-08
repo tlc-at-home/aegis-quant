@@ -480,6 +480,9 @@ pub fn default_v2_system_config_seeds(
         ("testnet_event_min_day_volume_usdc", "50000.0", "float", "Minimum 24h USDC volume on Testnet ($50k) for Event S3 eligibility"),
         ("testnet_core_min_open_interest_usdc", "50000.0", "float", "Minimum open interest on Testnet ($50k) for Core S1/S2 eligibility"),
         ("testnet_event_min_open_interest_usdc", "50000.0", "float", "Minimum open interest on Testnet ($50k) for Event S3 eligibility"),
+        ("eligibility_exit_hysteresis_mult", "0.75", "float", "Schmitt-trigger exit liquidity floor multiplier for already-eligible or held assets (0.50-1.00; 0.75 = stay eligible down to 75% of entry vol/OI floor)"),
+        ("enforce_cross_margin_before_entry", "true", "bool", "Enforce Hyperliquid cross margin via activeAssetData + updateLeverage before placing any flat live entry order (fail closed on error)"),
+        ("target_cross_leverage", "10", "int", "Target cross-margin leverage integer (1-50, clamped to asset max_leverage) sent when switching isolated assets to cross margin"),
         ("s1_carry_mom_budget", "0.45", "float", "Sleeve 1 (Cross-Sectional Carry-Momentum & Beta Hedge) base portfolio weight budget"),
         ("s2_trend_breakout_budget", "0.40", "float", "Sleeve 2 (Breadth-Confirmed Multi-Speed Trend & Live 3s Breakout) base portfolio weight budget"),
         ("s3_event_reversion_budget", "0.10", "float", "Sleeve 3 (Live Capitulation Flush & Funding Dislocation) base portfolio weight budget"),
@@ -744,7 +747,8 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "enable_chop_carry_rv"
         | "require_s2_confirm_longs_outside_bull"
         | "chop_suppress_in_bear_breadth"
-        | "chop_exit_counter_breadth_directional" => {
+        | "chop_exit_counter_breadth_directional"
+        | "enforce_cross_margin_before_entry" => {
             parse_bool_strict(clean_key, clean_val)?;
         }
         "signal_timeframe" => {
@@ -881,6 +885,12 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "core_min_open_interest_usdc"
         | "event_min_open_interest_usdc" => {
             parse_f64_bounded(clean_key, clean_val, 1_000.0, 100_000_000.0)?;
+        }
+        "eligibility_exit_hysteresis_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 0.50, 1.00)?;
+        }
+        "target_cross_leverage" => {
+            parse_i64_bounded(clean_key, clean_val, 1, 50)?;
         }
         "s1_carry_mom_budget" | "s2_trend_breakout_budget" | "s3_event_reversion_budget" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 1.50)?;
@@ -1348,6 +1358,9 @@ mod tests {
         );
         assert_eq!(find("core_min_open_interest_usdc"), Some("250000.0"));
         assert_eq!(find("event_min_open_interest_usdc"), Some("100000.0"));
+        assert_eq!(find("eligibility_exit_hysteresis_mult"), Some("0.75"));
+        assert_eq!(find("enforce_cross_margin_before_entry"), Some("true"));
+        assert_eq!(find("target_cross_leverage"), Some("10"));
         assert_eq!(find("auto_deleverage_confirm_ticks"), Some("2"));
         assert_eq!(find("hl_rest_weight_limit_per_min"), Some("900"));
         assert_eq!(find("candle_refresh_max_assets"), Some("30"));
@@ -1760,11 +1773,28 @@ mod tests {
             "require_s2_confirm_longs_outside_bull",
             "chop_suppress_in_bear_breadth",
             "chop_exit_counter_breadth_directional",
+            "enforce_cross_margin_before_entry",
         ] {
             assert!(validate_core_config_key_value(bool_key, "true").is_ok());
             assert!(validate_core_config_key_value(bool_key, "false").is_ok());
             assert!(validate_core_config_key_value(bool_key, "yes").is_err());
         }
+
+        assert!(validate_core_config_key_value("target_cross_leverage", "1").is_ok());
+        assert!(validate_core_config_key_value("target_cross_leverage", "10").is_ok());
+        assert!(validate_core_config_key_value("target_cross_leverage", "50").is_ok());
+        assert!(validate_core_config_key_value("target_cross_leverage", "0").is_err());
+        assert!(validate_core_config_key_value("target_cross_leverage", "51").is_err());
+
+        assert!(validate_core_config_key_value("eligibility_exit_hysteresis_mult", "0.50").is_ok());
+        assert!(validate_core_config_key_value("eligibility_exit_hysteresis_mult", "0.75").is_ok());
+        assert!(validate_core_config_key_value("eligibility_exit_hysteresis_mult", "1.00").is_ok());
+        assert!(
+            validate_core_config_key_value("eligibility_exit_hysteresis_mult", "0.49").is_err()
+        );
+        assert!(
+            validate_core_config_key_value("eligibility_exit_hysteresis_mult", "1.01").is_err()
+        );
 
         // v2.3 Anti-Whipsaw, Multi-Day Exhaustion, and Thin-Liquidity Config Keys
         assert!(

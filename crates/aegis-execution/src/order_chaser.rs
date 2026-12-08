@@ -7,7 +7,7 @@
 //! - Upon fill confirmation, unconditionally recomputes protective stop & TP from actual fill price,
 //!   calls `promote_working_to_open`, attaches SL/TP via `tpsl_sync`, and enqueues non-blocking HTML alerts.
 
-use crate::http_client::{HyperliquidHttpClient, OpenOrdersSnapshot};
+use crate::http_client::{CrossMarginCheckOutcome, HyperliquidHttpClient, OpenOrdersSnapshot};
 use crate::lock_guard::acquire_execution_lock;
 use crate::signing::{
     build_limit_order_wire, derive_hl_cloid_hex, effective_hl_tick_size, format_hl_wire_price,
@@ -927,6 +927,99 @@ impl OrderChaser {
                     "private_key is empty in live mode; refusing to place order on {}",
                     req.asset.symbol
                 )));
+            }
+            if !req.is_scale_in && cfg.get_bool("enforce_cross_margin_before_entry", true) {
+                let wallet = cfg.get_str("wallet_address", "");
+                match self.http.ensure_asset_cross_margin(
+                    &req.asset,
+                    &wallet,
+                    &pk,
+                    Some(&self.db),
+                    &cfg,
+                ) {
+                    Ok(CrossMarginCheckOutcome::SwitchedFromIsolated { from, to }) => {
+                        let msg = format!(
+                            "Switched {} from isolated {}x to cross {}x via updateLeverage",
+                            req.asset.symbol, from, to
+                        );
+                        tracing::info!(
+                            symbol = %req.asset.symbol,
+                            asset_index = req.asset.asset_index,
+                            from_leverage = from,
+                            to_leverage = to,
+                            "{msg}"
+                        );
+                        let _ = self.db.log_telemetry(
+                            "WARN",
+                            "execution.order_chaser",
+                            &msg,
+                            Some(json!({
+                                "event": "ISOLATED_TO_CROSS_SWITCHED",
+                                "symbol": req.asset.symbol,
+                                "coin": req.asset.coin,
+                                "asset_index": req.asset.asset_index,
+                                "from_mode": "isolated",
+                                "from_leverage": from,
+                                "to_mode": "cross",
+                                "to_leverage": to,
+                            })),
+                        );
+                    }
+                    Ok(CrossMarginCheckOutcome::EnforcedFallback(to)) => {
+                        let msg = format!(
+                            "Enforced cross {}x on {} via fallback updateLeverage before entry",
+                            to, req.asset.symbol
+                        );
+                        tracing::info!(
+                            symbol = %req.asset.symbol,
+                            asset_index = req.asset.asset_index,
+                            to_leverage = to,
+                            "{msg}"
+                        );
+                        let _ = self.db.log_telemetry(
+                            "INFO",
+                            "execution.order_chaser",
+                            &msg,
+                            Some(json!({
+                                "event": "CROSS_MARGIN_ENFORCED_FALLBACK",
+                                "symbol": req.asset.symbol,
+                                "coin": req.asset.coin,
+                                "asset_index": req.asset.asset_index,
+                                "to_mode": "cross",
+                                "to_leverage": to,
+                            })),
+                        );
+                    }
+                    Ok(
+                        CrossMarginCheckOutcome::CachedCross(_)
+                        | CrossMarginCheckOutcome::AlreadyCross(_),
+                    ) => {}
+                    Err(e) => {
+                        let msg = format!(
+                            "ISOLATED_MARGIN_BLOCKED: Refusing live entry on {} — {e}",
+                            req.asset.symbol
+                        );
+                        tracing::error!(
+                            symbol = %req.asset.symbol,
+                            asset_index = req.asset.asset_index,
+                            error = %e,
+                            "{msg}"
+                        );
+                        let _ = self.db.log_telemetry(
+                            "ERROR",
+                            "execution.order_chaser",
+                            &msg,
+                            Some(json!({
+                                "event": "ISOLATED_MARGIN_BLOCKED",
+                                "symbol": req.asset.symbol,
+                                "coin": req.asset.coin,
+                                "asset_index": req.asset.asset_index,
+                                "error": e.to_string(),
+                            })),
+                        );
+                        return Err(e);
+                    }
+                }
             }
             let l2_bbo = self.fetch_fresh_l2_bbo(&req.asset.coin, &cfg);
             if let Some((bid, ask)) = l2_bbo {
@@ -3626,6 +3719,9 @@ mod tests {
                         [{ "px": "180.05", "sz": "50.0" }]
                     ]
                 })),
+                "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                    "leverage": { "type": "cross", "value": 10 }
+                })),
                 "orderStatus" => match mode {
                     "resting" => MockHttpResponse::ok_json(&json!({
                         "status": "order",
@@ -3855,6 +3951,9 @@ mod tests {
                             [{ "px": "1000.1", "sz": "10.0" }]
                         ]
                     })),
+                    "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                        "leverage": { "type": "cross", "value": 10 }
+                    })),
                     _ => MockHttpResponse::ok_json(&json!([])),
                 }
             } else {
@@ -3941,6 +4040,9 @@ mod tests {
                             [{ "px": "0.01499", "sz": "10000" }],
                             [{ "px": "0.01500", "sz": "10000" }]
                         ]
+                    })),
+                    "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                        "leverage": { "type": "cross", "value": 10 }
                     })),
                     _ => MockHttpResponse::ok_json(&json!([])),
                 }
@@ -4089,6 +4191,9 @@ mod tests {
                         [{ "px": "99.99", "sz": "100" }],
                         [{ "px": "100.01", "sz": "100" }]
                     ]
+                })),
+                "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                    "leverage": { "type": "cross", "value": 10 }
                 })),
                 "clearinghouseState" => MockHttpResponse::ok_json(&json!({
                     "assetPositions": []
@@ -4502,6 +4607,9 @@ mod tests {
                         [{ "px": "100.02", "sz": "50.0" }]
                     ]
                 })),
+                "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                    "leverage": { "type": "cross", "value": 10 }
+                })),
                 "clearinghouseState" => MockHttpResponse::ok_json(&json!({
                     "marginSummary": { "accountValue": "5000.0" },
                     "assetPositions": []
@@ -4700,6 +4808,9 @@ mod tests {
                         ]
                     }))
                 }
+                "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                    "leverage": { "type": "cross", "value": 10 }
+                })),
                 "clearinghouseState" => {
                     let positions: Vec<Value> = ch_srv
                         .lock()
@@ -4975,6 +5086,9 @@ mod tests {
                         [{ "px": "99.98", "sz": "50.0" }],
                         [{ "px": "100.02", "sz": "50.0" }]
                     ]
+                })),
+                "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                    "leverage": { "type": "cross", "value": 10 }
                 })),
                 "clearinghouseState" => {
                     let positions: Vec<Value> = ch_srv
@@ -5358,5 +5472,288 @@ mod tests {
             ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "HL_ALO_EXPIRED_CANCELLED"
         ));
         assert!(!chaser.working_chop_positions.lock().contains(&avax_pid));
+    }
+
+    #[test]
+    fn test_place_working_order_switches_isolated_to_cross_and_blocks_on_failure() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        let btc = seed_test_asset(&db, "BTC", 0, 90_000.0, 0.5);
+        let sol = seed_test_asset(&db, "SOL", 3, 180.0, 0.01);
+        let eth = seed_test_asset(&db, "ETH", 1, 3_000.0, 0.1);
+
+        let exchange_log: Arc<Mutex<Vec<(String, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_asset_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ex_log_srv = Arc::clone(&exchange_log);
+        let aa_srv = Arc::clone(&active_asset_queries);
+
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let act_type = req
+                    .json_body
+                    .pointer("/action/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if act_type == "updateLeverage" {
+                    let asset_idx = req
+                        .json_body
+                        .pointer("/action/asset")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(999) as u32;
+                    ex_log_srv.lock().push((act_type, asset_idx));
+                    if asset_idx == 3 {
+                        return MockHttpResponse::ok_json(&json!({
+                            "status": "err",
+                            "response": "Cannot change leverage mode"
+                        }));
+                    }
+                    return MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": { "type": "default" }
+                    }));
+                }
+                let asset_idx = req
+                    .json_body
+                    .pointer("/action/orders/0/a")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(999) as u32;
+                ex_log_srv.lock().push((act_type, asset_idx));
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": { "statuses": [{ "resting": { "oid": 55100u64 + asset_idx as u64 } }] }
+                    }
+                }));
+            }
+
+            let typ = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match typ {
+                "activeAssetData" => {
+                    let coin = req
+                        .json_body
+                        .get("coin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    aa_srv.lock().push(coin.clone());
+                    match coin.as_str() {
+                        "BTC" => MockHttpResponse::ok_json(&json!({
+                            "coin": "BTC",
+                            "leverage": { "type": "isolated", "value": 40 }
+                        })),
+                        "SOL" => MockHttpResponse::ok_json(&json!({
+                            "coin": "SOL",
+                            "leverage": { "type": "isolated", "value": 25 }
+                        })),
+                        _ => MockHttpResponse::ok_json(&json!({
+                            "coin": coin,
+                            "leverage": { "type": "cross", "value": 10 }
+                        })),
+                    }
+                }
+                "l2Book" => {
+                    let coin = req
+                        .json_body
+                        .get("coin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("BTC");
+                    let (bid, ask) = match coin {
+                        "BTC" => ("89999.5", "90000.5"),
+                        "SOL" => ("179.99", "180.01"),
+                        _ => ("2999.9", "3000.1"),
+                    };
+                    MockHttpResponse::ok_json(&json!({
+                        "levels": [
+                            [{ "px": bid, "sz": "50.0" }],
+                            [{ "px": ask, "sz": "50.0" }]
+                        ]
+                    }))
+                }
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &srv.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value(
+            "wallet_address",
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+            None,
+        )
+        .unwrap();
+        db.set_config_value(
+            "private_key",
+            "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+            None,
+        )
+        .unwrap();
+        db.set_config_value("enforce_cross_margin_before_entry", "true", None)
+            .unwrap();
+        db.set_config_value("target_cross_leverage", "10", None)
+            .unwrap();
+
+        let chaser = OrderChaser::new(
+            db.clone(),
+            HyperliquidHttpClient::new(5),
+            AlertEngine::new(db.clone()),
+        );
+
+        // 1. BTC isolated 40x -> switches to cross 10x BEFORE submitting ALO order
+        let btc_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: btc.clone(),
+                side: OrderSide::Long,
+                requested_quantity: 0.01,
+                reserved_margin_usdc: 90.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.10,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 85_000.0,
+                reason: "CROSS_SWITCH_TEST".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::ChaseToIoc,
+                is_scale_in: false,
+            })
+            .expect("isolated BTC must switch to cross and place WORKING order");
+        assert_eq!(
+            *exchange_log.lock(),
+            vec![("updateLeverage".to_string(), 0), ("order".to_string(), 0)]
+        );
+        let btc_pos = db.get_position_by_id(btc_pid).unwrap().unwrap();
+        assert_eq!(btc_pos.status, "WORKING");
+        let switch_logs: Vec<_> = db
+            .list_recent_telemetry(20)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.component == "execution.order_chaser"
+                    && r.message
+                        .contains("Switched BTC-USDC from isolated 40x to cross 10x")
+            })
+            .collect();
+        assert_eq!(switch_logs.len(), 1);
+
+        // 2. SOL isolated 25x with rejected updateLeverage -> FAIL CLOSED, zero /exchange order submitted, zero DB row
+        exchange_log.lock().clear();
+        let sol_err = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: sol.clone(),
+                side: OrderSide::Short,
+                requested_quantity: 1.0,
+                reserved_margin_usdc: 18.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.10,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 190.0,
+                reason: "ISOLATED_BLOCK_TEST".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::ChaseToIoc,
+                is_scale_in: false,
+            })
+            .expect_err("isolated SOL with failed updateLeverage must block entry fail-closed");
+        assert!(sol_err.to_string().contains("ISOLATED_MARGIN_BLOCKED"));
+        assert_eq!(
+            *exchange_log.lock(),
+            vec![("updateLeverage".to_string(), 3)],
+            "must NOT submit ALO order when cross-margin enforcement fails"
+        );
+        assert!(db
+            .list_active_positions_for_asset(sol.id)
+            .unwrap()
+            .is_empty());
+        let blocked_logs: Vec<_> = db
+            .list_recent_telemetry(20)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.level == "ERROR"
+                    && r.component == "execution.order_chaser"
+                    && r.message.contains("ISOLATED_MARGIN_BLOCKED")
+            })
+            .collect();
+        assert_eq!(blocked_logs.len(), 1);
+
+        // 3. Scale-in skips activeAssetData/updateLeverage even if cache is invalidated
+        let cfg_now = db.load_config().unwrap();
+        chaser
+            .finalize_fill_to_open(
+                btc_pid,
+                &btc,
+                OrderSide::Long,
+                90_000.0,
+                0.01,
+                0.10,
+                Some("hl-55100"),
+                "TEST_FILL",
+                &cfg_now,
+            )
+            .unwrap();
+        db.set_config_value("scale_in_min_spacing_bps", "0.0", None)
+            .unwrap();
+        db.set_config_value("scale_in_min_atr_mult", "0.0", None)
+            .unwrap();
+        db.set_config_value("scale_in_reduce_cooldown_sec", "0", None)
+            .unwrap();
+        db.update_asset_live_quote(btc.id, 90_500.0, 90_500.0)
+            .unwrap();
+        let btc_moved = db.get_asset_by_id(btc.id).unwrap().unwrap();
+        chaser.http.invalidate_cross_margin_cache(btc.asset_index);
+        active_asset_queries.lock().clear();
+        exchange_log.lock().clear();
+        let _scale_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: btc_moved,
+                side: OrderSide::Long,
+                requested_quantity: 0.01,
+                reserved_margin_usdc: 90.5,
+                portfolio_weight: 0.15,
+                s1_weight_contrib: 0.15,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 85_000.0,
+                reason: "INCREASE".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::ChaseToIoc,
+                is_scale_in: true,
+            })
+            .expect("scale-in must bypass cross-margin switch");
+        assert!(active_asset_queries.lock().is_empty());
+        assert_eq!(*exchange_log.lock(), vec![("order".to_string(), 0)]);
+
+        // 4. enforce_cross_margin_before_entry = false skips activeAssetData/updateLeverage
+        db.set_config_value("enforce_cross_margin_before_entry", "false", None)
+            .unwrap();
+        active_asset_queries.lock().clear();
+        exchange_log.lock().clear();
+        let _eth_pid = chaser
+            .place_working_order(&NewWorkingOrderRequest {
+                asset: eth,
+                side: OrderSide::Long,
+                requested_quantity: 0.1,
+                reserved_margin_usdc: 30.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.10,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 2_800.0,
+                reason: "ENFORCE_OFF_TEST".to_string(),
+                bypass_entry_interval: true,
+                entry_urgency: EntryUrgency::ChaseToIoc,
+                is_scale_in: false,
+            })
+            .expect("entry succeeds without activeAssetData when enforcement disabled");
+        assert!(active_asset_queries.lock().is_empty());
+        assert_eq!(*exchange_log.lock(), vec![("order".to_string(), 1)]);
     }
 }

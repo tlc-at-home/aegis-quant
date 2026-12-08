@@ -3,11 +3,11 @@
 
 use crate::signing::{
     bump_nonce_high_water, next_monotonic_nonce, sign_l1_action, CancelAction, CancelWire,
-    OrderAction, OrderWire, HL_EXCHANGE_OPTIMAL_BATCH_CHUNK,
+    OrderAction, OrderWire, UpdateLeverageAction, HL_EXCHANGE_OPTIMAL_BATCH_CHUNK,
 };
 use aegis_core::{
-    parse_hl_f64_opt, parse_hl_i64_opt, parse_hl_u64_opt, round_dp, AegisError, ConfigMap,
-    ExecutionMode, Result, L2_DEPTH_BAND_PCT,
+    now_ms, parse_hl_f64_opt, parse_hl_i64_opt, parse_hl_u64_opt, round_dp, AegisError, ConfigMap,
+    ExchangeAsset, ExecutionMode, Result, L2_DEPTH_BAND_PCT,
 };
 use aegis_db::DatabaseManager;
 use parking_lot::Mutex;
@@ -32,6 +32,9 @@ pub const HL_GOVERNOR_FLOOR_CRITICAL: f64 = 0.0;
 pub const HL_GOVERNOR_FLOOR_HIGH: f64 = 150.0;
 pub const HL_GOVERNOR_FLOOR_NORMAL: f64 = 300.0;
 pub const HL_GOVERNOR_FLOOR_LOW: f64 = 450.0;
+
+/// TTL (`15 minutes = 900_000 ms`) for verified cross-margin entries in `HyperliquidHttpClient::cross_margin_cache`.
+pub const CROSS_MARGIN_CACHE_TTL_MS: i64 = 15 * 60 * 1_000;
 
 static SHARED_BLOCKING_CLIENTS: OnceLock<Mutex<HashMap<(u64, bool), Client>>> = OnceLock::new();
 static HOST_GOVERNORS: OnceLock<Mutex<HashMap<String, Arc<RestWeightGovernor>>>> = OnceLock::new();
@@ -361,7 +364,7 @@ impl RestWeightGovernor {
             "metaAndAssetCtxs" | "meta" | "frontendOpenOrders" | "openOrders" | "userFills"
             | "userFillsByTime" | "userFunding" | "fundingHistory" | "userAbstraction"
             | "portfolio" | "userVaultEquities" | "vaultDetails" | "candleSnapshot"
-            | "userFees" | "extraAgents" => 20,
+            | "userFees" | "extraAgents" | "activeAssetData" => 20,
             _ => 20,
         }
     }
@@ -1313,6 +1316,58 @@ pub fn parse_l2_book_depth(raw: &Value) -> Option<L2BookDepthSnapshot> {
     })
 }
 
+/// Parsed leverage mode and multiplier from Hyperliquid `/info` `activeAssetData`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActiveAssetLeverage {
+    Cross(u32),
+    Isolated(u32),
+}
+
+/// Outcome of [`HyperliquidHttpClient::ensure_asset_cross_margin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossMarginCheckOutcome {
+    /// Asset was already verified as cross margin within the 15-minute in-memory TTL cache.
+    CachedCross(u32),
+    /// Live `activeAssetData` confirmed the asset is already in cross margin.
+    AlreadyCross(u32),
+    /// Asset was found in isolated margin and switched to cross margin via `updateLeverage`.
+    SwitchedFromIsolated { from: u32, to: u32 },
+    /// `activeAssetData` could not confirm margin mode, so cross margin was enforced defensively via `updateLeverage`.
+    EnforcedFallback(u32),
+}
+
+/// Parses `leverage` (`{"type": "cross" | "isolated", "value": N}`) from a Hyperliquid `activeAssetData` payload.
+pub fn parse_active_asset_leverage(raw: &Value) -> Option<ActiveAssetLeverage> {
+    let lev_obj = raw.get("leverage")?;
+    let mode = lev_obj
+        .get("type")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let val_f = parse_hl_f64_opt(lev_obj.get("value"))?;
+    if !val_f.is_finite() || val_f < 1.0 {
+        return None;
+    }
+    let val = val_f.round().clamp(1.0, u32::MAX as f64) as u32;
+    match mode.as_str() {
+        "cross" => Some(ActiveAssetLeverage::Cross(val)),
+        "isolated" => Some(ActiveAssetLeverage::Isolated(val)),
+        _ => None,
+    }
+}
+
+/// Resolves the target integer cross-margin leverage from `target_cross_leverage` (`1..=50`, default `10`),
+/// clamped to `asset_max_leverage` when finite and `>= 1.0`.
+pub fn resolve_target_cross_leverage(asset_max_leverage: f64, cfg: &ConfigMap) -> u32 {
+    let configured = cfg.get_i64("target_cross_leverage", 10).clamp(1, 50) as u32;
+    if asset_max_leverage.is_finite() && asset_max_leverage >= 1.0 {
+        let cap = asset_max_leverage.floor().clamp(1.0, 200.0) as u32;
+        configured.min(cap).max(1)
+    } else {
+        configured
+    }
+}
+
 /// Returns `true` when `err` indicates the request was locally shed by [`RestWeightGovernor`]
 /// before reaching Hyperliquid rather than failing over HTTP/network.
 pub fn is_governor_shed_error(err: &AegisError) -> bool {
@@ -1327,6 +1382,7 @@ pub struct HyperliquidHttpClient {
     client: Client,
     custom_governor: Option<Arc<RestWeightGovernor>>,
     ws_cache: Option<Arc<crate::ws_client::WsStateCache>>,
+    cross_margin_cache: Arc<Mutex<HashMap<u32, (u32, i64)>>>,
 }
 
 impl HyperliquidHttpClient {
@@ -1337,6 +1393,7 @@ impl HyperliquidHttpClient {
             client: shared_blocking_client(t),
             custom_governor: None,
             ws_cache: None,
+            cross_margin_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2280,6 +2337,215 @@ impl HyperliquidHttpClient {
             }))
         } else {
             Ok(last_resp)
+        }
+    }
+
+    /// Queries Hyperliquid `/info` `activeAssetData` for `(user_wallet, coin)` and returns the parsed leverage mode.
+    pub fn fetch_active_asset_data(
+        &self,
+        user_wallet: &str,
+        coin: &str,
+        cfg: &ConfigMap,
+    ) -> Result<Option<ActiveAssetLeverage>> {
+        let wallet_trimmed = user_wallet.trim();
+        let coin_trimmed = coin.trim();
+        if wallet_trimmed.is_empty() {
+            return Err(AegisError::Validation(
+                "wallet_address is empty for activeAssetData lookup".to_string(),
+            ));
+        }
+        if coin_trimmed.is_empty() {
+            return Err(AegisError::Validation(
+                "coin is empty for activeAssetData lookup".to_string(),
+            ));
+        }
+        let opts =
+            RequestOptions::surveillance_critical().with_timeout_sec(self.timeout_sec.min(4));
+        let raw = self.post_info_with_options(
+            &json!({
+                "type": "activeAssetData",
+                "user": wallet_trimmed,
+                "coin": coin_trimmed,
+            }),
+            cfg,
+            opts,
+        )?;
+        Ok(parse_active_asset_leverage(&raw))
+    }
+
+    /// Submits a Hyperliquid L1 `updateLeverage` action to `/exchange` and verifies `status == "ok"`.
+    pub fn update_leverage(
+        &self,
+        asset_index: u32,
+        is_cross: bool,
+        leverage: u32,
+        private_key: &str,
+        db: Option<&DatabaseManager>,
+        cfg: &ConfigMap,
+    ) -> Result<Value> {
+        if leverage == 0 {
+            return Err(AegisError::Validation(
+                "Hyperliquid updateLeverage requires leverage >= 1".to_string(),
+            ));
+        }
+        let action = UpdateLeverageAction::new(asset_index, is_cross, leverage);
+        let resp = self.post_exchange_action(&action, private_key, db, cfg)?;
+        let status_str = resp.get("status").and_then(Value::as_str).unwrap_or("err");
+        if status_str != "ok" {
+            let err_msg = resp
+                .get("response")
+                .map(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .unwrap_or_else(|| "HL_UPDATE_LEVERAGE_STATUS_ERR".to_string());
+            return Err(AegisError::Execution(format!(
+                "Hyperliquid updateLeverage(asset={asset_index}, isCross={is_cross}, leverage={leverage}) rejected: {err_msg}"
+            )));
+        }
+        Ok(resp)
+    }
+
+    /// Evicts `asset_index` from the shared cross-margin verification cache.
+    pub fn invalidate_cross_margin_cache(&self, asset_index: u32) {
+        self.cross_margin_cache.lock().remove(&asset_index);
+    }
+
+    fn cache_verified_cross_margin(&self, asset_index: u32, leverage: u32, verified_at_ms: i64) {
+        let mut guard = self.cross_margin_cache.lock();
+        if guard.len() > 512 {
+            guard.retain(|_, &mut (_, ts)| {
+                verified_at_ms >= ts
+                    && verified_at_ms.saturating_sub(ts) < CROSS_MARGIN_CACHE_TTL_MS
+            });
+        }
+        guard.insert(asset_index, (leverage, verified_at_ms));
+    }
+
+    /// Fail-closed pre-entry cross-margin verification and automatic isolated->cross switch.
+    ///
+    /// - Returns `Ok(CachedCross(lev))` immediately on a fresh (`< 15 min`) cache hit.
+    /// - Queries `activeAssetData` on cache miss:
+    ///   - `Cross(lev)` -> caches and returns `Ok(AlreadyCross(lev))` with zero `/exchange` calls.
+    ///   - `Isolated(prev_lev)` -> calls `update_leverage(asset_index, true, target_lev)` and fails closed
+    ///     with `ISOLATED_MARGIN_BLOCKED` on error.
+    ///   - `Ok(None)` or `Err(_)` -> defensively calls `update_leverage(asset_index, true, target_lev)`
+    ///     and fails closed with `CROSS_MARGIN_VERIFY_FAILED` on error.
+    pub fn ensure_asset_cross_margin(
+        &self,
+        asset: &ExchangeAsset,
+        wallet: &str,
+        private_key: &str,
+        db: Option<&DatabaseManager>,
+        cfg: &ConfigMap,
+    ) -> Result<CrossMarginCheckOutcome> {
+        let now = now_ms();
+        {
+            let guard = self.cross_margin_cache.lock();
+            if let Some(&(cached_lev, verified_at_ms)) = guard.get(&asset.asset_index) {
+                if now >= verified_at_ms
+                    && now.saturating_sub(verified_at_ms) < CROSS_MARGIN_CACHE_TTL_MS
+                {
+                    return Ok(CrossMarginCheckOutcome::CachedCross(cached_lev));
+                }
+            }
+        }
+
+        let coin = if !asset.coin.trim().is_empty() {
+            asset.coin.trim()
+        } else {
+            asset.symbol.split('-').next().unwrap_or("").trim()
+        };
+        let target_lev = resolve_target_cross_leverage(asset.max_leverage, cfg);
+
+        match self.fetch_active_asset_data(wallet, coin, cfg) {
+            Ok(Some(ActiveAssetLeverage::Cross(lev))) => {
+                self.cache_verified_cross_margin(asset.asset_index, lev, now_ms());
+                Ok(CrossMarginCheckOutcome::AlreadyCross(lev))
+            }
+            Ok(Some(ActiveAssetLeverage::Isolated(prev_lev))) => {
+                match self.update_leverage(
+                    asset.asset_index,
+                    true,
+                    target_lev,
+                    private_key,
+                    db,
+                    cfg,
+                ) {
+                    Ok(_) => {
+                        self.cache_verified_cross_margin(asset.asset_index, target_lev, now_ms());
+                        Ok(CrossMarginCheckOutcome::SwitchedFromIsolated {
+                            from: prev_lev,
+                            to: target_lev,
+                        })
+                    }
+                    Err(e) => {
+                        self.invalidate_cross_margin_cache(asset.asset_index);
+                        Err(AegisError::Execution(format!(
+                            "ISOLATED_MARGIN_BLOCKED: {} is in isolated {}x margin and updateLeverage(asset={}, isCross=true, leverage={}) failed: {e}",
+                            asset.symbol, prev_lev, asset.asset_index, target_lev
+                        )))
+                    }
+                }
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    symbol = %asset.symbol,
+                    asset_index = asset.asset_index,
+                    target_lev,
+                    "Hyperliquid activeAssetData lacked leverage mode; attempting defensive updateLeverage(isCross=true)"
+                );
+                match self.update_leverage(
+                    asset.asset_index,
+                    true,
+                    target_lev,
+                    private_key,
+                    db,
+                    cfg,
+                ) {
+                    Ok(_) => {
+                        self.cache_verified_cross_margin(asset.asset_index, target_lev, now_ms());
+                        Ok(CrossMarginCheckOutcome::EnforcedFallback(target_lev))
+                    }
+                    Err(e) => {
+                        self.invalidate_cross_margin_cache(asset.asset_index);
+                        Err(AegisError::Execution(format!(
+                            "CROSS_MARGIN_VERIFY_FAILED: activeAssetData missing leverage mode for {} and updateLeverage(asset={}, isCross=true, leverage={}) failed: {e}",
+                            asset.symbol, asset.asset_index, target_lev
+                        )))
+                    }
+                }
+            }
+            Err(info_err) => {
+                tracing::warn!(
+                    symbol = %asset.symbol,
+                    asset_index = asset.asset_index,
+                    target_lev,
+                    error = %info_err,
+                    "Hyperliquid activeAssetData fetch failed; attempting defensive updateLeverage(isCross=true)"
+                );
+                match self.update_leverage(
+                    asset.asset_index,
+                    true,
+                    target_lev,
+                    private_key,
+                    db,
+                    cfg,
+                ) {
+                    Ok(_) => {
+                        self.cache_verified_cross_margin(asset.asset_index, target_lev, now_ms());
+                        Ok(CrossMarginCheckOutcome::EnforcedFallback(target_lev))
+                    }
+                    Err(e) => {
+                        self.invalidate_cross_margin_cache(asset.asset_index);
+                        Err(AegisError::Execution(format!(
+                            "CROSS_MARGIN_VERIFY_FAILED: activeAssetData failed on {} ({info_err}) and updateLeverage(asset={}, isCross=true, leverage={}) failed: {e}",
+                            asset.symbol, asset.asset_index, target_lev
+                        )))
+                    }
+                }
+            }
         }
     }
 }
@@ -3317,5 +3583,261 @@ mod tests {
             .expect("with_blocking_pace(true) should pace cleanly across token refill (<5s cap)");
         assert_eq!(fills.len(), 1);
         assert_eq!(srv.request_count(), 1);
+    }
+
+    #[test]
+    fn test_ensure_asset_cross_margin_switches_isolated_caches_and_fails_closed() {
+        // 1. Governor weights for activeAssetData (20) and updateLeverage (1)
+        assert_eq!(
+            RestWeightGovernor::base_weight_for_request(
+                "https://api.hyperliquid.xyz/info",
+                &json!({ "type": "activeAssetData", "user": "0x1", "coin": "BTC" })
+            ),
+            20
+        );
+        assert_eq!(
+            RestWeightGovernor::base_weight_for_request(
+                "https://api.hyperliquid.xyz/exchange",
+                &json!({ "action": { "type": "updateLeverage", "asset": 0, "isCross": true, "leverage": 10 } })
+            ),
+            1
+        );
+
+        // 2. parse_active_asset_leverage & resolve_target_cross_leverage
+        assert_eq!(
+            parse_active_asset_leverage(&json!({ "leverage": { "type": "cross", "value": 20 } })),
+            Some(ActiveAssetLeverage::Cross(20))
+        );
+        assert_eq!(
+            parse_active_asset_leverage(
+                &json!({ "leverage": { "type": "isolated", "value": "40" } })
+            ),
+            Some(ActiveAssetLeverage::Isolated(40))
+        );
+        assert_eq!(parse_active_asset_leverage(&json!([])), None);
+        assert_eq!(
+            parse_active_asset_leverage(&json!({ "leverage": { "type": "cross", "value": 0 } })),
+            None
+        );
+        assert_eq!(
+            parse_active_asset_leverage(&json!({ "leverage": { "type": "other", "value": 10 } })),
+            None
+        );
+
+        let mut lev_cfg = ConfigMap::new();
+        assert_eq!(resolve_target_cross_leverage(40.0, &lev_cfg), 10);
+        assert_eq!(resolve_target_cross_leverage(5.0, &lev_cfg), 5);
+        assert_eq!(resolve_target_cross_leverage(0.0, &lev_cfg), 10);
+        lev_cfg.insert("target_cross_leverage", "25");
+        assert_eq!(resolve_target_cross_leverage(40.0, &lev_cfg), 25);
+        assert_eq!(resolve_target_cross_leverage(15.0, &lev_cfg), 15);
+        lev_cfg.insert("target_cross_leverage", "99");
+        assert_eq!(resolve_target_cross_leverage(100.0, &lev_cfg), 50);
+
+        let make_asset = |coin: &str, idx: u32, max_lev: f64| ExchangeAsset {
+            id: (idx + 1) as i64,
+            symbol: format!("{coin}-USDC"),
+            coin: coin.to_string(),
+            asset_index: idx,
+            sz_decimals: 4,
+            tick_size: 0.5,
+            lot_step_size: 0.0001,
+            max_leverage: max_lev,
+            mark_price: 90_000.0,
+            mid_price: 90_000.0,
+            oracle_price: 90_000.0,
+            funding_rate_hourly: 0.0,
+            day_volume_usdc: 100_000.0,
+            open_interest_usdc: 100_000.0,
+            prev_day_price: 90_000.0,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        let btc_mode = Arc::new(Mutex::new("isolated_40"));
+        let fail_update_for_asset = Arc::new(Mutex::new(HashSet::<u32>::new()));
+        let update_actions = Arc::new(Mutex::new(Vec::<Value>::new()));
+
+        let btc_mode_srv = Arc::clone(&btc_mode);
+        let fail_upd_srv = Arc::clone(&fail_update_for_asset);
+        let upd_actions_srv = Arc::clone(&update_actions);
+
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let action = req.json_body.get("action").cloned().unwrap_or(Value::Null);
+                upd_actions_srv.lock().push(action.clone());
+                let asset_idx = action.get("asset").and_then(Value::as_u64).unwrap_or(999) as u32;
+                if fail_upd_srv.lock().contains(&asset_idx) {
+                    return MockHttpResponse::ok_json(&json!({
+                        "status": "err",
+                        "response": "Cannot change leverage mode while position is open."
+                    }));
+                }
+                if asset_idx == 0 {
+                    *btc_mode_srv.lock() = "cross_10";
+                }
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "default" }
+                }));
+            }
+
+            let typ = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if typ == "activeAssetData" {
+                let coin = req
+                    .json_body
+                    .get("coin")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                return match coin {
+                    "BTC" => match *btc_mode_srv.lock() {
+                        "isolated_40" => MockHttpResponse::ok_json(&json!({
+                            "coin": "BTC",
+                            "leverage": { "type": "isolated", "value": 40 }
+                        })),
+                        _ => MockHttpResponse::ok_json(&json!({
+                            "coin": "BTC",
+                            "leverage": { "type": "cross", "value": 10 }
+                        })),
+                    },
+                    "ETH" => MockHttpResponse::ok_json(&json!({
+                        "coin": "ETH",
+                        "leverage": { "type": "cross", "value": 20 }
+                    })),
+                    "SOL" => MockHttpResponse::ok_json(&json!({
+                        "coin": "SOL",
+                        "leverage": { "type": "isolated", "value": 25 }
+                    })),
+                    "DOGE" => MockHttpResponse::json(500, &json!({ "error": "upstream_err" })),
+                    _ => MockHttpResponse::ok_json(&json!({})),
+                };
+            }
+            MockHttpResponse::ok_json(&json!([]))
+        });
+
+        let mut cfg = ConfigMap::new();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert("hyperliquid_testnet_url", srv.base_url());
+        cfg.insert("hyperliquid_allowed_hosts", "127.0.0.1");
+        cfg.insert("target_cross_leverage", "10");
+
+        let wallet = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23";
+        let pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let client = HyperliquidHttpClient::new(5);
+        let cloned_client = client.clone();
+
+        let btc = make_asset("BTC", 0, 40.0);
+        let eth = make_asset("ETH", 1, 25.0);
+        let sol = make_asset("SOL", 3, 20.0);
+        let doge = make_asset("DOGE", 4, 5.0);
+
+        // 3. BTC isolated 40x -> switches via updateLeverage(0, true, 10)
+        let out_btc_1 = client
+            .ensure_asset_cross_margin(&btc, wallet, pk, None, &cfg)
+            .expect("isolated BTC switches to cross 10x");
+        assert_eq!(
+            out_btc_1,
+            CrossMarginCheckOutcome::SwitchedFromIsolated { from: 40, to: 10 }
+        );
+        assert_eq!(
+            update_actions.lock().last(),
+            Some(&json!({
+                "type": "updateLeverage",
+                "asset": 0,
+                "isCross": true,
+                "leverage": 10
+            }))
+        );
+
+        // 4. Shared cache hit on cloned client makes ZERO HTTP calls
+        srv.clear_requests();
+        let out_btc_cached = cloned_client
+            .ensure_asset_cross_margin(&btc, wallet, pk, None, &cfg)
+            .expect("cached BTC returns immediately");
+        assert_eq!(out_btc_cached, CrossMarginCheckOutcome::CachedCross(10));
+        assert_eq!(srv.request_count(), 0);
+
+        // 5. Cache invalidation forces live re-check (now AlreadyCross with ZERO /exchange calls)
+        client.invalidate_cross_margin_cache(btc.asset_index);
+        let out_btc_recheck = cloned_client
+            .ensure_asset_cross_margin(&btc, wallet, pk, None, &cfg)
+            .expect("re-checked BTC is already cross");
+        assert_eq!(out_btc_recheck, CrossMarginCheckOutcome::AlreadyCross(10));
+        assert_eq!(srv.request_count(), 1);
+        assert_eq!(update_actions.lock().len(), 1);
+
+        // 6. TTL expiry (> 15 min) also triggers re-query
+        {
+            let mut guard = client.cross_margin_cache.lock();
+            guard.insert(
+                btc.asset_index,
+                (10, now_ms() - CROSS_MARGIN_CACHE_TTL_MS - 1),
+            );
+        }
+        srv.clear_requests();
+        let out_btc_expired = client
+            .ensure_asset_cross_margin(&btc, wallet, pk, None, &cfg)
+            .expect("expired cache re-queries activeAssetData");
+        assert_eq!(out_btc_expired, CrossMarginCheckOutcome::AlreadyCross(10));
+        assert_eq!(srv.request_count(), 1);
+
+        // 7. ETH already cross 20x -> accepted as-is with zero /exchange calls
+        let upd_before_eth = update_actions.lock().len();
+        let out_eth = client
+            .ensure_asset_cross_margin(&eth, wallet, pk, None, &cfg)
+            .expect("cross ETH accepted as-is");
+        assert_eq!(out_eth, CrossMarginCheckOutcome::AlreadyCross(20));
+        assert_eq!(update_actions.lock().len(), upd_before_eth);
+
+        // 8. Isolated SOL when updateLeverage is rejected -> FAIL CLOSED and do NOT cache
+        fail_update_for_asset.lock().insert(sol.asset_index);
+        let sol_err = client
+            .ensure_asset_cross_margin(&sol, wallet, pk, None, &cfg)
+            .expect_err("isolated SOL with rejected updateLeverage must fail closed");
+        assert!(
+            sol_err.to_string().contains("ISOLATED_MARGIN_BLOCKED"),
+            "unexpected error: {sol_err}"
+        );
+        assert!(!client
+            .cross_margin_cache
+            .lock()
+            .contains_key(&sol.asset_index));
+
+        // 9. Unreachable activeAssetData on DOGE (max_leverage=5) -> defensive fallback clamps to 5x
+        let out_doge = client
+            .ensure_asset_cross_margin(&doge, wallet, pk, None, &cfg)
+            .expect("fallback updateLeverage succeeds with clamped 5x");
+        assert_eq!(out_doge, CrossMarginCheckOutcome::EnforcedFallback(5));
+        assert_eq!(
+            update_actions.lock().last(),
+            Some(&json!({
+                "type": "updateLeverage",
+                "asset": 4,
+                "isCross": true,
+                "leverage": 5
+            }))
+        );
+
+        // 10. Unreachable activeAssetData AND failed updateLeverage -> FAIL CLOSED
+        client.invalidate_cross_margin_cache(doge.asset_index);
+        fail_update_for_asset.lock().insert(doge.asset_index);
+        let doge_err = client
+            .ensure_asset_cross_margin(&doge, wallet, pk, None, &cfg)
+            .expect_err("failed activeAssetData + failed updateLeverage must fail closed");
+        assert!(
+            doge_err.to_string().contains("CROSS_MARGIN_VERIFY_FAILED"),
+            "unexpected error: {doge_err}"
+        );
+        assert!(!client
+            .cross_margin_cache
+            .lock()
+            .contains_key(&doge.asset_index));
     }
 }

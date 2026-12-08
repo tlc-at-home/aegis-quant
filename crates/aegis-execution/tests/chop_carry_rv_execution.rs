@@ -253,6 +253,9 @@ fn test_chop_pair_leg2_bypasses_entry_interval_n6_uses_chase_to_ioc_and_preserve
             .and_then(Value::as_str)
             .unwrap_or("");
         match info_type {
+            "activeAssetData" => MockHttpResponse::ok_json(&json!({
+                "leverage": { "type": "cross", "value": 10 }
+            })),
             "l2Book" => {
                 let coin = req
                     .json_body

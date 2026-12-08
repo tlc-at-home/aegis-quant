@@ -682,6 +682,9 @@ fn test_live_close_fee_no_double_counting_and_http_error_safety() {
                     }),
                 );
             }
+            if typ == "activeAssetData" {
+                return (200, json!({ "leverage": { "type": "cross", "value": 10 } }));
+            }
             if typ == "l2Book" {
                 return (
                     200,
@@ -1408,6 +1411,9 @@ fn test_order_chaser_partial_fill_grace_chases_remaining_and_finalizes() {
                     }),
                 );
             }
+            if typ == "activeAssetData" {
+                return (200, json!({ "leverage": { "type": "cross", "value": 10 } }));
+            }
             if typ == "l2Book" {
                 let coin = body.get("coin").and_then(Value::as_str).unwrap_or("SOL");
                 let px = l2_mids_srv.lock().get(coin).copied().unwrap_or(100.0);
@@ -1882,6 +1888,9 @@ fn test_pump_1tick_no_self_chase_and_unchanged_price_preserves_queue() {
                     }),
                 );
             }
+            if typ == "activeAssetData" {
+                return (200, json!({ "leverage": { "type": "cross", "value": 10 } }));
+            }
             if typ == "l2Book" {
                 let (bid, ask) = *l2_bbo_srv.lock();
                 return (
@@ -2129,6 +2138,9 @@ fn test_l2book_passive_clamp_and_bad_alo_rejection_recovery_to_fill() {
                         "assetPositions": []
                     }),
                 );
+            }
+            if typ == "activeAssetData" {
+                return (200, json!({ "leverage": { "type": "cross", "value": 10 } }));
             }
             if typ == "l2Book" {
                 let coin = body.get("coin").and_then(Value::as_str).unwrap_or("PUMP");
@@ -2511,6 +2523,9 @@ fn test_rebalance_skips_wide_spread_and_thin_l2_books_to_place_liquid_candidate(
     let server = MockHttpServer::start_json(move |path, body| {
         if path == "/info" {
             let typ = body.get("type").and_then(Value::as_str).unwrap_or("");
+            if typ == "activeAssetData" {
+                return (200, json!({ "leverage": { "type": "cross", "value": 10 } }));
+            }
             if typ == "l2Book" {
                 let coin = body
                     .get("coin")
@@ -3041,6 +3056,7 @@ fn test_empty_private_key_in_live_testnet_fails_closed_for_alert_31() {
                         }]
                     }),
                 ),
+                "activeAssetData" => (200, json!({ "leverage": { "type": "cross", "value": 10 } })),
                 "l2Book" => (
                     200,
                     json!({
@@ -5077,6 +5093,7 @@ fn test_wave2_2tick_auto_deleverage_recovery_cancels_liquidation_and_fresh_equit
                         }),
                     )
                 }
+                "activeAssetData" => (200, json!({ "leverage": { "type": "cross", "value": 10 } })),
                 "userAbstraction" => (200, Value::String("default".to_string())),
                 "l2Book" => (
                     200,
@@ -5211,6 +5228,9 @@ fn test_wave2_oracle_deviation_pre_l2_gate_and_cooldown_telemetry_p0_liq_r14_l24
     let server = MockHttpServer::start_json(move |path, body| {
         if path == "/info" {
             let typ = body.get("type").and_then(Value::as_str).unwrap_or("");
+            if typ == "activeAssetData" {
+                return (200, json!({ "leverage": { "type": "cross", "value": 10 } }));
+            }
             if typ == "l2Book" {
                 let coin = body.get("coin").and_then(Value::as_str).unwrap_or("");
                 if coin == "SOL" {
@@ -6113,6 +6133,7 @@ fn test_wave3_ws_market_watcher_and_priority_monitor_zero_redundant_http() {
                         }),
                     )
                 }
+                "activeAssetData" => (200, json!({ "leverage": { "type": "cross", "value": 10 } })),
                 "l2Book" => {
                     l2_srv.fetch_add(1, Ordering::SeqCst);
                     (
@@ -7111,6 +7132,7 @@ fn test_n6_funding_entry_timing_defers_adverse_pre_settlement_without_l2_fetch()
         if path == "/info" {
             let typ = body.get("type").and_then(Value::as_str).unwrap_or("");
             match typ {
+                "activeAssetData" => (200, json!({ "leverage": { "type": "cross", "value": 10 } })),
                 "l2Book" => {
                     l2_clone.fetch_add(1, Ordering::SeqCst);
                     (
@@ -7730,6 +7752,7 @@ fn test_v2_1_testnet_mock_exchange_run_mode_cancels_illiquid_standby_fallback_an
                         }),
                     )
                 }
+                "activeAssetData" => (200, json!({ "leverage": { "type": "cross", "value": 10 } })),
                 "l2Book" => (
                     200,
                     json!({
