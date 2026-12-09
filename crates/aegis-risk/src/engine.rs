@@ -28,6 +28,11 @@ const HOURS_PER_YEAR: f64 = 365.0 * 24.0;
 const FALLBACK_ANNUAL_VOL: f64 = 0.65;
 const BASELINE_LEDOIT_WOLF_SHRINKAGE: f64 = 0.20;
 const MIN_FULL_CONFIDENCE_OVERLAP_BARS: usize = 30;
+/// Single-bar `|ln(close / prev_close)|` ceiling (~3.0x up or ~0.33x down in one bar):
+/// transitions above this indicate a corrupt feed print, token redenomination, or mis-scaled
+/// historical splice rather than genuine asset volatility, while keeping legitimate severe
+/// moves (e.g. -50% crash or +100% rally, |r| = 0.693) completely unmodified.
+const MAX_VALID_BAR_LOG_RETURN: f64 = 1.10;
 
 /// Graduated portfolio drawdown tier state machine (`v2.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -245,7 +250,7 @@ pub fn compute_covariance_matrix_30d<B: AsRef<[OhlcvBar]>>(
                 if let Some((prev_ts, prev_close)) = prev {
                     if ts > prev_ts && prev_close > 0.0 {
                         let r = (close / prev_close).ln();
-                        if r.is_finite() {
+                        if r.is_finite() && r.abs() <= MAX_VALID_BAR_LOG_RETURN {
                             returns_by_ts.insert(ts, r);
                             returns_seq.push(r);
                         }
@@ -262,7 +267,7 @@ pub fn compute_covariance_matrix_30d<B: AsRef<[OhlcvBar]>>(
             let start = closes.len().saturating_sub(max_bars_30d);
             for w in closes[start..].windows(2) {
                 let r = (w[1] / w[0]).ln();
-                if r.is_finite() {
+                if r.is_finite() && r.abs() <= MAX_VALID_BAR_LOG_RETURN {
                     returns_seq.push(r);
                 }
             }
@@ -1971,6 +1976,84 @@ mod tests {
             (slice_cov[0][0] - sample_ann_var(&rets, 8_760.0)).abs()
                 < 1e-9 * slice_cov[0][0].max(1.0)
         );
+    }
+
+    #[test]
+    fn test_compute_covariance_matrix_30d_ignores_corrupt_price_discontinuities() {
+        // 1. 48 bars at 185.0 + 1 jump bar at 66120.0 -> outlier transition filtered (ann_var == 0.0),
+        // while companion series (48 bars at 185.0 + 1 bar at 189.70) keeps its real positive variance.
+        let mut btc_bars: Vec<OhlcvBar> = (1..=48_i64)
+            .rev()
+            .map(|i| mk_cov_bar(1, BASE_TS - i * STEP_1H, 185.0))
+            .collect();
+        btc_bars.push(mk_cov_bar(1, BASE_TS, 66_120.0));
+
+        let mut sol_bars: Vec<OhlcvBar> = (1..=48_i64)
+            .rev()
+            .map(|i| mk_cov_bar(2, BASE_TS - i * STEP_1H, 185.0))
+            .collect();
+        sol_bars.push(mk_cov_bar(2, BASE_TS, 189.70));
+
+        let mut pair_map: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        pair_map.insert(1, btc_bars);
+        pair_map.insert(2, sol_bars);
+        let pair_cov = compute_covariance_matrix_30d(&pair_map, &[1, 2], 0.60);
+        assert_eq!(pair_cov[0][0], 0.0);
+        assert!(pair_cov[1][1] > 0.0 && pair_cov[1][1] < 1.0);
+
+        // 2. Legitimate severe single-bar moves (-50% and +100%, |r| = 0.693 <= 1.10) stay unmodified.
+        let mut severe_rets = pseudo_returns(720, 77);
+        severe_rets[100] = (0.5_f64).ln();
+        severe_rets[200] = (2.0_f64).ln();
+        let severe_bars = bars_from_returns(3, BASE_TS, &severe_rets);
+        let mut severe_map: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        severe_map.insert(3, severe_bars);
+        let severe_cov = compute_covariance_matrix_30d(&severe_map, &[3], 0.60);
+        let expected_severe_var = sample_ann_var(&severe_rets, 8_760.0);
+        assert!(expected_severe_var < 25.0);
+        assert!(
+            (severe_cov[0][0] - expected_severe_var).abs() < 1e-9 * expected_severe_var.max(1.0),
+            "severe_cov={} expected={expected_severe_var}",
+            severe_cov[0][0]
+        );
+
+        // 3. Corrupt mid-series spike (100.0 -> 10000.0 -> 100.0) excludes both jump & recovery legs.
+        let clean_rets = pseudo_returns(60, 123);
+        let mut spike_bars = bars_from_returns(4, BASE_TS, &clean_rets);
+        spike_bars[30].close *= 100.0;
+        let expected_filtered_rets: Vec<f64> = clean_rets
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != 29 && idx != 30)
+            .map(|(_, &r)| r)
+            .collect();
+        let expected_spike_var = sample_ann_var(&expected_filtered_rets, 8_760.0);
+        let mut spike_map: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        spike_map.insert(4, spike_bars);
+        let spike_cov = compute_covariance_matrix_30d(&spike_map, &[4], 0.60);
+        assert!(
+            (spike_cov[0][0] - expected_spike_var).abs() < 1e-9 * expected_spike_var.max(1.0),
+            "spike_cov={} expected={expected_spike_var}",
+            spike_cov[0][0]
+        );
+
+        // Untimed fallback path also excludes 100.0 -> 10000.0 -> 100.0
+        let mut untimed_spike: Vec<OhlcvBar> = (0..20).map(|_| mk_cov_bar(44, 0, 100.0)).collect();
+        untimed_spike[10].close = 10_000.0;
+        let mut untimed_map: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        untimed_map.insert(44, untimed_spike);
+        let untimed_cov = compute_covariance_matrix_30d(&untimed_map, &[44], 0.60);
+        assert_eq!(untimed_cov[0][0], 0.0);
+
+        // 4. 2-bar series containing only a corrupt discontinuity (100.0 -> 10000.0) falls back cleanly.
+        let two_bars = vec![
+            mk_cov_bar(5, BASE_TS, 100.0),
+            mk_cov_bar(5, BASE_TS + STEP_1H, 10_000.0),
+        ];
+        let mut two_map: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        two_map.insert(5, two_bars);
+        let two_cov = compute_covariance_matrix_30d(&two_map, &[5], 0.60);
+        assert!((two_cov[0][0] - 0.65 * 0.65).abs() < 1e-12);
     }
 
     #[test]

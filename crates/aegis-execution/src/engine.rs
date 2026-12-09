@@ -7851,5 +7851,47 @@ mod tests {
             &btc_plus_sol_bars,
         )
         .is_ok());
+
+        // Wave 3 regression: seeded 48 x 4h bars at 185.0 + live WS candle jump to 66120.0 on BTC
+        // must not explode covariance sigma or block SOL entry on capped $1,000 equity.
+        let mk_wave3_bar = |asset_id: i64, offset_idx: i64, close: f64| OhlcvBar {
+            id: offset_idx + 1,
+            asset_id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: base_ts + offset_idx * 14_400_000,
+            open: close,
+            high: close * 1.01,
+            low: close * 0.99,
+            close,
+            volume: 1_000.0,
+            funding_rate: 0.0,
+            created_at_ms: base_ts,
+            updated_at_ms: base_ts,
+        };
+        let mut wave3_btc_bars: Vec<OhlcvBar> =
+            (0..48).map(|i| mk_wave3_bar(1, i, 185.0)).collect();
+        wave3_btc_bars.push(mk_wave3_bar(1, 48, 66_120.0));
+        let mut wave3_sol_bars: Vec<OhlcvBar> =
+            (0..48).map(|i| mk_wave3_bar(2, i, 185.0)).collect();
+        wave3_sol_bars.push(mk_wave3_bar(2, 48, 189.70));
+        let mut wave3_bars = HashMap::new();
+        wave3_bars.insert(1, wave3_btc_bars);
+        wave3_bars.insert(2, wave3_sol_bars);
+
+        let (wave3_qty, wave3_ntl) = apply_covariance_sigma_gate(
+            &default_risk,
+            1_000.0,
+            &btc_holding,
+            2,
+            OrderSide::Long,
+            1.32,
+            189.70,
+            0.01,
+            2,
+            &wave3_bars,
+        )
+        .expect("Wave 3 BTC 185->66120 discontinuity must not block SOL entry");
+        assert!((wave3_qty - 1.32).abs() < 1e-9);
+        assert!(wave3_ntl > 200.0);
     }
 }
