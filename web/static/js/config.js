@@ -36,6 +36,14 @@ const PRIORITY_CONFIG_KEYS = [
   'max_alo_chase_ticks',
   'alo_chase_threshold_bps',
   's3_event_reversion_budget',
+  'enable_carry_sleeve',
+  's4_carry_budget',
+  'carry_max_pairs',
+  'carry_min_spread_bps',
+  'carry_max_pair_beta_gap',
+  'carry_min_oi_usdc',
+  'carry_min_day_volume_usdc',
+  'carry_max_hold_hours',
   'enable_chop_carry_rv',
   'chop_er_enter_threshold',
   'chop_coin_er24_max',
@@ -67,6 +75,9 @@ export function classifyConfigKeyCategory(key) {
     return 'wallet';
   }
   if (
+    k === 'enable_carry_sleeve' ||
+    k.startsWith('s4_') ||
+    k.startsWith('carry_') ||
     k === 'enable_chop_carry_rv' ||
     k.startsWith('chop_') ||
     k === 'short_bottom_guard_mode' ||

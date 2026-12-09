@@ -491,14 +491,17 @@ export function drawSleeveAttributionCanvas(dash, force = false) {
   const rawS1 = Number(snap.s1_gross_weight ?? 0);
   const rawS2 = Number(snap.s2_gross_weight ?? 0);
   const rawS3 = Number(snap.s3_gross_weight ?? 0);
+  const rawS4 = Number(snap.s4_gross_weight ?? dash?.s4_gross_weight ?? 0);
   const s1 = Number.isFinite(rawS1) ? Math.abs(rawS1) : 0;
   const s2 = Number.isFinite(rawS2) ? Math.abs(rawS2) : 0;
   const s3 = Number.isFinite(rawS3) ? Math.abs(rawS3) : 0;
+  const s4 = Number.isFinite(rawS4) ? Math.abs(rawS4) : 0;
 
   const fp = computeFingerprint([
     s1.toFixed(4),
     s2.toFixed(4),
     s3.toFixed(4),
+    s4.toFixed(4),
     Math.round(w),
     Math.round(h),
   ]);
@@ -512,17 +515,19 @@ export function drawSleeveAttributionCanvas(dash, force = false) {
     { label: 'S1 CARRY-MOM', val: s1, color: '#00f2fe' },
     { label: 'S2 TREND-BRK', val: s2, color: '#10b981' },
     { label: 'S3 EVENT-REV', val: s3, color: '#f59e0b' },
+    { label: 'S4 CARRY-PRS', val: s4, color: '#a78bfa' },
   ];
 
   const padL = 108;
   const padR = 56;
-  const rowH = Math.floor((h - 20) / 3);
-  const maxW = Math.max(1.0, s1 + s2 + s3, 0.85);
+  const topPad = 10;
+  const rowH = Math.floor((h - topPad * 2) / bars.length);
+  const maxW = Math.max(1.0, s1 + s2 + s3 + s4, 0.85);
 
   ctx.font = '700 11px "JetBrains Mono", monospace';
 
   bars.forEach((b, i) => {
-    const yCenter = 16 + i * rowH + rowH / 2;
+    const yCenter = topPad + i * rowH + rowH / 2;
     ctx.fillStyle = '#cbd5e1';
     ctx.fillText(b.label, 8, yCenter + 4);
 
@@ -544,8 +549,8 @@ export function drawSleeveAttributionCanvas(dash, force = false) {
   });
 
   const slCaptionEl = getEl('sleeve-attr-caption');
-  const totalPct = ((s1 + s2 + s3) * 100).toFixed(1);
-  const slSummary = `Gross target sleeve exposure total ${totalPct}% of equity: S1 Carry-Momentum ${(s1 * 100).toFixed(1)}%, S2 Trend-Breakout ${(s2 * 100).toFixed(1)}%, S3 Event-Reversion ${(s3 * 100).toFixed(1)}%.`;
+  const totalPct = ((s1 + s2 + s3 + s4) * 100).toFixed(1);
+  const slSummary = `Gross target sleeve exposure total ${totalPct}% of equity: S1 Carry-Momentum ${(s1 * 100).toFixed(1)}%, S2 Trend-Breakout ${(s2 * 100).toFixed(1)}%, S3 Event-Reversion ${(s3 * 100).toFixed(1)}%, S4 Funding Carry Pairs ${(s4 * 100).toFixed(1)}%.`;
   canvas.setAttribute('aria-label', slSummary);
   if (slCaptionEl) slCaptionEl.textContent = slSummary;
 }

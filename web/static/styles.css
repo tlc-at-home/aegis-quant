@@ -14,6 +14,7 @@
   --border-glow-emerald: rgba(16, 185, 129, 0.42);
   --border-glow-amber: rgba(245, 158, 11, 0.42);
   --border-glow-rose: rgba(244, 63, 94, 0.45);
+  --border-glow-violet: rgba(139, 92, 246, 0.45);
 
   --text-primary: #f8fafc;
   --text-secondary: #cbd5e1;
@@ -1081,32 +1082,47 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
 }
 
 /* Sleeve Attribution Summary Bars under Chart 2 */
+.sleeve-bars-wrap {
+  container-type: inline-size;
+}
+
 .sleeve-bars-list {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@container (min-width: 520px) {
+  .sleeve-bars-list {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .sleeve-stat-box {
-  padding: 10px 12px;
+  padding: 9px 10px;
   border-radius: 8px;
   background: rgba(6, 9, 17, 0.55);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
+  min-width: 0;
 }
 
 .sleeve-stat-box.s1 { border-left: 3px solid var(--neon-cyan); }
 .sleeve-stat-box.s2 { border-left: 3px solid var(--neon-emerald); }
 .sleeve-stat-box.s3 { border-left: 3px solid var(--neon-amber); }
+.sleeve-stat-box.s4 { border-left: 3px solid var(--neon-violet); }
 
 .sleeve-stat-name {
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text-muted);
   text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sleeve-stat-val {
-  font-size: 13.5px;
+  font-size: 12px;
   font-weight: 800;
   margin-top: 3px;
   font-variant-numeric: tabular-nums;
@@ -1420,6 +1436,12 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   border: 1px solid var(--border-glow-cyan);
 }
 
+.status-pill.carry {
+  background: var(--neon-violet-soft);
+  color: #c4b5fd;
+  border: 1px solid var(--border-glow-violet);
+}
+
 .sleeve-mix-pills {
   display: inline-flex;
   align-items: center;
@@ -1449,6 +1471,12 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   background: rgba(245, 158, 11, 0.14);
   color: #fbbf24;
   border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.sp-tag.s4 {
+  background: var(--neon-violet-soft);
+  color: #c4b5fd;
+  border: 1px solid rgba(139, 92, 246, 0.42);
 }
 
 .pnl-pos { color: var(--pnl-profit); font-weight: 700; }
@@ -1489,15 +1517,25 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
 .tab-buttons {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
   gap: 8px;
+  padding-block-end: 2px;
+  scroll-snap-type: inline proximity;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 242, 254, 0.35) transparent;
 }
 
 .tab-btn {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 8px 14px;
+  padding: 8px 13px;
   border-radius: 8px;
   background: rgba(6, 9, 17, 0.6);
   border: 1px solid var(--border-subtle);
@@ -1505,8 +1543,9 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 700;
+  white-space: nowrap;
   cursor: pointer;
-  transition: all 0.18s ease;
+  transition: color 0.18s ease, background-color 0.18s ease, border-color 0.18s ease;
 }
 
 .tab-btn:hover {
@@ -1514,11 +1553,33 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   color: #fff;
 }
 
-.tab-btn.active {
+.tab-btn:focus-visible {
+  outline: 2px solid var(--neon-cyan);
+  outline-offset: 2px;
+}
+
+.tab-btn.active,
+.tab-btn[aria-selected="true"] {
   background: linear-gradient(135deg, rgba(0, 242, 254, 0.18), rgba(16, 185, 129, 0.15));
   border-color: var(--border-glow-cyan);
   color: var(--neon-cyan);
   box-shadow: 0 0 14px rgba(0, 242, 254, 0.18);
+}
+
+.tab-btn.active::after,
+.tab-btn[aria-selected="true"]::after {
+  content: '';
+  position: absolute;
+  inset: auto 8px 0;
+  border-block-end: 2px solid currentColor;
+}
+
+.tab-btn[data-tab="s4"].active,
+.tab-btn[data-tab="s4"][aria-selected="true"] {
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.24), rgba(0, 242, 254, 0.12));
+  border-color: var(--border-glow-violet);
+  color: #c4b5fd;
+  box-shadow: 0 0 14px rgba(139, 92, 246, 0.22);
 }
 
 .tab-count {
@@ -1553,11 +1614,12 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   box-shadow: 0 0 10px rgba(0, 242, 254, 0.2);
 }
 
-.tab-pane {
+.tab-pane,
+.tab-pane[hidden] {
   display: none;
 }
 
-.tab-pane.active {
+.tab-pane.active:not([hidden]) {
   display: block;
 }
 
@@ -3091,6 +3153,8 @@ dialog.aegis-native-dialog.run-mode-modal {
 .text-emerald-bold { color: #34d399; font-weight: 700; }
 .text-amber { color: #fbbf24; }
 .text-amber-bold { color: #fbbf24; font-weight: 700; }
+.text-violet { color: #c4b5fd; }
+.text-violet-bold { color: #c4b5fd; font-weight: 700; }
 .text-strong-white { font-weight: 700; color: #fff; }
 
 .swatch-cyan { background: #00f2fe; }
@@ -3098,7 +3162,7 @@ dialog.aegis-native-dialog.run-mode-modal {
 .swatch-amber { background: #f59e0b; }
 .swatch-violet { background: #8b5cf6; }
 
-.canvas-wrapper-sleeve { height: 165px; }
+.canvas-wrapper-sleeve { height: 184px; }
 .glass-panel-compact { padding: 12px 18px; gap: 10px; }
 .panel-header-compact { padding-bottom: 8px; }
 .console-subhead-cyan { margin-bottom: 8px; font-weight: 700; color: var(--neon-cyan); }
@@ -3794,6 +3858,10 @@ dialog.aegis-native-dialog.run-mode-modal {
   .pnl-ret-pill.pos,
   .pnl-ret-pill.neg,
   .pnl-ret-pill.flat,
+  .sp-tag,
+  .sleeve-stat-box,
+  .status-pill,
+  .tab-btn,
   .vault-segregated-tag,
   .vault-segregated-tag.pnl-pos,
   .vault-segregated-tag.pnl-neg,

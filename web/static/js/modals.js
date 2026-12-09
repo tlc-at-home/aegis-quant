@@ -1672,7 +1672,7 @@ const RUN_MODE_DESCRIPTIONS = {
   DRAIN: {
     title: '🟡 DRAIN MODE ACTIVE — GRACEFUL WIND-DOWN (CLOSE-ONLY)',
     summary:
-      'Resting WORKING entry orders cancelled and new entries blocked. Existing OPEN holdings remain guarded by 1s SL/TP and close normally on S1/S2/S3 exit signals.',
+      'Resting WORKING entry orders cancelled and new entries blocked. Existing OPEN holdings remain guarded by 1s SL/TP and close normally on S1/S2/S3/S4 exit signals.',
   },
   PAUSED: {
     title: '🟠 STRATEGY PAUSED — HOLD & GUARD MODE',

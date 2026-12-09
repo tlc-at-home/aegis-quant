@@ -396,6 +396,7 @@ function renderKpiCards(dash, force = false) {
     dash?.vault_info?.total_vault_equity_usdc,
     dash?.attached_tpsl_order_count,
     dash?.exchange_open_orders_count,
+    dash?.s4_gross_weight,
     maxGrossCap,
   ]);
   if (!force && !isSectionDirty('kpi-cards', fp)) return;
@@ -622,7 +623,8 @@ function renderKpiCards(dash, force = false) {
   const s1Gross = Math.abs(toFiniteNumber(snap.s1_gross_weight) ?? 0);
   const s2Gross = Math.abs(toFiniteNumber(snap.s2_gross_weight) ?? 0);
   const s3Gross = Math.abs(toFiniteNumber(snap.s3_gross_weight) ?? 0);
-  const sleeveTotal = s1Gross + s2Gross + s3Gross;
+  const s4Gross = Math.abs(toFiniteNumber(snap.s4_gross_weight ?? dash?.s4_gross_weight) ?? 0);
+  const sleeveTotal = s1Gross + s2Gross + s3Gross + s4Gross;
   setTxt('sleeve-total-gross', `Total Gross: ${(sleeveTotal * 100.0).toFixed(1)}%`);
 
   const fmtSleeveBox = (w) => {
@@ -636,6 +638,7 @@ function renderKpiCards(dash, force = false) {
   setTxt('sleeve-s1-weight', fmtSleeveBox(s1Gross));
   setTxt('sleeve-s2-weight', fmtSleeveBox(s2Gross));
   setTxt('sleeve-s3-weight', fmtSleeveBox(s3Gross));
+  setTxt('sleeve-s4-weight', fmtSleeveBox(s4Gross));
 }
 
 function applyDashboardPayload(dash, forceConfig = false) {
@@ -823,14 +826,27 @@ function initSortableTables() {
   });
 }
 
-function switchExplorerTab(tabName) {
+function switchExplorerTab(tabName, { focusTab = false } = {}) {
   state.activeTab = tabName;
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.getAttribute('data-tab') === tabName);
+  let activeBtn = null;
+  document.querySelectorAll('.tab-btn[data-tab]').forEach((btn) => {
+    const isActive = btn.getAttribute('data-tab') === tabName;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    btn.tabIndex = isActive ? 0 : -1;
+    if (isActive) activeBtn = btn;
   });
   document.querySelectorAll('.tab-pane').forEach((pane) => {
-    pane.classList.toggle('active', pane.id === `tab-pane-${tabName}`);
+    const isActive = pane.id === `tab-pane-${tabName}`;
+    pane.classList.toggle('active', isActive);
+    pane.hidden = !isActive;
   });
+  if (activeBtn) {
+    if (focusTab) activeBtn.focus();
+    if (typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
   if (state.dashboard) {
     if (tabName === 'config') {
       invalidateSection('config-tab');
@@ -844,6 +860,28 @@ function switchExplorerTab(tabName) {
       renderExplorerTabs(state.dashboard, true);
     }
   }
+}
+
+function initExplorerTabKeyboardNav() {
+  const tablist = document.querySelector('.tab-buttons[role="tablist"]');
+  if (!tablist || tablist.dataset.kbWired === 'true') return;
+  tablist.dataset.kbWired = 'true';
+  tablist.addEventListener('keydown', (evt) => {
+    const tabs = Array.from(tablist.querySelectorAll('.tab-btn[data-tab]'));
+    if (tabs.length === 0) return;
+    const curIdx = tabs.indexOf(document.activeElement);
+    if (curIdx === -1) return;
+    let nextIdx = -1;
+    if (evt.key === 'ArrowRight') nextIdx = (curIdx + 1) % tabs.length;
+    else if (evt.key === 'ArrowLeft') nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    else if (evt.key === 'Home') nextIdx = 0;
+    else if (evt.key === 'End') nextIdx = tabs.length - 1;
+    if (nextIdx !== -1) {
+      evt.preventDefault();
+      const nextTab = tabs[nextIdx].getAttribute('data-tab');
+      if (nextTab) switchExplorerTab(nextTab, { focusTab: true });
+    }
+  });
 }
 
 configureApiHooks({
@@ -1292,6 +1330,7 @@ document.addEventListener('click', (evt) => {
 document.addEventListener('DOMContentLoaded', async () => {
   initDomRegistry();
   initSortableTables();
+  initExplorerTabKeyboardNav();
   initPnlBreakdownPopover();
   initVaultModalDialogAndForm();
   initRunModeModal();
