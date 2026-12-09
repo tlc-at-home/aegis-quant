@@ -7178,6 +7178,8 @@ fn test_n6_funding_entry_timing_defers_adverse_pre_settlement_without_l2_fetch()
         .unwrap();
     db.set_config_value("funding_entry_defer_window_sec", "900", None)
         .unwrap();
+    db.set_config_value("max_adverse_entry_funding_rate_hourly", "0.0003", None)
+        .unwrap();
 
     let sol_id = db
         .upsert_exchange_asset(&AssetUpsertInput {
@@ -7190,7 +7192,7 @@ fn test_n6_funding_entry_timing_defers_adverse_pre_settlement_without_l2_fetch()
             mark_price: 100.0,
             mid_price: 100.0,
             oracle_price: 100.0,
-            funding_rate_hourly: 0.0005, // adverse for LONG (+5 bps/hr >= 1 bps/hr)
+            funding_rate_hourly: 0.0002, // adverse for LONG (+2 bps/hr: >= 1 bps/hr N6 floor, < 3 bps/hr W4 cap)
             day_volume_usdc: 20_000_000.0,
             open_interest_usdc: 5_000_000.0,
             prev_day_price: 99.0,
@@ -7212,7 +7214,7 @@ fn test_n6_funding_entry_timing_defers_adverse_pre_settlement_without_l2_fetch()
             low: 99.0,
             close: 100.0,
             volume: 1000.0,
-            funding_rate: 0.0005,
+            funding_rate: 0.0002,
         })
         .collect();
     db.upsert_ohlcv_bars(&bars).unwrap();
