@@ -4659,7 +4659,7 @@ async fn test_v2_1_run_mode_endpoint_guard_and_dashboard_exposure() {
 
     let app = create_web_router(db.clone(), None);
 
-    // 1. Health & Dashboard report v2.1.0 and ACTIVE run mode initially
+    // 1. Health & Dashboard report v2.2.0 and ACTIVE run mode initially
     let res_health = app
         .clone()
         .oneshot(
@@ -4677,7 +4677,7 @@ async fn test_v2_1_run_mode_endpoint_guard_and_dashboard_exposure() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(health_json["platform_version"], "2.1.0");
+    assert_eq!(health_json["platform_version"], "2.2.0");
     assert_eq!(health_json["trading_run_mode"], "ACTIVE");
 
     // 2. Attempting STANDBY via POST /api/v1/run-mode or /api/v1/config with an OPEN position fails with 400
@@ -4800,7 +4800,7 @@ async fn test_v2_1_run_mode_endpoint_guard_and_dashboard_exposure() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(dash_json["platform_version"], "2.1.0");
+    assert_eq!(dash_json["platform_version"], "2.2.0");
     assert_eq!(dash_json["trading_run_mode"], "STANDBY");
     assert_eq!(dash_json["trading_run_mode_reason"], "API key rotation");
     assert_eq!(dash_json["priority_monitor_health"]["status"], "STANDBY");

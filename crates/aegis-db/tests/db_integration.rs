@@ -5587,3 +5587,158 @@ fn test_sleeve_s4_views_and_position_attribution_separate_from_s3() {
     assert!((avax_ord.s4_weight_contrib - (-0.1388)).abs() < 1e-6);
     assert_eq!(avax_ord.s3_weight_contrib, 0.0);
 }
+
+#[test]
+fn test_ohlcv_funding_preservation_and_causal_backfill() {
+    let db = DatabaseManager::new_isolated_test(None).expect("isolated test DB");
+    let eth_id = db
+        .upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "ETH".to_string(),
+            asset_index: 1,
+            sz_decimals: 3,
+            tick_size: 0.1,
+            lot_step_size: 0.001,
+            max_leverage: 25.0,
+            mark_price: 3000.0,
+            mid_price: 3000.0,
+            oracle_price: 3000.0,
+            funding_rate_hourly: 0.00005,
+            day_volume_usdc: 500_000_000.0,
+            open_interest_usdc: 200_000_000.0,
+            prev_day_price: 2950.0,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: false,
+        })
+        .expect("upsert ETH");
+
+    let h = 3_600_000_i64;
+    let tf_4h = 4 * h;
+    let t0 = 1_700_000_000_000_i64;
+    let t1 = t0 + tf_4h;
+    let t2 = t0 + 2 * tf_4h;
+
+    // Seed three 4h candles with 0.0 funding (simulating live candle refresh)
+    db.upsert_ohlcv_bars(&[
+        BarUpsertInput {
+            asset_id: eth_id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t0,
+            open: 2990.0,
+            high: 3010.0,
+            low: 2980.0,
+            close: 3000.0,
+            volume: 10_000_000.0,
+            funding_rate: 0.0,
+        },
+        BarUpsertInput {
+            asset_id: eth_id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t1,
+            open: 3000.0,
+            high: 3030.0,
+            low: 2995.0,
+            close: 3020.0,
+            volume: 12_000_000.0,
+            funding_rate: 0.0,
+        },
+        BarUpsertInput {
+            asset_id: eth_id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t2,
+            open: 3020.0,
+            high: 3040.0,
+            low: 3010.0,
+            close: 3035.0,
+            volume: 9_000_000.0,
+            funding_rate: 0.000075,
+        },
+    ])
+    .expect("initial upsert");
+
+    // Causally backfill funding across t0 (starts mid-bar at t0 + 1h) and t1;
+    // leave t2 out of the event range so its existing funding stays untouched.
+    let updated = db
+        .backfill_ohlcv_funding_rates(
+            eth_id,
+            "4h",
+            &[
+                (t0 + h, 0.00010),
+                (t0 + 2 * h, 0.00020),
+                (t0 + 3 * h, 0.00030),
+                (t1, -0.00040),
+                (t1 + 2 * h, -0.00020),
+                (t1 + h, f64::NAN), // non-finite ignored
+            ],
+        )
+        .expect("backfill should succeed");
+    assert_eq!(updated, 2);
+
+    // Unsupported timeframe fails with Validation error
+    assert!(matches!(
+        db.backfill_ohlcv_funding_rates(eth_id, "7h", &[(t0, 0.0001)]),
+        Err(AegisError::Validation(_))
+    ));
+
+    let bars = db.get_ohlcv_bars(eth_id, "4h", 10).expect("load bars");
+    assert_eq!(bars.len(), 3);
+    assert!((bars[0].funding_rate - 0.00020).abs() < 1e-9);
+    assert!((bars[1].funding_rate - (-0.00030)).abs() < 1e-9);
+    assert!((bars[2].funding_rate - 0.000075).abs() < 1e-9);
+
+    // Subsequent candle refresh with funding_rate = 0.0 must preserve backfilled positive & negative rates,
+    // while a non-zero funding_rate must update the row.
+    db.upsert_ohlcv_bars(&[
+        BarUpsertInput {
+            asset_id: eth_id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t0,
+            open: 2990.0,
+            high: 3015.0,
+            low: 2980.0,
+            close: 3005.0,
+            volume: 10_500_000.0,
+            funding_rate: 0.0,
+        },
+        BarUpsertInput {
+            asset_id: eth_id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t1,
+            open: 3000.0,
+            high: 3035.0,
+            low: 2995.0,
+            close: 3025.0,
+            volume: 12_500_000.0,
+            funding_rate: 0.0,
+        },
+        BarUpsertInput {
+            asset_id: eth_id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t2,
+            open: 3020.0,
+            high: 3045.0,
+            low: 3010.0,
+            close: 3042.0,
+            volume: 9_500_000.0,
+            funding_rate: 0.000125,
+        },
+    ])
+    .expect("refresh upsert");
+
+    let refreshed = db.get_ohlcv_bars(eth_id, "4h", 10).expect("reload bars");
+    assert_eq!(refreshed.len(), 3);
+    assert!((refreshed[0].close - 3005.0).abs() < 1e-6);
+    assert!(
+        (refreshed[0].funding_rate - 0.00020).abs() < 1e-9,
+        "0.0 refresh must preserve positive backfilled funding"
+    );
+    assert!((refreshed[1].close - 3025.0).abs() < 1e-6);
+    assert!(
+        (refreshed[1].funding_rate - (-0.00030)).abs() < 1e-9,
+        "0.0 refresh must preserve negative backfilled funding"
+    );
+    assert!(
+        (refreshed[2].funding_rate - 0.000125).abs() < 1e-9,
+        "non-zero refresh must update funding_rate"
+    );
+}

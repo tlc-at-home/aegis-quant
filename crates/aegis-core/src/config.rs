@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "2.1.0";
+pub const PLATFORM_VERSION: &str = "2.2.0";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
 /// Seeded by default at `Extreme (1.85x)` per Rev 3.1 architecture spec.
@@ -416,7 +416,7 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "2.1.0", "string", "Aegis Quant v2.1 Modular Multi-Sleeve Engine"),
+        ("platform_version", "2.2.0", "string", "Aegis Quant v2.2 Modular Multi-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
         ("trading_run_mode_reason", "", "string", "Operator reason or audit note for the latest trading_run_mode transition"),
@@ -437,6 +437,8 @@ pub fn default_v2_system_config_seeds(
         ("live_exchange_equity_usdc", "0.0", "float", "Live Hyperliquid perp accountValue in USDC continuously synced by reconciler"),
         ("live_exchange_equity_synced_at_ms", "0", "int", "Timestamp (ms) of latest successful Hyperliquid clearinghouseState equity sync"),
         ("live_exchange_margin_used_usdc", "0.0", "float", "Latest synced Hyperliquid perp marginSummary.totalMarginUsed in USDC"),
+        ("live_exchange_maintenance_margin_usdc", "0.0", "float", "Latest synced Hyperliquid perp maintenance margin used in USDC"),
+        ("min_maintenance_margin_buffer_mult", "3.0", "float", "Minimum ratio of live equity to maintenance margin required before blocking risk-increasing entries (1.5-10.0)"),
         ("live_exchange_withdrawable_usdc", "0.0", "float", "Latest synced Hyperliquid perp withdrawable USDC balance"),
         ("live_exchange_open_orders_count", "0", "int", "Total resting Hyperliquid open orders from last reconcile (entry ALO + SL/TP triggers + passive closes)"),
         ("live_exchange_spot_usdc", "0.0", "float", "Latest synced Hyperliquid spot USDC balance (informational; segregated from perp margin)"),
@@ -466,6 +468,9 @@ pub fn default_v2_system_config_seeds(
         ("min_entry_l2_depth_mult", "1.5", "float", "Minimum 15bps L2 book depth multiplier relative to target order notional on both sides"),
         ("min_entry_l2_depth_usdc", "150.0", "float", "Minimum absolute 15bps L2 book depth floor in USDC on both bid and ask sides"),
         ("max_daily_drawdown_pct", "0.15", "float", "Maximum 24h peak-to-trough uncapped equity drawdown fraction before halting new entries"),
+        ("drawdown_tier1_pct", "0.05", "float", "Peak-to-trough drawdown threshold ratcheting gross exposure multiplier to 0.50x (5% default; 0.01-0.50)"),
+        ("drawdown_tier2_pct", "0.10", "float", "Peak-to-trough drawdown threshold ratcheting gross exposure multiplier to 0.25x and freezing weakest sleeve (10% default; 0.02-0.75)"),
+        ("drawdown_high_watermark_usdc", "0.0", "float", "Persisted uncapped equity high-watermark in USDC tracked by the graduated drawdown state machine"),
         ("min_equity_halt_usdc", "50.0", "float", "Minimum live equity floor in USDC below which ruin-halt blocks all new entries (R14-M12)"),
         ("risk_per_trade_equity_pct", "0.01", "float", "Risk-parity per-trade equity risk budget fraction (1.0% extreme default; matches the 25% weight cap at a 4% stop; 0.0 disables the cap)"),
         ("max_portfolio_heat_pct", "0.12", "float", "Maximum aggregate open stop-loss risk as a fraction of equity (12% default)"),
@@ -483,18 +488,33 @@ pub fn default_v2_system_config_seeds(
         ("eligibility_exit_hysteresis_mult", "0.75", "float", "Schmitt-trigger exit liquidity floor multiplier for already-eligible or held assets (0.50-1.00; 0.75 = stay eligible down to 75% of entry vol/OI floor)"),
         ("enforce_cross_margin_before_entry", "true", "bool", "Enforce Hyperliquid cross margin via activeAssetData + updateLeverage before placing any flat live entry order (fail closed on error)"),
         ("target_cross_leverage", "10", "int", "Target cross-margin leverage integer (1-50, clamped to asset max_leverage) sent when switching isolated assets to cross margin"),
-        ("s1_carry_mom_budget", "0.45", "float", "Sleeve 1 (Cross-Sectional Carry-Momentum & Beta Hedge) base portfolio weight budget"),
-        ("s2_trend_breakout_budget", "0.40", "float", "Sleeve 2 (Breadth-Confirmed Multi-Speed Trend & Live 3s Breakout) base portfolio weight budget"),
+        ("s1_carry_mom_budget", "0.40", "float", "Sleeve 1 (Cross-Sectional Carry-Momentum & Beta Hedge) base portfolio weight budget"),
+        ("s2_trend_breakout_budget", "0.35", "float", "Sleeve 2 (Breadth-Confirmed Multi-Speed Trend & Live 3s Breakout) base portfolio weight budget"),
         ("s3_event_reversion_budget", "0.10", "float", "Sleeve 3 (Live Capitulation Flush & Funding Dislocation) base portfolio weight budget"),
+        ("s1_residual_momentum_enabled", "true", "bool", "Use BTC-residualized returns for Sleeve 1 cross-sectional momentum scoring when BTC bars are available"),
+        ("s1_momentum_weight", "0.55", "float", "Explicit blend weight on Sleeve 1 momentum score relative to orthogonal carry score (0.0-1.0)"),
+        ("s1_carry_weight", "0.45", "float", "Explicit blend weight on Sleeve 1 orthogonal funding carry score relative to momentum score (0.0-1.0)"),
+        ("s2_continuous_scoring_enabled", "true", "bool", "Enable continuous ATR-normalized trend gap scoring in Sleeve 2 alongside discrete trend alignment"),
+        ("enable_funding_forecast_model", "true", "bool", "Enable predictive hourly funding forecast model blending EWMA, predicted/premium, spot, and OI pressure"),
+        ("enable_dynamic_sleeve_allocation", "true", "bool", "Dynamically tilt sleeve budgets toward trailing risk-adjusted Sharpe shrunk toward static priors"),
+        ("dynamic_sleeve_lookback_days", "90", "int", "Trailing lookback window in days for dynamic sleeve Sharpe estimation (14-365)"),
+        ("dynamic_sleeve_shrinkage", "0.50", "float", "Shrinkage weight toward static sleeve budget priors in dynamic allocation (0.0-1.0)"),
         ("enable_carry_sleeve", "true", "bool", "Enable the dedicated delta-neutral funding carry sleeve (Sleeve 4)"),
         ("s4_carry_budget", "0.15", "float", "Sleeve 4 delta-neutral carry sleeve gross portfolio weight budget (0.15 default)"),
-        ("carry_max_pairs", "2", "int", "Maximum simultaneous delta-neutral carry pairs (1-4)"),
-        ("carry_min_spread_bps", "10.0", "float", "Minimum long/short hourly funding spread in bps required to open a carry pair"),
+        ("carry_max_pairs", "3", "int", "Maximum simultaneous delta-neutral carry pairs (1-4)"),
+        ("carry_min_spread_bps", "0.75", "float", "Minimum net long/short hourly funding spread in bps required to open a carry pair (0.75 bps/hr default)"),
+        ("carry_min_hold_edge_mult", "2.0", "float", "Minimum expected 24h carry spread multiple over round-trip execution cost required to open a carry pair (0.5-10.0)"),
+        ("carry_spread_compress_exit_ratio", "0.50", "float", "Minimum fraction of entry funding spread below which an open carry pair exits on spread compression (0.10-0.95)"),
+        ("carry_flip_exit_hours", "2.0", "float", "Maximum consecutive hours a carry pair funding spread may remain inverted before exiting (0.5-24.0)"),
+        ("carry_sl_pct", "0.018", "float", "Fixed fractional protective basis stop-loss distance for Sleeve 4 carry pair legs (1.8% default)"),
+        ("carry_unhedged_max_hold_hours", "2.0", "float", "Maximum hold hours to retain an unhedged Sleeve 4 carry leg when no opposite hedge exists (0.0 disables; 2.0 recommended)"),
         ("carry_max_pair_beta_gap", "0.25", "float", "Maximum absolute market-beta gap between the two legs of a carry pair"),
         ("carry_min_oi_usdc", "15000000.0", "float", "Minimum open interest in USDC for carry-pair candidates ($15M)"),
         ("carry_min_day_volume_usdc", "2000000.0", "float", "Minimum 24h USDC volume for carry-pair candidates ($2M)"),
         ("carry_max_hold_hours", "120.0", "float", "Maximum hold hours before recycling a carry pair (5 days)"),
         ("enable_beta_neutralization", "true", "bool", "Scale same-side exposure on high-beta names toward the portfolio beta-neutral projection"),
+        ("beta_neutralization_mode", "subspace_projection", "string", "Portfolio beta neutralization mode: subspace_projection, btc_hedge_leg, or beta_tilt"),
+        ("max_portfolio_sigma_pct", "0.10", "float", "Maximum annualized portfolio covariance volatility ceiling (10% default; 0.02-0.50)"),
         ("portfolio_vol_target", "0.30", "float", "Target annualised portfolio volatility for the gross multiplier (0 disables)"),
         ("vol_target_min_mult", "0.40", "float", "Minimum volatility-target gross multiplier"),
         ("vol_target_max_mult", "1.40", "float", "Maximum volatility-target gross multiplier"),
@@ -558,6 +578,9 @@ pub fn default_v2_system_config_seeds(
         ("take_profit_atr_mult", "2.8", "float", "Take-profit target distance multiplier in ATR units (~1.27x reward-to-risk vs 2.2x ATR stop)"),
         ("take_profit_default_pct", "0.055", "float", "Default take-profit target distance fraction of entry price (5.5%)"),
         ("max_take_profit_pct", "0.085", "float", "Maximum take-profit target distance fraction of reference price (0.0 disables cap; 0.085 recommended)"),
+        ("partial_tp_1r_enabled", "true", "bool", "Take partial take-profit on directional positions once unrealized excursion reaches partial_tp_1r_trigger_r"),
+        ("partial_tp_1r_trigger_r", "1.0", "float", "Unrealized excursion multiple in R-units triggering partial take-profit trim (0.5-3.0)"),
+        ("partial_tp_1r_fraction", "0.45", "float", "Fraction of open directional position closed on 1R partial take-profit trigger (0.10-0.75)"),
         ("stop_out_cooldown_sec", "1800", "int", "Post-stop-out asset cooldown duration in seconds (30 minutes)"),
         ("max_alo_chase_ticks", "3", "int", "Maximum 1-second ALO maker limit chase attempts before IOC crossing or cancel"),
         ("alo_chase_threshold_bps", "8.0", "float", "Mid-price drift threshold in basis points triggering a 1s ALO limit price chase"),
@@ -576,6 +599,17 @@ pub fn default_v2_system_config_seeds(
         ("candle_refresh_max_assets", "30", "int", "Maximum non-active top-volume assets refreshed per candle cycle"),
         ("backtest_warmup_bars", "24", "int", "Number of warmup bars preceding backtest evaluation window (1-500)"),
         ("backtest_cost_stress_mult", "1.0", "float", "Cost-stress multiplier applied to backtest maker/taker fees and slippage (1.0-5.0)"),
+        ("backtest_half_spread_bps", "1.5", "float", "Simulated half bid-ask spread in bps applied to backtest fill execution modeling (0.0-50.0)"),
+        ("backtest_impact_coeff_bps", "8.0", "float", "Simulated square-root market impact coefficient in bps for backtest fill modeling (0.0-100.0)"),
+        ("backtest_simulated_latency_ms", "200", "int", "Simulated order submission latency in milliseconds for backtest fill modeling (0-5000)"),
+        ("backtest_enable_queue_partial_fills", "true", "bool", "Simulate passive maker queue priority and partial fills during historical backtests"),
+        ("enable_twap_execution", "true", "bool", "Route large or thin-book orders via Hyperliquid native TWAP slices when walk-cost thresholds trigger"),
+        ("twap_min_notional_usdc", "50000.0", "float", "Minimum order notional in USDC triggering native Hyperliquid TWAP execution ($50k default)"),
+        ("twap_min_depth_fraction", "0.05", "float", "Minimum order notional fraction of 15bps L2 depth triggering native Hyperliquid TWAP execution (0.005-1.0)"),
+        ("twap_duration_minutes", "15", "int", "Default Hyperliquid native TWAP execution duration in minutes (5-10080)"),
+        ("twap_randomize", "true", "bool", "Randomize Hyperliquid native TWAP slice timing intervals to reduce footprint"),
+        ("enable_scale_order_entries", "false", "bool", "Split qualifying passive entries across laddered post-only ALO scale limit orders"),
+        ("walk_cost_impact_coeff_bps", "8.0", "float", "Square-root market impact coefficient in bps used by live order walk-cost capping (0.0-100.0)"),
         ("signal_timeframe", "4h", "string", "Canonical bar timeframe used for multi-sleeve signal generation and ATR stops (1m, 5m, 15m, 1h, 4h, 1d)"),
         ("wall_clock_normalize_indicators", "true", "bool", "Normalize indicator lookbacks by bar duration wall-clock time across timeframes"),
         ("s3_strict_admission_enabled", "true", "bool", "Enforce strict Sleeve 3 capitulation flush and funding dislocation admission filters"),
@@ -598,6 +632,10 @@ pub fn default_v2_system_config_seeds(
         ("funding_entry_timing_enabled", "true", "bool", "Defer entries shortly before adverse hourly funding settlement when enabled"),
         ("funding_entry_defer_min_rate_hourly", "0.0001", "float", "Minimum adverse hourly funding rate threshold triggering entry deferral (0.0-0.05)"),
         ("funding_entry_defer_window_sec", "900", "int", "Seconds before hourly funding settlement within which adverse entries are deferred (0-3600)"),
+        ("enable_funding_hold_cost_gate", "true", "bool", "Block fresh directional entries when projected holding funding cost erodes expected signal edge"),
+        ("expected_directional_hold_hours", "8.0", "float", "Expected directional holding horizon in hours used to estimate cumulative funding carry cost (1.0-168.0)"),
+        ("funding_exit_timing_enabled", "true", "bool", "Defer non-emergency signal exits shortly before favorable hourly funding settlement when enabled"),
+        ("funding_exit_defer_window_sec", "900", "int", "Seconds before hourly funding settlement within which favorable-carry signal exits are deferred (0-3600)"),
         ("max_adverse_entry_funding_rate_hourly", "0.0003", "float", "Hard ceiling on adverse hourly funding rate blocking non-S3 entries (0.0 disables hard cap; 0.0003 recommended)"),
         ("hl_websocket_enabled", "true", "bool", "Enable 2-connection Hyperliquid WebSocket Market+User cache with REST fallback"),
         ("retention_snapshots_days", "7", "int", "Days to retain intraday portfolio_snapshots (daily YTD anchors preserved 400d)"),
@@ -764,8 +802,29 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "chop_exit_counter_breadth_directional"
         | "enforce_cross_margin_before_entry"
         | "enable_carry_sleeve"
-        | "enable_beta_neutralization" => {
+        | "enable_beta_neutralization"
+        | "enable_funding_hold_cost_gate"
+        | "funding_exit_timing_enabled"
+        | "s1_residual_momentum_enabled"
+        | "s2_continuous_scoring_enabled"
+        | "enable_funding_forecast_model"
+        | "partial_tp_1r_enabled"
+        | "enable_dynamic_sleeve_allocation"
+        | "enable_twap_execution"
+        | "twap_randomize"
+        | "enable_scale_order_entries"
+        | "backtest_enable_queue_partial_fills" => {
             parse_bool_strict(clean_key, clean_val)?;
+        }
+        "beta_neutralization_mode" => {
+            if !matches!(
+                clean_val.to_ascii_lowercase().as_str(),
+                "subspace_projection" | "btc_hedge_leg" | "beta_tilt"
+            ) {
+                return Err(AegisError::Validation(format!(
+                    "Invalid beta_neutralization_mode '{clean_val}': expected subspace_projection, btc_hedge_leg, or beta_tilt"
+                )));
+            }
         }
         "signal_timeframe" => {
             if !matches!(clean_val, "1m" | "5m" | "15m" | "1h" | "4h" | "1d") {
@@ -1166,7 +1225,73 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
             parse_i64_bounded(clean_key, clean_val, 1, 4)?;
         }
         "carry_min_spread_bps" => {
-            parse_f64_bounded(clean_key, clean_val, 1.0, 200.0)?;
+            parse_f64_bounded(clean_key, clean_val, 0.1, 200.0)?;
+        }
+        "carry_min_hold_edge_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 0.5, 10.0)?;
+        }
+        "carry_spread_compress_exit_ratio" => {
+            parse_f64_bounded(clean_key, clean_val, 0.1, 0.95)?;
+        }
+        "carry_flip_exit_hours" => {
+            parse_f64_bounded(clean_key, clean_val, 0.5, 24.0)?;
+        }
+        "carry_sl_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.005, 0.10)?;
+        }
+        "carry_unhedged_max_hold_hours" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 72.0)?;
+        }
+        "expected_directional_hold_hours" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 168.0)?;
+        }
+        "funding_exit_defer_window_sec" => {
+            parse_i64_bounded(clean_key, clean_val, 0, 3_600)?;
+        }
+        "s1_momentum_weight" | "s1_carry_weight" | "dynamic_sleeve_shrinkage" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1.0)?;
+        }
+        "max_portfolio_sigma_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.02, 0.50)?;
+        }
+        "partial_tp_1r_trigger_r" => {
+            parse_f64_bounded(clean_key, clean_val, 0.5, 3.0)?;
+        }
+        "partial_tp_1r_fraction" => {
+            parse_f64_bounded(clean_key, clean_val, 0.10, 0.75)?;
+        }
+        "dynamic_sleeve_lookback_days" => {
+            parse_i64_bounded(clean_key, clean_val, 14, 365)?;
+        }
+        "drawdown_tier1_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.01, 0.50)?;
+        }
+        "drawdown_tier2_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.02, 0.75)?;
+        }
+        "drawdown_high_watermark_usdc" | "live_exchange_maintenance_margin_usdc" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1e12)?;
+        }
+        "min_maintenance_margin_buffer_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 1.5, 10.0)?;
+        }
+        "twap_min_notional_usdc" => {
+            parse_f64_bounded(clean_key, clean_val, 100.0, 1e9)?;
+        }
+        "twap_min_depth_fraction" => {
+            parse_f64_bounded(clean_key, clean_val, 0.005, 1.0)?;
+        }
+        "twap_duration_minutes" => {
+            parse_i64_bounded(clean_key, clean_val, 5, 10_080)?;
+        }
+        "walk_cost_impact_coeff_bps" | "backtest_impact_coeff_bps" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 100.0)?;
+        }
+        "backtest_half_spread_bps" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 50.0)?;
+        }
+        "backtest_simulated_latency_ms" => {
+            parse_i64_bounded(clean_key, clean_val, 0, 5_000)?;
         }
         "carry_max_pair_beta_gap" => {
             parse_f64_bounded(clean_key, clean_val, 0.05, 1.0)?;
@@ -1347,7 +1472,54 @@ mod tests {
         assert_eq!(find("profit_gate_signal_exits"), Some("false"));
         assert_eq!(find("signal_exit_min_net_profit_pct"), Some("0.0025"));
         assert_eq!(find("max_entry_spread_bps"), Some("10.0"));
+        assert_eq!(find("s1_carry_mom_budget"), Some("0.40"));
+        assert_eq!(find("s2_trend_breakout_budget"), Some("0.35"));
         assert_eq!(find("s3_event_reversion_budget"), Some("0.10"));
+        assert_eq!(find("s4_carry_budget"), Some("0.15"));
+        assert_eq!(find("carry_min_spread_bps"), Some("0.75"));
+        assert_eq!(find("carry_max_pairs"), Some("3"));
+        assert_eq!(find("carry_min_hold_edge_mult"), Some("2.0"));
+        assert_eq!(find("carry_spread_compress_exit_ratio"), Some("0.50"));
+        assert_eq!(find("carry_flip_exit_hours"), Some("2.0"));
+        assert_eq!(find("carry_sl_pct"), Some("0.018"));
+        assert_eq!(find("carry_unhedged_max_hold_hours"), Some("2.0"));
+        assert_eq!(find("enable_funding_hold_cost_gate"), Some("true"));
+        assert_eq!(find("expected_directional_hold_hours"), Some("8.0"));
+        assert_eq!(find("funding_exit_timing_enabled"), Some("true"));
+        assert_eq!(find("funding_exit_defer_window_sec"), Some("900"));
+        assert_eq!(find("s1_residual_momentum_enabled"), Some("true"));
+        assert_eq!(find("s1_momentum_weight"), Some("0.55"));
+        assert_eq!(find("s1_carry_weight"), Some("0.45"));
+        assert_eq!(find("s2_continuous_scoring_enabled"), Some("true"));
+        assert_eq!(find("enable_funding_forecast_model"), Some("true"));
+        assert_eq!(
+            find("beta_neutralization_mode"),
+            Some("subspace_projection")
+        );
+        assert_eq!(find("max_portfolio_sigma_pct"), Some("0.10"));
+        assert_eq!(find("partial_tp_1r_enabled"), Some("true"));
+        assert_eq!(find("partial_tp_1r_trigger_r"), Some("1.0"));
+        assert_eq!(find("partial_tp_1r_fraction"), Some("0.45"));
+        assert_eq!(find("enable_dynamic_sleeve_allocation"), Some("true"));
+        assert_eq!(find("dynamic_sleeve_lookback_days"), Some("90"));
+        assert_eq!(find("dynamic_sleeve_shrinkage"), Some("0.50"));
+        assert_eq!(find("drawdown_tier1_pct"), Some("0.05"));
+        assert_eq!(find("drawdown_tier2_pct"), Some("0.10"));
+        assert_eq!(find("drawdown_high_watermark_usdc"), Some("0.0"));
+        assert_eq!(find("live_exchange_maintenance_margin_usdc"), Some("0.0"));
+        assert_eq!(find("min_maintenance_margin_buffer_mult"), Some("3.0"));
+        assert_eq!(find("enable_twap_execution"), Some("true"));
+        assert_eq!(find("twap_min_notional_usdc"), Some("50000.0"));
+        assert_eq!(find("twap_min_depth_fraction"), Some("0.05"));
+        assert_eq!(find("twap_duration_minutes"), Some("15"));
+        assert_eq!(find("twap_randomize"), Some("true"));
+        assert_eq!(find("enable_scale_order_entries"), Some("false"));
+        assert_eq!(find("walk_cost_impact_coeff_bps"), Some("8.0"));
+        assert_eq!(find("backtest_half_spread_bps"), Some("1.5"));
+        assert_eq!(find("backtest_impact_coeff_bps"), Some("8.0"));
+        assert_eq!(find("backtest_simulated_latency_ms"), Some("200"));
+        assert_eq!(find("backtest_enable_queue_partial_fills"), Some("true"));
+        assert_eq!(find("risk_tier"), Some("extreme"));
         assert_eq!(find("enable_chop_carry_rv"), Some("true"));
         assert_eq!(find("chop_er_enter_threshold"), Some("0.34"));
         assert_eq!(find("chop_er_exit_threshold"), Some("0.42"));
@@ -1890,6 +2062,135 @@ mod tests {
         assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "500.0").is_ok());
         assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "-0.1").is_err());
         assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "500.1").is_err());
+
+        // v2.2 Modular Multi-Sleeve, Carry, Risk, TWAP & Backtest Config Keys
+        assert!(validate_core_config_key_value("carry_min_spread_bps", "0.1").is_ok());
+        assert!(validate_core_config_key_value("carry_min_spread_bps", "0.75").is_ok());
+        assert!(validate_core_config_key_value("carry_min_spread_bps", "200.0").is_ok());
+        assert!(validate_core_config_key_value("carry_min_spread_bps", "0.09").is_err());
+        assert!(validate_core_config_key_value("carry_min_spread_bps", "200.1").is_err());
+
+        assert!(validate_core_config_key_value("carry_max_pairs", "1").is_ok());
+        assert!(validate_core_config_key_value("carry_max_pairs", "3").is_ok());
+        assert!(validate_core_config_key_value("carry_max_pairs", "4").is_ok());
+        assert!(validate_core_config_key_value("carry_max_pairs", "0").is_err());
+        assert!(validate_core_config_key_value("carry_max_pairs", "5").is_err());
+
+        for (k, ok_lo, ok_hi, err_lo, err_hi) in [
+            ("carry_min_hold_edge_mult", "0.5", "10.0", "0.49", "10.01"),
+            (
+                "carry_spread_compress_exit_ratio",
+                "0.1",
+                "0.95",
+                "0.09",
+                "0.96",
+            ),
+            ("carry_flip_exit_hours", "0.5", "24.0", "0.49", "24.01"),
+            ("carry_sl_pct", "0.005", "0.10", "0.0049", "0.101"),
+            (
+                "carry_unhedged_max_hold_hours",
+                "0.0",
+                "72.0",
+                "-0.1",
+                "72.1",
+            ),
+            (
+                "expected_directional_hold_hours",
+                "1.0",
+                "168.0",
+                "0.9",
+                "168.1",
+            ),
+            ("s1_momentum_weight", "0.0", "1.0", "-0.01", "1.01"),
+            ("s1_carry_weight", "0.0", "1.0", "-0.01", "1.01"),
+            ("max_portfolio_sigma_pct", "0.02", "0.50", "0.019", "0.501"),
+            ("partial_tp_1r_trigger_r", "0.5", "3.0", "0.49", "3.01"),
+            ("partial_tp_1r_fraction", "0.10", "0.75", "0.09", "0.76"),
+            ("dynamic_sleeve_shrinkage", "0.0", "1.0", "-0.01", "1.01"),
+            ("drawdown_tier1_pct", "0.01", "0.50", "0.009", "0.501"),
+            ("drawdown_tier2_pct", "0.02", "0.75", "0.019", "0.751"),
+            (
+                "drawdown_high_watermark_usdc",
+                "0.0",
+                "1e12",
+                "-1.0",
+                "1.1e12",
+            ),
+            (
+                "live_exchange_maintenance_margin_usdc",
+                "0.0",
+                "1e12",
+                "-1.0",
+                "1.1e12",
+            ),
+            (
+                "min_maintenance_margin_buffer_mult",
+                "1.5",
+                "10.0",
+                "1.49",
+                "10.01",
+            ),
+            ("twap_min_notional_usdc", "100.0", "1e9", "99.9", "1.1e9"),
+            ("twap_min_depth_fraction", "0.005", "1.0", "0.0049", "1.01"),
+            (
+                "walk_cost_impact_coeff_bps",
+                "0.0",
+                "100.0",
+                "-0.1",
+                "100.1",
+            ),
+            ("backtest_half_spread_bps", "0.0", "50.0", "-0.1", "50.1"),
+            ("backtest_impact_coeff_bps", "0.0", "100.0", "-0.1", "100.1"),
+            ("funding_exit_defer_window_sec", "0", "3600", "-1", "3601"),
+            ("dynamic_sleeve_lookback_days", "14", "365", "13", "366"),
+            ("twap_duration_minutes", "5", "10080", "4", "10081"),
+            ("backtest_simulated_latency_ms", "0", "5000", "-1", "5001"),
+        ] {
+            assert!(
+                validate_core_config_key_value(k, ok_lo).is_ok(),
+                "{k}={ok_lo} should be ok"
+            );
+            assert!(
+                validate_core_config_key_value(k, ok_hi).is_ok(),
+                "{k}={ok_hi} should be ok"
+            );
+            assert!(
+                validate_core_config_key_value(k, err_lo).is_err(),
+                "{k}={err_lo} should fail"
+            );
+            assert!(
+                validate_core_config_key_value(k, err_hi).is_err(),
+                "{k}={err_hi} should fail"
+            );
+        }
+
+        for bool_key in [
+            "enable_funding_hold_cost_gate",
+            "funding_exit_timing_enabled",
+            "s1_residual_momentum_enabled",
+            "s2_continuous_scoring_enabled",
+            "enable_funding_forecast_model",
+            "partial_tp_1r_enabled",
+            "enable_dynamic_sleeve_allocation",
+            "enable_twap_execution",
+            "twap_randomize",
+            "enable_scale_order_entries",
+            "backtest_enable_queue_partial_fills",
+        ] {
+            assert!(validate_core_config_key_value(bool_key, "true").is_ok());
+            assert!(validate_core_config_key_value(bool_key, "false").is_ok());
+            assert!(validate_core_config_key_value(bool_key, "yes").is_err());
+        }
+
+        for mode in [
+            "subspace_projection",
+            "btc_hedge_leg",
+            "beta_tilt",
+            "SUBSPACE_PROJECTION",
+        ] {
+            assert!(validate_core_config_key_value("beta_neutralization_mode", mode).is_ok());
+        }
+        assert!(validate_core_config_key_value("beta_neutralization_mode", "invalid").is_err());
     }
 
     #[test]
@@ -1966,8 +2267,67 @@ mod tests {
         let cfg = ConfigMap::from_defaults();
         assert_eq!(cfg.risk_tier(), RiskTier::Extreme);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "2.1.0");
+        assert_eq!(cfg.get_str("platform_version", ""), "2.2.0");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_config_seed_defaults_match_documented_recommendations() {
+        const OPT_IN_ALLOWLIST: &[&str] = &[
+            "chop_testnet_max_abs_funding_hourly",
+            "chop_unhedged_max_hold_hours",
+            "max_entry_72h_extension_pct",
+            "breakeven_trigger_max_pct",
+        ];
+
+        let seeds = default_v2_system_config_seeds();
+        let mut checked_count = 0usize;
+        let mut allowlisted_seen = std::collections::HashSet::new();
+
+        for (key, seed_val, _, desc) in &seeds {
+            let tokens: Vec<&str> = desc.split_whitespace().collect();
+            for pair in tokens.windows(2) {
+                let curr_word = pair[1].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                if !curr_word.eq_ignore_ascii_case("recommended") {
+                    continue;
+                }
+                let prev_clean = pair[0]
+                    .trim_matches(|c: char| matches!(c, '(' | ')' | ';' | ',' | ':' | '[' | ']'));
+                let Ok(rec_num) = prev_clean.parse::<f64>() else {
+                    continue;
+                };
+                if !rec_num.is_finite() {
+                    continue;
+                }
+
+                if OPT_IN_ALLOWLIST.contains(key) {
+                    allowlisted_seen.insert(*key);
+                    continue;
+                }
+
+                let seed_num = seed_val.parse::<f64>().unwrap_or_else(|e| {
+                    panic!(
+                        "seed '{key}' has numeric recommendation '{prev_clean}' in description but non-numeric default '{seed_val}': {e}"
+                    )
+                });
+                assert!(
+                    (seed_num - rec_num).abs() < 1e-12,
+                    "Config seed drift for '{key}': seed default is '{seed_val}' ({seed_num}), but description documents '{prev_clean} recommended' ({desc})"
+                );
+                checked_count += 1;
+            }
+        }
+
+        assert!(
+            checked_count >= 14,
+            "Expected drift lint to verify >= 14 numeric recommended seeds, checked {checked_count}"
+        );
+        for allowed_key in OPT_IN_ALLOWLIST {
+            assert!(
+                allowlisted_seen.contains(allowed_key),
+                "Allowlisted key '{allowed_key}' was not matched by drift lint; remove stale allowlist entry"
+            );
+        }
     }
 
     #[test]
