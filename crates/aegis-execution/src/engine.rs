@@ -1558,7 +1558,7 @@ pub fn apply_covariance_sigma_gate<B: AsRef<[OhlcvBar]>>(
     {
         risk.limits.max_portfolio_sigma_pct
     } else {
-        0.10
+        0.55
     };
     if current_sigma >= max_sigma - 1e-9 {
         return Err(format!(
@@ -1616,6 +1616,38 @@ pub fn should_route_scale_order_entry(
         && target_notional_usdc.is_finite()
         && min_order_notional_usdc.is_finite()
         && target_notional_usdc >= 2.0 * min_order_notional_usdc.max(10.0)
+}
+
+/// Returns `true` when a live entry should route through Hyperliquid's native `twapOrder` L1 endpoint
+/// instead of standard single-shot `OrderChaser` passive/IOC execution.
+#[allow(clippy::too_many_arguments)]
+pub fn should_route_twap_entry(
+    enable_twap_execution: bool,
+    should_use_twap: bool,
+    target_notional_usdc: f64,
+    twap_min_notional_usdc: f64,
+    entry_urgency: EntryUrgency,
+    is_high_urgency_entry: bool,
+    is_chop_sig: bool,
+    has_private_key: bool,
+) -> bool {
+    if !enable_twap_execution
+        || !should_use_twap
+        || is_high_urgency_entry
+        || is_chop_sig
+        || !has_private_key
+        || !target_notional_usdc.is_finite()
+        || target_notional_usdc <= 0.0
+    {
+        return false;
+    }
+    let min_notional = if twap_min_notional_usdc.is_finite() {
+        twap_min_notional_usdc.max(100.0)
+    } else {
+        50_000.0
+    };
+    target_notional_usdc + 1e-9 >= min_notional
+        || (target_notional_usdc + 1e-9 >= 2_500.0 && entry_urgency != EntryUrgency::MakerOnly)
 }
 
 /// Report returned by [`ExecutionEngine::run_cutover_reconciliation`].
@@ -4142,7 +4174,7 @@ impl ExecutionEngine {
             .clamp(0.0, 0.05);
         let enable_funding_hold_cost_gate = cfg.get_bool("enable_funding_hold_cost_gate", true);
         let expected_directional_hold_hours = cfg
-            .get_f64("expected_directional_hold_hours", 8.0)
+            .get_f64("expected_directional_hold_hours", 4.0)
             .clamp(1.0, 168.0);
         let walk_cost_impact_coeff_bps = cfg
             .get_f64("walk_cost_impact_coeff_bps", 8.0)
@@ -4654,12 +4686,16 @@ impl ExecutionEngine {
                 let pk = cfg.get_str("private_key", "");
                 let wallet = cfg.get_str("wallet_address", "");
 
-                if enable_twap_execution
-                    && should_use_twap
-                    && !is_high_urgency_entry
-                    && !is_chop_sig
-                    && !pk.trim().is_empty()
-                {
+                if should_route_twap_entry(
+                    enable_twap_execution,
+                    should_use_twap,
+                    plan.target_notional_usdc,
+                    twap_min_notional_usdc,
+                    entry_urgency,
+                    is_high_urgency_entry,
+                    is_chop_sig,
+                    !pk.trim().is_empty(),
+                ) {
                     let cross_ok = is_scale_in_action
                         || !cfg.get_bool("enforce_cross_margin_before_entry", true)
                         || self
@@ -4685,8 +4721,15 @@ impl ExecutionEngine {
                                 Ok(resp)
                                     if resp.get("status").and_then(Value::as_str) == Some("ok")
                                         && resp
+                                            .pointer("/response/type")
+                                            .and_then(Value::as_str)
+                                            == Some("twapOrder")
+                                        && resp
                                             .pointer("/response/data/status/error")
-                                            .is_none() =>
+                                            .is_none()
+                                        && resp
+                                            .pointer("/response/data/status/running/twapId")
+                                            .is_some() =>
                                 {
                                     let twap_oid = resp
                                         .pointer("/response/data/status/running/twapId")
@@ -7461,6 +7504,22 @@ mod tests {
             0.10,
             0.03
         ));
+        // Default 4.0h hold window: 2 bps/hr (0.0002) * 4h = 8 bps <= 9 bps -> allowed (so N6/W4 can operate);
+        // 2.5 bps/hr (0.00025) * 4h = 10 bps > 9 bps -> blocked!
+        assert!(passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            0.0002,
+            4.0,
+            0.055,
+            0.040
+        ));
+        assert!(!passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            0.00025,
+            4.0,
+            0.055,
+            0.040
+        ));
     }
 
     #[test]
@@ -7718,5 +7777,79 @@ mod tests {
         assert!(!should_route_scale_order_entry(
             true, false, false, false, 0.15, 20.0, 12.0
         ));
+
+        // TWAP routing guard: small MakerOnly orders ($200/$500) stay on OrderChaser;
+        // >= $50,000 or >= $2,500 aggressive ChaseToIoc orders exceeding depth fraction route to TWAP.
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            200.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            500.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            5_000.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+        assert!(should_route_twap_entry(
+            true,
+            true,
+            5_000.0,
+            50_000.0,
+            EntryUrgency::ChaseToIoc,
+            false,
+            false,
+            true,
+        ));
+        assert!(should_route_twap_entry(
+            true,
+            true,
+            50_000.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+
+        // Default 0.55 annualised covariance ceiling permits BTC (32%) + SOL (25%) while scaling 6 correlated alts
+        let default_risk = RiskEngine::default();
+        assert!((default_risk.limits.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
+        let mut btc_plus_sol_bars = bars_map;
+        btc_plus_sol_bars.insert(2, btc_plus_sol_bars[&1].clone());
+        let mut btc_holding = HashMap::new();
+        btc_holding.insert(1, 661.2);
+        assert!(apply_covariance_sigma_gate(
+            &default_risk,
+            2_050.0,
+            &btc_holding,
+            2,
+            OrderSide::Long,
+            2.7,
+            189.70,
+            0.01,
+            2,
+            &btc_plus_sol_bars,
+        )
+        .is_ok());
     }
 }

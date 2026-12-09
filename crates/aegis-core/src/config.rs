@@ -514,7 +514,7 @@ pub fn default_v2_system_config_seeds(
         ("carry_max_hold_hours", "120.0", "float", "Maximum hold hours before recycling a carry pair (5 days)"),
         ("enable_beta_neutralization", "true", "bool", "Scale same-side exposure on high-beta names toward the portfolio beta-neutral projection"),
         ("beta_neutralization_mode", "subspace_projection", "string", "Portfolio beta neutralization mode: subspace_projection, btc_hedge_leg, or beta_tilt"),
-        ("max_portfolio_sigma_pct", "0.10", "float", "Maximum annualized portfolio covariance volatility ceiling (10% default; 0.02-0.50)"),
+        ("max_portfolio_sigma_pct", "0.55", "float", "Maximum annualized portfolio covariance volatility ceiling (55% default; 0.05-2.00)"),
         ("portfolio_vol_target", "0.30", "float", "Target annualised portfolio volatility for the gross multiplier (0 disables)"),
         ("vol_target_min_mult", "0.40", "float", "Minimum volatility-target gross multiplier"),
         ("vol_target_max_mult", "1.40", "float", "Maximum volatility-target gross multiplier"),
@@ -633,7 +633,7 @@ pub fn default_v2_system_config_seeds(
         ("funding_entry_defer_min_rate_hourly", "0.0001", "float", "Minimum adverse hourly funding rate threshold triggering entry deferral (0.0-0.05)"),
         ("funding_entry_defer_window_sec", "900", "int", "Seconds before hourly funding settlement within which adverse entries are deferred (0-3600)"),
         ("enable_funding_hold_cost_gate", "true", "bool", "Block fresh directional entries when projected holding funding cost erodes expected signal edge"),
-        ("expected_directional_hold_hours", "8.0", "float", "Expected directional holding horizon in hours used to estimate cumulative funding carry cost (1.0-168.0)"),
+        ("expected_directional_hold_hours", "4.0", "float", "Expected directional holding horizon in hours used to estimate cumulative funding carry cost (1.0-168.0)"),
         ("funding_exit_timing_enabled", "true", "bool", "Defer non-emergency signal exits shortly before favorable hourly funding settlement when enabled"),
         ("funding_exit_defer_window_sec", "900", "int", "Seconds before hourly funding settlement within which favorable-carry signal exits are deferred (0-3600)"),
         ("max_adverse_entry_funding_rate_hourly", "0.0003", "float", "Hard ceiling on adverse hourly funding rate blocking non-S3 entries (0.0 disables hard cap; 0.0003 recommended)"),
@@ -1252,7 +1252,7 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
             parse_f64_bounded(clean_key, clean_val, 0.0, 1.0)?;
         }
         "max_portfolio_sigma_pct" => {
-            parse_f64_bounded(clean_key, clean_val, 0.02, 0.50)?;
+            parse_f64_bounded(clean_key, clean_val, 0.05, 2.00)?;
         }
         "partial_tp_1r_trigger_r" => {
             parse_f64_bounded(clean_key, clean_val, 0.5, 3.0)?;
@@ -1484,7 +1484,7 @@ mod tests {
         assert_eq!(find("carry_sl_pct"), Some("0.018"));
         assert_eq!(find("carry_unhedged_max_hold_hours"), Some("2.0"));
         assert_eq!(find("enable_funding_hold_cost_gate"), Some("true"));
-        assert_eq!(find("expected_directional_hold_hours"), Some("8.0"));
+        assert_eq!(find("expected_directional_hold_hours"), Some("4.0"));
         assert_eq!(find("funding_exit_timing_enabled"), Some("true"));
         assert_eq!(find("funding_exit_defer_window_sec"), Some("900"));
         assert_eq!(find("s1_residual_momentum_enabled"), Some("true"));
@@ -1496,7 +1496,7 @@ mod tests {
             find("beta_neutralization_mode"),
             Some("subspace_projection")
         );
-        assert_eq!(find("max_portfolio_sigma_pct"), Some("0.10"));
+        assert_eq!(find("max_portfolio_sigma_pct"), Some("0.55"));
         assert_eq!(find("partial_tp_1r_enabled"), Some("true"));
         assert_eq!(find("partial_tp_1r_trigger_r"), Some("1.0"));
         assert_eq!(find("partial_tp_1r_fraction"), Some("0.45"));
@@ -2103,7 +2103,7 @@ mod tests {
             ),
             ("s1_momentum_weight", "0.0", "1.0", "-0.01", "1.01"),
             ("s1_carry_weight", "0.0", "1.0", "-0.01", "1.01"),
-            ("max_portfolio_sigma_pct", "0.02", "0.50", "0.019", "0.501"),
+            ("max_portfolio_sigma_pct", "0.05", "2.00", "0.049", "2.001"),
             ("partial_tp_1r_trigger_r", "0.5", "3.0", "0.49", "3.01"),
             ("partial_tp_1r_fraction", "0.10", "0.75", "0.09", "0.76"),
             ("dynamic_sleeve_shrinkage", "0.0", "1.0", "-0.01", "1.01"),

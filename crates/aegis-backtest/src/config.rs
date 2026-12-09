@@ -159,7 +159,7 @@ fn default_simulated_latency_ms() -> i64 {
 }
 
 fn default_expected_directional_hold_hours() -> f64 {
-    8.0
+    4.0
 }
 
 fn default_funding_exit_defer_window_sec() -> i64 {
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(prod.simulated_latency_ms, 200);
         assert!(prod.enable_queue_partial_fills);
         assert!(prod.enable_funding_hold_cost_gate);
-        assert!((prod.expected_directional_hold_hours - 8.0).abs() < 1e-9);
+        assert!((prod.expected_directional_hold_hours - 4.0).abs() < 1e-9);
         assert!(prod.funding_exit_timing_enabled);
         assert_eq!(prod.funding_exit_defer_window_sec, 900);
         assert_eq!(prod.num_trials, 1);
@@ -672,7 +672,7 @@ mod tests {
         assert_eq!(roundtripped.simulated_latency_ms, 200);
         assert!(roundtripped.enable_queue_partial_fills);
         assert!(roundtripped.enable_funding_hold_cost_gate);
-        assert!((roundtripped.expected_directional_hold_hours - 8.0).abs() < 1e-9);
+        assert!((roundtripped.expected_directional_hold_hours - 4.0).abs() < 1e-9);
         assert!(roundtripped.funding_exit_timing_enabled);
         assert_eq!(roundtripped.funding_exit_defer_window_sec, 900);
         assert_eq!(roundtripped.num_trials, 1);

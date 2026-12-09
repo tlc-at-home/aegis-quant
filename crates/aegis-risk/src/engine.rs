@@ -962,7 +962,7 @@ impl RiskEngine {
         {
             self.limits.max_portfolio_sigma_pct
         } else {
-            0.10
+            0.55
         };
         if !sigma.is_finite() {
             return Err(AegisError::Validation(
@@ -990,7 +990,7 @@ impl RiskEngine {
         {
             self.limits.max_portfolio_sigma_pct
         } else {
-            0.10
+            0.55
         };
         (max_sigma / portfolio_sigma).clamp(0.0, 1.0)
     }
@@ -1975,8 +1975,9 @@ mod tests {
 
     #[test]
     fn test_compute_portfolio_sigma_check_and_covariance_scale_factor() {
-        let risk = RiskEngine::default();
-        assert!((risk.limits.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        let mut risk = RiskEngine::default();
+        assert!((risk.limits.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
+        risk.limits.max_portfolio_sigma_pct = 0.10;
         // vol 20% / 30%, corr 0.20
         let cov = vec![vec![0.04, 0.012], vec![0.012, 0.09]];
 

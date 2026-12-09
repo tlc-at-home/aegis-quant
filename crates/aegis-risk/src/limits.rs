@@ -151,7 +151,7 @@ fn default_carry_max_hold_hours() -> f64 {
 }
 
 fn default_max_portfolio_sigma_pct() -> f64 {
-    0.10
+    0.55
 }
 
 fn default_partial_tp_1r_enabled() -> bool {
@@ -218,7 +218,7 @@ impl Default for RiskLimitsConfig {
             allow_sub_1r_tp: false,
             carry_sl_pct: 0.018,
             carry_max_hold_hours: 120.0,
-            max_portfolio_sigma_pct: 0.10,
+            max_portfolio_sigma_pct: 0.55,
             partial_tp_1r_enabled: true,
             partial_tp_1r_trigger_r: 1.0,
             partial_tp_1r_fraction: 0.45,
@@ -308,8 +308,8 @@ impl RiskLimitsConfig {
             carry_sl_pct: cfg.get_f64("carry_sl_pct", 0.018).clamp(0.005, 0.10),
             carry_max_hold_hours: cfg.get_f64("carry_max_hold_hours", 120.0).clamp(1.0, 720.0),
             max_portfolio_sigma_pct: cfg
-                .get_f64("max_portfolio_sigma_pct", 0.10)
-                .clamp(0.02, 0.50),
+                .get_f64("max_portfolio_sigma_pct", 0.55)
+                .clamp(0.05, 2.00),
             partial_tp_1r_enabled: cfg.get_bool("partial_tp_1r_enabled", true),
             partial_tp_1r_trigger_r: cfg.get_f64("partial_tp_1r_trigger_r", 1.0).clamp(0.5, 3.0),
             partial_tp_1r_fraction: cfg
@@ -971,7 +971,7 @@ mod tests {
         assert!((defaults.breakeven_trigger_r - 0.40).abs() < 1e-12);
         assert!((defaults.carry_sl_pct - 0.018).abs() < 1e-12);
         assert!((defaults.carry_max_hold_hours - 120.0).abs() < 1e-12);
-        assert!((defaults.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        assert!((defaults.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
         assert!(defaults.partial_tp_1r_enabled);
         assert!((defaults.partial_tp_1r_trigger_r - 1.0).abs() < 1e-12);
         assert!((defaults.partial_tp_1r_fraction - 0.45).abs() < 1e-12);
@@ -984,7 +984,7 @@ mod tests {
         assert!((from_empty.breakeven_trigger_r - 0.40).abs() < 1e-12);
         assert!((from_empty.carry_sl_pct - 0.018).abs() < 1e-12);
         assert!((from_empty.carry_max_hold_hours - 120.0).abs() < 1e-12);
-        assert!((from_empty.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        assert!((from_empty.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
         assert!(from_empty.partial_tp_1r_enabled);
         assert!((from_empty.partial_tp_1r_trigger_r - 1.0).abs() < 1e-12);
         assert!((from_empty.partial_tp_1r_fraction - 0.45).abs() < 1e-12);
@@ -1024,7 +1024,7 @@ mod tests {
         let mut too_high = ConfigMap::new();
         too_high.insert("carry_sl_pct", "0.50");
         too_high.insert("carry_max_hold_hours", "10000");
-        too_high.insert("max_portfolio_sigma_pct", "0.99");
+        too_high.insert("max_portfolio_sigma_pct", "2.99");
         too_high.insert("partial_tp_1r_trigger_r", "9.0");
         too_high.insert("partial_tp_1r_fraction", "0.95");
         too_high.insert("drawdown_tier1_pct", "0.90");
@@ -1033,7 +1033,7 @@ mod tests {
         let high = RiskLimitsConfig::from_config_map(&too_high);
         assert!((high.carry_sl_pct - 0.10).abs() < 1e-12);
         assert!((high.carry_max_hold_hours - 720.0).abs() < 1e-12);
-        assert!((high.max_portfolio_sigma_pct - 0.50).abs() < 1e-12);
+        assert!((high.max_portfolio_sigma_pct - 2.00).abs() < 1e-12);
         assert!((high.partial_tp_1r_trigger_r - 3.0).abs() < 1e-12);
         assert!((high.partial_tp_1r_fraction - 0.75).abs() < 1e-12);
         assert!((high.drawdown_tier1_pct - 0.50).abs() < 1e-12);
@@ -1054,7 +1054,7 @@ mod tests {
         let low = RiskLimitsConfig::from_config_map(&too_low);
         assert!((low.carry_sl_pct - 0.005).abs() < 1e-12);
         assert!((low.carry_max_hold_hours - 1.0).abs() < 1e-12);
-        assert!((low.max_portfolio_sigma_pct - 0.02).abs() < 1e-12);
+        assert!((low.max_portfolio_sigma_pct - 0.05).abs() < 1e-12);
         assert!(low.partial_tp_1r_enabled);
         assert!((low.partial_tp_1r_trigger_r - 0.5).abs() < 1e-12);
         assert!((low.partial_tp_1r_fraction - 0.10).abs() < 1e-12);
@@ -1084,7 +1084,7 @@ mod tests {
         let parsed: RiskLimitsConfig = serde_json::from_value(value).unwrap();
         assert!((parsed.carry_sl_pct - 0.018).abs() < 1e-12);
         assert!((parsed.carry_max_hold_hours - 120.0).abs() < 1e-12);
-        assert!((parsed.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        assert!((parsed.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
         assert!(parsed.partial_tp_1r_enabled);
         assert!((parsed.partial_tp_1r_trigger_r - 1.0).abs() < 1e-12);
         assert!((parsed.partial_tp_1r_fraction - 0.45).abs() < 1e-12);

@@ -2536,7 +2536,7 @@ pub fn execute_rebalance_actions_with_duration(
                             )
                             .is_err()
                     {
-                        let max_sigma = risk_engine.limits.max_portfolio_sigma_pct.max(0.02);
+                        let max_sigma = risk_engine.limits.max_portfolio_sigma_pct.max(0.05);
                         let alpha = if cur_sigma >= max_sigma - 1e-9 {
                             0.0
                         } else if cur_sigma <= 1e-12 {
