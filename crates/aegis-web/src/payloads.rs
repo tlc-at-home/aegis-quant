@@ -8,8 +8,9 @@ use aegis_core::{
     ConfigMap, CooldownAssetView, DrawdownBreakerStatus, EquityBasisSummary, ExchangeAsset,
     HeldAssetView, OrderAuditRecord, OrderedAssetView, PnlSummary, PortfolioSnapshot,
     PriorityMonitorHealth, PriorityWatchView, Result, RiskTier, SleeveS1AssetView,
-    SleeveS2AssetView, SleeveS3AssetView, SystemConfigRow, TelemetryLogRecord, TradingRunMode,
-    VaultInfoPayload, VaultPositionInfo, IMMUTABLE_SECURITY_CONFIG_KEYS, PLATFORM_VERSION,
+    SleeveS2AssetView, SleeveS3AssetView, SleeveS4AssetView, SystemConfigRow, TelemetryLogRecord,
+    TradingRunMode, VaultInfoPayload, VaultPositionInfo, IMMUTABLE_SECURITY_CONFIG_KEYS,
+    PLATFORM_VERSION,
 };
 use aegis_db::DatabaseManager;
 use axum::{
@@ -19,7 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     OnceLock,
@@ -141,6 +142,8 @@ pub struct DashboardPayload {
     #[serde(default)]
     pub exchange_open_orders_count: usize,
     pub snapshot: PortfolioSnapshot,
+    #[serde(default)]
+    pub s4_gross_weight: f64,
     pub snapshots_history: Vec<PortfolioSnapshot>,
     pub v_assets_held: Vec<HeldAssetView>,
     pub v_assets_ordered: Vec<OrderedAssetView>,
@@ -149,6 +152,8 @@ pub struct DashboardPayload {
     pub v_assets_sleeve_s1: Vec<SleeveS1AssetView>,
     pub v_assets_sleeve_s2: Vec<SleeveS2AssetView>,
     pub v_assets_sleeve_s3: Vec<SleeveS3AssetView>,
+    #[serde(default)]
+    pub v_assets_sleeve_s4: Vec<SleeveS4AssetView>,
     pub v_priority_watchlist: Vec<PriorityWatchView>,
     pub exchange_assets: Vec<ExchangeAsset>,
     pub order_audit: Vec<OrderAuditRecord>,
@@ -540,6 +545,12 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         &mut degraded_sections,
         &mut degraded_errors,
     );
+    let v_assets_sleeve_s4 = collect_section(
+        bundle.sleeve_s4,
+        "v_assets_sleeve_s4",
+        &mut degraded_sections,
+        &mut degraded_errors,
+    );
     let v_priority_watchlist = collect_section(
         bundle.priority_watchlist,
         "v_priority_watchlist",
@@ -584,6 +595,40 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
     snapshot.risk_tier = tier.as_str().to_string();
     snapshot.leverage_multiplier = mult;
 
+    // Derive Sleeve 4 gross weight without double-counting into Sleeve 3:
+    // 1) Active CARRY_PAIR signals in v_assets_sleeve_s4 (pre-leverage w_s4_carry_pairs * mult)
+    // 2) Active OPEN/WORKING Sleeve 4 legs not currently emitting a fresh CARRY_PAIR signal
+    //    (evaluate_carry_sleeve skips already-held legs).
+    let mut s4_signal_assets: HashSet<i64> = HashSet::new();
+    let mut s4_gross = 0.0_f64;
+    for row in &v_assets_sleeve_s4 {
+        if row.w_s4_carry_pairs.is_finite() && row.w_s4_carry_pairs.abs() > 1e-8 {
+            s4_signal_assets.insert(row.asset_id);
+            s4_gross += (row.w_s4_carry_pairs * mult).abs();
+        }
+    }
+    let mut s4_held_assets: HashSet<i64> = HashSet::new();
+    for h in &v_assets_held {
+        if h.s4_weight_contrib.is_finite()
+            && h.s4_weight_contrib.abs() > 1e-8
+            && !s4_signal_assets.contains(&h.asset_id)
+        {
+            s4_held_assets.insert(h.asset_id);
+            s4_gross += h.s4_weight_contrib.abs();
+        }
+    }
+    for o in &v_assets_ordered {
+        if o.s4_weight_contrib.is_finite()
+            && o.s4_weight_contrib.abs() > 1e-8
+            && !s4_signal_assets.contains(&o.asset_id)
+            && !s4_held_assets.contains(&o.asset_id)
+        {
+            s4_gross += o.s4_weight_contrib.abs();
+        }
+    }
+    let s4_gross_weight = round_dp(s4_gross, 4);
+    snapshot.s4_gross_weight = s4_gross_weight;
+
     let mut snapshots_history = collect_section(
         bundle.snapshots_history,
         "snapshots_history",
@@ -592,6 +637,10 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
     );
     if snapshots_history.is_empty() {
         snapshots_history.push(snapshot.clone());
+    } else if let Some(last) = snapshots_history.last_mut() {
+        if last.id == snapshot.id {
+            last.s4_gross_weight = s4_gross_weight;
+        }
     }
 
     let current_upnl: f64 = v_assets_held.iter().map(|h| h.unrealized_pnl_usdc).sum();
@@ -779,6 +828,7 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         attached_tpsl_order_count,
         exchange_open_orders_count,
         snapshot,
+        s4_gross_weight,
         snapshots_history,
         v_assets_held,
         v_assets_ordered,
@@ -787,6 +837,7 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         v_assets_sleeve_s1,
         v_assets_sleeve_s2,
         v_assets_sleeve_s3,
+        v_assets_sleeve_s4,
         v_priority_watchlist,
         exchange_assets,
         order_audit,

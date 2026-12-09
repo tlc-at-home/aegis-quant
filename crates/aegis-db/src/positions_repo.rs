@@ -2639,11 +2639,18 @@ impl DatabaseManager {
     /// Lists active (`WORKING` or `OPEN`) position IDs whose initial `from_state = 'NEW'`
     /// `order_audit` row has `reason = trigger_reason`.
     pub fn list_active_chop_position_ids(&self, trigger_reason: &str) -> Result<HashSet<i64>> {
+        let mut conn = self.get_conn()?;
+        Self::list_active_trigger_position_ids_with_conn(&mut conn, trigger_reason)
+    }
+
+    pub(crate) fn list_active_trigger_position_ids_with_conn(
+        conn: &mut PooledConn,
+        trigger_reason: &str,
+    ) -> Result<HashSet<i64>> {
         let clean_reason = trigger_reason.trim();
         if clean_reason.is_empty() {
             return Ok(HashSet::new());
         }
-        let mut conn = self.get_conn()?;
         let rows: Vec<mysql::Row> = conn
             .exec(
                 r#"SELECT p.id

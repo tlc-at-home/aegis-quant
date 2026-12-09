@@ -297,6 +297,7 @@ fn make_signal_output(signals: Vec<SleeveSignalInput>) -> SignalCycleOutput {
         s1_gross_weight: 0.4,
         s2_gross_weight: 0.2,
         s3_gross_weight: 0.1,
+        s4_gross_weight: 0.0,
         total_gross_weight: 0.7,
         total_net_weight: 0.3,
     }
@@ -5558,6 +5559,7 @@ fn test_wave2_cap_epoch_validation_and_oracle_profit_gate_guards() {
         s1_weight_contrib: 0.5,
         s2_weight_contrib: 0.0,
         s3_weight_contrib: 0.0,
+        s4_weight_contrib: 0.0,
         latest_target_weight: 0.5,
         latest_delta_weight: 0.0,
         created_at_ms: now - 120_000,

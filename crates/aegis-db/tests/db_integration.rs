@@ -5275,3 +5275,315 @@ fn test_v22_opened_at_ms_clamped_ge_created_at_ms() {
         "closed_at_ms ({closed}) must be >= opened_at_ms ({opened})"
     );
 }
+
+#[test]
+fn test_sleeve_s4_views_and_position_attribution_separate_from_s3() {
+    let db = DatabaseManager::new_isolated_test(None).unwrap();
+    let (_, views) = db.list_tables_and_views().unwrap();
+    assert_eq!(
+        views.len(),
+        7,
+        "Canonical 7 MariaDB SQL views must be preserved"
+    );
+
+    let sol_id = db
+        .upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "SOL".to_string(),
+            asset_index: 1,
+            sz_decimals: 2,
+            tick_size: 0.01,
+            lot_step_size: 0.01,
+            max_leverage: 20.0,
+            mark_price: 180.0,
+            mid_price: 180.0,
+            oracle_price: 180.0,
+            funding_rate_hourly: -0.0012,
+            day_volume_usdc: 30_000_000.0,
+            open_interest_usdc: 20_000_000.0,
+            prev_day_price: 178.0,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: true,
+        })
+        .unwrap();
+    let avax_id = db
+        .upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "AVAX".to_string(),
+            asset_index: 2,
+            sz_decimals: 2,
+            tick_size: 0.01,
+            lot_step_size: 0.01,
+            max_leverage: 20.0,
+            mark_price: 36.0,
+            mid_price: 36.0,
+            oracle_price: 36.0,
+            funding_rate_hourly: 0.0014,
+            day_volume_usdc: 25_000_000.0,
+            open_interest_usdc: 18_000_000.0,
+            prev_day_price: 36.5,
+            is_core_eligible: true,
+            is_event_eligible: false,
+            is_priority_watched: true,
+        })
+        .unwrap();
+    let doge_id = db
+        .upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "DOGE".to_string(),
+            asset_index: 3,
+            sz_decimals: 0,
+            tick_size: 0.0001,
+            lot_step_size: 1.0,
+            max_leverage: 20.0,
+            mark_price: 0.25,
+            mid_price: 0.25,
+            oracle_price: 0.25,
+            funding_rate_hourly: 0.0002,
+            day_volume_usdc: 40_000_000.0,
+            open_interest_usdc: 25_000_000.0,
+            prev_day_price: 0.27,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: true,
+        })
+        .unwrap();
+    let pepe_id = db
+        .upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: "kPEPE".to_string(),
+            asset_index: 4,
+            sz_decimals: 0,
+            tick_size: 0.0001,
+            lot_step_size: 1.0,
+            max_leverage: 10.0,
+            mark_price: 0.015,
+            mid_price: 0.015,
+            oracle_price: 0.015,
+            funding_rate_hourly: 0.0003,
+            day_volume_usdc: 3_000_000.0,
+            open_interest_usdc: 1_000_000.0, // Below $15M carry_min_oi_usdc
+            prev_day_price: 0.015,
+            is_core_eligible: false,
+            is_event_eligible: true,
+            is_priority_watched: false,
+        })
+        .unwrap();
+
+    db.upsert_sleeve_signals_batch(&[
+        SignalUpsertInput {
+            asset_id: sol_id,
+            mark_price: 180.0,
+            day_volume_usdc: 30_000_000.0,
+            funding_rate_hourly: -0.0012,
+            annualized_vol: 0.72,
+            market_beta: 1.15,
+            s1_mom_score: 0.05,
+            s1_carry_score: 0.12,
+            s2_trend_alignment: 0,
+            s2_vol_surge_ratio: 1.0,
+            s3_funding_zscore: -2.1,
+            s3_flush_atr_mult: 0.0,
+            w_s1_carry_mom: 0.0,
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: 0.075,
+            raw_combined_weight: 0.075,
+            target_weight: 0.1388,
+            current_weight: 0.0,
+            delta_weight: 0.1388,
+            event_trigger: Some("CARRY_PAIR".to_string()),
+            rebalance_action: "OPEN_LONG".to_string(),
+        },
+        SignalUpsertInput {
+            asset_id: avax_id,
+            mark_price: 36.0,
+            day_volume_usdc: 25_000_000.0,
+            funding_rate_hourly: 0.0014,
+            annualized_vol: 0.68,
+            market_beta: 1.20,
+            s1_mom_score: -0.02,
+            s1_carry_score: -0.10,
+            s2_trend_alignment: 0,
+            s2_vol_surge_ratio: 1.0,
+            s3_funding_zscore: 2.3,
+            s3_flush_atr_mult: 0.0,
+            w_s1_carry_mom: 0.0,
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: -0.075,
+            raw_combined_weight: -0.075,
+            target_weight: -0.1388,
+            current_weight: 0.0,
+            delta_weight: -0.1388,
+            event_trigger: Some("CARRY_PAIR".to_string()),
+            rebalance_action: "OPEN_SHORT".to_string(),
+        },
+        SignalUpsertInput {
+            asset_id: doge_id,
+            mark_price: 0.25,
+            day_volume_usdc: 40_000_000.0,
+            funding_rate_hourly: 0.0002,
+            annualized_vol: 0.85,
+            market_beta: 1.35,
+            s1_mom_score: 0.0,
+            s1_carry_score: 0.0,
+            s2_trend_alignment: 0,
+            s2_vol_surge_ratio: 1.4,
+            s3_funding_zscore: -2.8,
+            s3_flush_atr_mult: -3.2,
+            w_s1_carry_mom: 0.0,
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: 0.10,
+            raw_combined_weight: 0.10,
+            target_weight: 0.185,
+            current_weight: 0.0,
+            delta_weight: 0.185,
+            event_trigger: Some("CAPITULATION_FLUSH".to_string()),
+            rebalance_action: "OPEN_LONG".to_string(),
+        },
+        SignalUpsertInput {
+            asset_id: pepe_id,
+            mark_price: 0.015,
+            day_volume_usdc: 3_000_000.0,
+            funding_rate_hourly: 0.0003,
+            annualized_vol: 1.1,
+            market_beta: 1.6,
+            s1_mom_score: 0.0,
+            s1_carry_score: 0.0,
+            s2_trend_alignment: 0,
+            s2_vol_surge_ratio: 1.0,
+            s3_funding_zscore: 0.4,
+            s3_flush_atr_mult: 0.0,
+            w_s1_carry_mom: 0.0,
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: 0.0,
+            raw_combined_weight: 0.0,
+            target_weight: 0.0,
+            current_weight: 0.0,
+            delta_weight: 0.0,
+            event_trigger: None,
+            rebalance_action: "HOLD".to_string(),
+        },
+    ])
+    .unwrap();
+
+    // 1. Sleeve 4 view separates active CARRY_PAIR legs + eligible candidates from S3/low-OI assets
+    let s4_rows = db.get_sleeve_s4_view().unwrap();
+    let s4_syms: Vec<&str> = s4_rows.iter().map(|r| r.symbol.as_str()).collect();
+    assert_eq!(s4_syms.len(), 3);
+    assert!(s4_syms.contains(&"SOL-USDC"));
+    assert!(s4_syms.contains(&"AVAX-USDC"));
+    assert!(s4_syms.contains(&"DOGE-USDC"));
+    assert!(!s4_syms.contains(&"kPEPE-USDC"));
+    // Active CARRY_PAIR legs must sort ahead of zero-weight candidates
+    assert_eq!(s4_rows[0].event_trigger.as_deref(), Some("CARRY_PAIR"));
+    assert_eq!(s4_rows[1].event_trigger.as_deref(), Some("CARRY_PAIR"));
+    let sol_s4 = s4_rows.iter().find(|r| r.symbol == "SOL-USDC").unwrap();
+    assert!((sol_s4.w_s4_carry_pairs - 0.075).abs() < 1e-6);
+    assert!((sol_s4.open_interest_usdc - 20_000_000.0).abs() < 1e-3);
+    let doge_s4 = s4_rows.iter().find(|r| r.symbol == "DOGE-USDC").unwrap();
+    assert_eq!(doge_s4.w_s4_carry_pairs, 0.0);
+    assert_eq!(doge_s4.event_trigger, None);
+
+    // 2. Sleeve 3 view excludes non-event-eligible CARRY_PAIR rows and zeroes CARRY_PAIR weights
+    let s3_rows = db.get_sleeve_s3_view().unwrap();
+    assert!(
+        !s3_rows.iter().any(|r| r.symbol == "AVAX-USDC"),
+        "Non-event-eligible CARRY_PAIR leg must not appear in v_assets_sleeve_s3"
+    );
+    let sol_s3 = s3_rows.iter().find(|r| r.symbol == "SOL-USDC").unwrap();
+    assert_eq!(sol_s3.w_s3_event_reversion, 0.0);
+    assert_eq!(sol_s3.event_trigger, None);
+    let doge_s3 = s3_rows.iter().find(|r| r.symbol == "DOGE-USDC").unwrap();
+    assert!((doge_s3.w_s3_event_reversion - 0.10).abs() < 1e-6);
+    assert_eq!(doge_s3.event_trigger.as_deref(), Some("CAPITULATION_FLUSH"));
+
+    // 3. Open & Working CARRY_PAIR positions attribute to s4_weight_contrib (and zero s3_weight_contrib)
+    let sol_open_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: sol_id,
+            client_order_id: "coid-s4-open-sol".to_string(),
+            side: OrderSide::Long,
+            limit_price: 180.0,
+            requested_quantity: 5.0,
+            reserved_margin_usdc: 486.0,
+            portfolio_weight: 0.1388,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.1388,
+            protective_stop_px: 172.0,
+            take_profit_px: Some(192.0),
+            exchange_order_id: Some("hl-s4-sol".to_string()),
+            reason: "CARRY_PAIR".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(
+        sol_open_pid,
+        180.0,
+        5.0,
+        0.10,
+        172.0,
+        Some(192.0),
+        Some("hl-s4-sol"),
+        "CARRY_FILLED",
+    )
+    .unwrap();
+
+    let _avax_work_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: avax_id,
+            client_order_id: "coid-s4-work-avax".to_string(),
+            side: OrderSide::Short,
+            limit_price: 36.0,
+            requested_quantity: 25.0,
+            reserved_margin_usdc: 486.0,
+            portfolio_weight: -0.1388,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: -0.1388,
+            protective_stop_px: 38.0,
+            take_profit_px: Some(33.5),
+            exchange_order_id: Some("hl-s4-avax".to_string()),
+            reason: "CARRY_PAIR".to_string(),
+        })
+        .unwrap();
+
+    let doge_s3_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: doge_id,
+            client_order_id: "coid-s3-open-doge".to_string(),
+            side: OrderSide::Long,
+            limit_price: 0.25,
+            requested_quantity: 4000.0,
+            reserved_margin_usdc: 540.0,
+            portfolio_weight: 0.10,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.10,
+            protective_stop_px: 0.23,
+            take_profit_px: Some(0.28),
+            exchange_order_id: Some("hl-s3-doge".to_string()),
+            reason: "CAPITULATION_FLUSH".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(
+        doge_s3_pid,
+        0.25,
+        4000.0,
+        0.10,
+        0.23,
+        Some(0.28),
+        Some("hl-s3-doge"),
+        "S3_FILLED",
+    )
+    .unwrap();
+
+    let held = db.get_assets_held().unwrap();
+    let sol_held = held.iter().find(|h| h.symbol == "SOL-USDC").unwrap();
+    assert!((sol_held.s4_weight_contrib - 0.1388).abs() < 1e-6);
+    assert_eq!(sol_held.s3_weight_contrib, 0.0);
+    let doge_held = held.iter().find(|h| h.symbol == "DOGE-USDC").unwrap();
+    assert!((doge_held.s3_weight_contrib - 0.10).abs() < 1e-6);
+    assert_eq!(doge_held.s4_weight_contrib, 0.0);
+
+    let ordered = db.get_assets_ordered().unwrap();
+    let avax_ord = ordered.iter().find(|o| o.symbol == "AVAX-USDC").unwrap();
+    assert!((avax_ord.s4_weight_contrib - (-0.1388)).abs() < 1e-6);
+    assert_eq!(avax_ord.s3_weight_contrib, 0.0);
+}

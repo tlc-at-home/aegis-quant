@@ -42,7 +42,7 @@ use aegis_risk::RiskEngine;
 use aegis_signals::{
     effective_early_loser_threshold, BarCloseCache, HeldPositionContext, SignalCycleOutput,
     SignalEngine, SleeveSignalInput, ACTION_CLOSE, ACTION_COOLDOWN_BLOCKED, ACTION_FLIP,
-    ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE,
+    ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE, TRIGGER_CARRY_PAIR,
     TRIGGER_CHOP_CARRY_RV_PAIR,
 };
 use parking_lot::{Mutex, ReentrantMutex};
@@ -3573,15 +3573,47 @@ impl ExecutionEngine {
             .filter(|a| a.is_core_eligible || a.is_event_eligible)
             .count() as i32;
 
-        let (beta_exp, breadth_bull, regime_label, s1_w, s2_w, s3_w) = match signal_out {
-            Some(s) => (
-                s.breadth.market_beta_exposure,
-                s.breadth.market_breadth_bull,
-                s.breadth.market_regime_label.clone(),
-                s.s1_gross_weight,
-                s.s2_gross_weight,
-                s.s3_gross_weight,
-            ),
+        let (beta_exp, breadth_bull, regime_label, s1_w, s2_w, s3_w, s4_w) = match signal_out {
+            Some(s) => {
+                let s4_signal_assets: HashSet<i64> = s
+                    .signals
+                    .iter()
+                    .filter(|sig| {
+                        sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR)
+                            && sig.w_s3_event_reversion.abs() > 1e-8
+                    })
+                    .map(|sig| sig.asset_id)
+                    .collect();
+                let mut s4_held_assets: HashSet<i64> = HashSet::new();
+                let mut s4_extra: f64 = 0.0;
+                for h in &held {
+                    if h.s4_weight_contrib.is_finite()
+                        && h.s4_weight_contrib.abs() > 1e-8
+                        && !s4_signal_assets.contains(&h.asset_id)
+                    {
+                        s4_held_assets.insert(h.asset_id);
+                        s4_extra += h.s4_weight_contrib.abs();
+                    }
+                }
+                for o in &ordered {
+                    if o.s4_weight_contrib.is_finite()
+                        && o.s4_weight_contrib.abs() > 1e-8
+                        && !s4_signal_assets.contains(&o.asset_id)
+                        && !s4_held_assets.contains(&o.asset_id)
+                    {
+                        s4_extra += o.s4_weight_contrib.abs();
+                    }
+                }
+                (
+                    s.breadth.market_beta_exposure,
+                    s.breadth.market_breadth_bull,
+                    s.breadth.market_regime_label.clone(),
+                    s.s1_gross_weight,
+                    s.s2_gross_weight,
+                    s.s3_gross_weight,
+                    round_dp(s.s4_gross_weight + s4_extra, 4),
+                )
+            }
             None => {
                 let prev = self.db.get_latest_portfolio_snapshot()?;
                 let has_prev_sleeves =
@@ -3602,6 +3634,22 @@ impl ExecutionEngine {
                         round_dp(s3_sum, 4),
                     )
                 };
+                let mut s4_held_assets: HashSet<i64> = HashSet::new();
+                let mut s4_active_sum: f64 = 0.0;
+                for h in &held {
+                    if h.s4_weight_contrib.is_finite() && h.s4_weight_contrib.abs() > 1e-8 {
+                        s4_held_assets.insert(h.asset_id);
+                        s4_active_sum += h.s4_weight_contrib.abs();
+                    }
+                }
+                for o in &ordered {
+                    if o.s4_weight_contrib.is_finite()
+                        && o.s4_weight_contrib.abs() > 1e-8
+                        && !s4_held_assets.contains(&o.asset_id)
+                    {
+                        s4_active_sum += o.s4_weight_contrib.abs();
+                    }
+                }
                 (
                     prev.market_beta_exposure,
                     prev.market_breadth_bull,
@@ -3609,6 +3657,7 @@ impl ExecutionEngine {
                     s1_prev_or_held,
                     s2_prev_or_held,
                     s3_prev_or_held,
+                    round_dp(s4_active_sum, 4),
                 )
             }
         };
@@ -3636,7 +3685,9 @@ impl ExecutionEngine {
             eligible_coin_count: eligible_count,
         })?;
 
-        self.db.get_latest_portfolio_snapshot()
+        let mut snap = self.db.get_latest_portfolio_snapshot()?;
+        snap.s4_gross_weight = s4_w;
+        Ok(snap)
     }
 
     /// Runs a single unified execution cycle strictly unlocked (`R14-H2`):
@@ -5608,6 +5659,7 @@ mod tests {
             s1_weight_contrib: -0.25,
             s2_weight_contrib: 0.0,
             s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
             latest_target_weight: -0.15,
             latest_delta_weight: 0.10,
             created_at_ms: 1_700_000_000_000,
@@ -5691,6 +5743,7 @@ mod tests {
             s1_weight_contrib: 0.0,
             s2_weight_contrib: 0.0,
             s3_weight_contrib: 0.20,
+            s4_weight_contrib: 0.0,
             latest_target_weight: 0.20,
             latest_delta_weight: 0.0,
             created_at_ms: 1_700_000_000_000,
@@ -5727,6 +5780,7 @@ mod tests {
             s1_weight_contrib: 0.0,
             s2_weight_contrib: 0.0,
             s3_weight_contrib: -0.20,
+            s4_weight_contrib: 0.0,
             created_at_ms: 1_700_000_300_000,
             updated_at_ms: 1_700_000_300_000,
         };

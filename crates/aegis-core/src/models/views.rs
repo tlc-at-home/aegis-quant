@@ -39,6 +39,8 @@ pub struct HeldAssetView {
     pub s1_weight_contrib: f64,
     pub s2_weight_contrib: f64,
     pub s3_weight_contrib: f64,
+    #[serde(default)]
+    pub s4_weight_contrib: f64,
     pub latest_target_weight: f64,
     pub latest_delta_weight: f64,
     #[serde(default)]
@@ -73,6 +75,8 @@ pub struct OrderedAssetView {
     pub s1_weight_contrib: f64,
     pub s2_weight_contrib: f64,
     pub s3_weight_contrib: f64,
+    #[serde(default)]
+    pub s4_weight_contrib: f64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -143,6 +147,26 @@ pub struct SleeveS3AssetView {
     pub s3_funding_zscore: f64,
     pub s3_flush_atr_mult: f64,
     pub w_s3_event_reversion: f64,
+    pub event_trigger: Option<String>,
+    pub target_weight: f64,
+    pub current_weight: f64,
+    pub updated_at_ms: i64,
+}
+
+/// Derived Sleeve 4 View (`v_assets_sleeve_s4`): Delta-Neutral Funding Carry Pairs
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleeveS4AssetView {
+    pub asset_id: i64,
+    pub symbol: String,
+    pub coin: String,
+    pub mark_price: f64,
+    pub day_volume_usdc: f64,
+    pub open_interest_usdc: f64,
+    pub max_leverage: f64,
+    pub funding_rate_hourly: f64,
+    pub funding_apr_pct: f64,
+    pub market_beta: f64,
+    pub w_s4_carry_pairs: f64,
     pub event_trigger: Option<String>,
     pub target_weight: f64,
     pub current_weight: f64,

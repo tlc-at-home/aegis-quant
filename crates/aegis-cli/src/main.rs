@@ -1853,6 +1853,7 @@ async fn main() -> anyhow::Result<()> {
                     "v_assets_sleeve_s1": dash.v_assets_sleeve_s1.len(),
                     "v_assets_sleeve_s2": dash.v_assets_sleeve_s2.len(),
                     "v_assets_sleeve_s3": dash.v_assets_sleeve_s3.len(),
+                    "v_assets_sleeve_s4": dash.v_assets_sleeve_s4.len(),
                     "v_priority_watchlist": dash.v_priority_watchlist.len(),
                     "exchange_assets": dash.exchange_assets.len(),
                 }
@@ -1881,13 +1882,14 @@ async fn main() -> anyhow::Result<()> {
                     dash.snapshot.open_short_count
                 );
                 println!(
-                    "Views : Held={} | Ordered={} | Cooldown={} | S1={} | S2={} | S3={} | PriorityWatch={} | Perps={}",
+                    "Views : Held={} | Ordered={} | Cooldown={} | S1={} | S2={} | S3={} | S4={} | PriorityWatch={} | Perps={}",
                     dash.v_assets_held.len(),
                     dash.v_assets_ordered.len(),
                     dash.v_assets_in_cooldown.len(),
                     dash.v_assets_sleeve_s1.len(),
                     dash.v_assets_sleeve_s2.len(),
                     dash.v_assets_sleeve_s3.len(),
+                    dash.v_assets_sleeve_s4.len(),
                     dash.v_priority_watchlist.len(),
                     dash.exchange_assets.len()
                 );

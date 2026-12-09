@@ -1209,6 +1209,7 @@ mod tests {
             s1_gross_weight: target_w.abs(),
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
             total_gross_weight: target_w.abs(),
             total_net_weight: target_w,
         };
@@ -1537,6 +1538,7 @@ mod tests {
             s1_gross_weight: 0.25,
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
             total_gross_weight: 0.25,
             total_net_weight: 0.25,
         };
@@ -1598,6 +1600,7 @@ mod tests {
             s1_gross_weight: 0.50,
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
             total_gross_weight: 0.50,
             total_net_weight: 0.50,
         };
@@ -1927,6 +1930,7 @@ mod tests {
             s1_gross_weight: 0.05,
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
             total_gross_weight: 0.05,
             total_net_weight: 0.05,
         };
@@ -1987,6 +1991,7 @@ mod tests {
             s1_gross_weight: 0.10,
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
             total_gross_weight: 0.10,
             total_net_weight: 0.10,
         };
@@ -2095,6 +2100,7 @@ mod tests {
             s1_gross_weight: 0.1,
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
             working_order_count: 0,
             open_long_count: 1,
             open_short_count: 0,
@@ -2529,6 +2535,7 @@ mod tests {
             s1_gross_weight: 0.0,
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.60,
+            s4_gross_weight: 0.0,
             total_gross_weight: 0.60,
             total_net_weight: 0.20,
         };
@@ -3109,6 +3116,7 @@ mod tests {
             s1_gross_weight: 0.10,
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.15,
+            s4_gross_weight: 0.0,
             total_gross_weight: 0.25,
             total_net_weight: -0.25,
         };

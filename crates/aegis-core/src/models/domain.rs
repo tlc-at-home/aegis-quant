@@ -299,6 +299,8 @@ pub struct PortfolioSnapshot {
     pub s1_gross_weight: f64,
     pub s2_gross_weight: f64,
     pub s3_gross_weight: f64,
+    #[serde(default)]
+    pub s4_gross_weight: f64,
     pub working_order_count: i32,
     pub open_long_count: i32,
     pub open_short_count: i32,

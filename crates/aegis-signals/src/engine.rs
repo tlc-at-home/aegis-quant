@@ -34,6 +34,8 @@ pub struct SignalCycleOutput {
     pub s1_gross_weight: f64,
     pub s2_gross_weight: f64,
     pub s3_gross_weight: f64,
+    #[serde(default)]
+    pub s4_gross_weight: f64,
     pub total_gross_weight: f64,
     pub total_net_weight: f64,
 }
@@ -386,13 +388,18 @@ impl SignalEngine {
         let mut s1_gross = 0.0;
         let mut s2_gross = 0.0;
         let mut s3_gross = 0.0;
+        let mut s4_gross = 0.0;
         let mut total_gross = 0.0;
         let mut total_net = 0.0;
 
         for sig in &signals {
             s1_gross += (sig.w_s1_carry_mom * lev_mult).abs();
             s2_gross += (sig.w_s2_trend_breakout * lev_mult).abs();
-            s3_gross += (sig.w_s3_event_reversion * lev_mult).abs();
+            if sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR) {
+                s4_gross += (sig.w_s3_event_reversion * lev_mult).abs();
+            } else {
+                s3_gross += (sig.w_s3_event_reversion * lev_mult).abs();
+            }
             total_gross += sig.target_weight.abs();
             total_net += sig.target_weight;
         }
@@ -405,6 +412,7 @@ impl SignalEngine {
             s1_gross_weight: round_dp(s1_gross, 4),
             s2_gross_weight: round_dp(s2_gross, 4),
             s3_gross_weight: round_dp(s3_gross, 4),
+            s4_gross_weight: round_dp(s4_gross, 4),
             total_gross_weight: round_dp(total_gross, 4),
             total_net_weight: round_dp(total_net, 4),
         }
@@ -2485,6 +2493,66 @@ mod tests {
                 .iter()
                 .any(|s| s.target_weight < 0.0 && s.rebalance_action == ACTION_OPEN_SHORT),
             "Confirmed Bear bar 2 must unlock fresh OPEN_SHORT entries"
+        );
+    }
+
+    #[test]
+    fn test_sleeve_s4_carry_pair_separates_s4_gross_weight_from_s3_gross_weight() {
+        let mut long_leg = sample_asset(101, "SOL", 150.0, 150.0, -0.0012, 30_000_000.0);
+        long_leg.open_interest_usdc = 25_000_000.0;
+        let mut short_leg = sample_asset(102, "AVAX", 35.0, 35.0, 0.0014, 28_000_000.0);
+        short_leg.open_interest_usdc = 22_000_000.0;
+        let mut neutral_btc = sample_asset(103, "BTC", 90_000.0, 90_000.0, 0.00001, 80_000_000.0);
+        neutral_btc.open_interest_usdc = 60_000_000.0;
+
+        let mut bars_by_asset = HashMap::new();
+        bars_by_asset.insert(101, build_trend_bars(101, 150.0, 0.0, 25, 1.0));
+        bars_by_asset.insert(102, build_trend_bars(102, 35.0, 0.0, 25, 1.0));
+        bars_by_asset.insert(103, build_trend_bars(103, 90_000.0, 0.0, 25, 1.0));
+
+        let cfg = AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: true,
+                budget: 0.16,
+                min_spread_bps: 10.0,
+                min_oi_usdc: 15_000_000.0,
+                min_day_volume_usdc: 2_000_000.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let engine = SignalEngine::new(cfg);
+        let out = engine.evaluate_universe(
+            &[long_leg, short_leg, neutral_btc],
+            &bars_by_asset,
+            &HashMap::new(),
+            &[],
+        );
+
+        let sol_sig = out.signals.iter().find(|s| s.asset_id == 101).unwrap();
+        let avax_sig = out.signals.iter().find(|s| s.asset_id == 102).unwrap();
+        assert_eq!(sol_sig.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert_eq!(avax_sig.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert!(sol_sig.w_s3_event_reversion > 0.0);
+        assert!(avax_sig.w_s3_event_reversion < 0.0);
+
+        let expected_s4 = round_dp(
+            (sol_sig.w_s3_event_reversion * out.leverage_multiplier).abs()
+                + (avax_sig.w_s3_event_reversion * out.leverage_multiplier).abs(),
+            4,
+        );
+        assert!(
+            out.s4_gross_weight > 0.0 && (out.s4_gross_weight - expected_s4).abs() < 1e-4,
+            "Expected s4_gross_weight={expected_s4}, got {}",
+            out.s4_gross_weight
+        );
+        assert_eq!(
+            out.s3_gross_weight, 0.0,
+            "Sleeve 4 CARRY_PAIR weights must not be double-counted into s3_gross_weight"
         );
     }
 }

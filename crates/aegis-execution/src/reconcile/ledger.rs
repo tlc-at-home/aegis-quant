@@ -1227,6 +1227,7 @@ mod tests {
             s1_weight_contrib: 0.0,
             s2_weight_contrib: 0.0,
             s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
             latest_target_weight: 0.5,
             latest_delta_weight: 0.0,
             created_at_ms: 1_000,

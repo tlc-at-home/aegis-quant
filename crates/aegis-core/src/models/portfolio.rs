@@ -471,6 +471,7 @@ pub fn synthesize_fallback_snapshot(
         s1_gross_weight: 0.0,
         s2_gross_weight: 0.0,
         s3_gross_weight: 0.0,
+        s4_gross_weight: 0.0,
         working_order_count: v_assets_ordered.len() as i32,
         open_long_count: v_assets_held
             .iter()
@@ -703,6 +704,7 @@ mod tests {
             s1_weight_contrib: 0.0,
             s2_weight_contrib: 0.0,
             s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
             latest_target_weight: 0.0,
             latest_delta_weight: 0.0,
             created_at_ms,

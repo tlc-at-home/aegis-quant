@@ -755,6 +755,7 @@ pub fn send_test_alert(db: &DatabaseManager) -> AlertDispatchResult {
                 s1_gross_weight: 0.0,
                 s2_gross_weight: 0.0,
                 s3_gross_weight: 0.0,
+                s4_gross_weight: 0.0,
                 working_order_count: 0,
                 open_long_count: 0,
                 open_short_count: 0,

@@ -5263,3 +5263,457 @@ async fn test_closed_position_view_exposes_entry_and_exit_fee_split_in_dashboard
     assert!((closed[0]["entry_fees_usdc"].as_f64().unwrap() - 0.0266).abs() < 1e-4);
     assert!((closed[0]["exit_fees_usdc"].as_f64().unwrap() - 0.0794).abs() < 1e-4);
 }
+
+#[tokio::test]
+async fn test_dashboard_api_exposes_sleeve_s4_separated_from_s3_and_validates_s4_config() {
+    let db = tokio::task::spawn_blocking(|| {
+        let mgr = new_test_db_noauth();
+        mgr.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+
+        let sol_id = mgr
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "SOL".to_string(),
+                asset_index: 1,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 180.0,
+                mid_price: 180.0,
+                oracle_price: 180.0,
+                funding_rate_hourly: -0.0012,
+                day_volume_usdc: 35_000_000.0,
+                open_interest_usdc: 22_000_000.0,
+                prev_day_price: 178.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+        let avax_id = mgr
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "AVAX".to_string(),
+                asset_index: 2,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 36.0,
+                mid_price: 36.0,
+                oracle_price: 36.0,
+                funding_rate_hourly: 0.0014,
+                day_volume_usdc: 24_000_000.0,
+                open_interest_usdc: 18_000_000.0,
+                prev_day_price: 36.4,
+                is_core_eligible: true,
+                is_event_eligible: false,
+                is_priority_watched: true,
+            })
+            .unwrap();
+        let eth_id = mgr
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "ETH".to_string(),
+                asset_index: 3,
+                sz_decimals: 4,
+                tick_size: 0.1,
+                lot_step_size: 0.001,
+                max_leverage: 25.0,
+                mark_price: 3200.0,
+                mid_price: 3200.0,
+                oracle_price: 3200.0,
+                funding_rate_hourly: -0.0004,
+                day_volume_usdc: 90_000_000.0,
+                open_interest_usdc: 45_000_000.0,
+                prev_day_price: 3180.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+        let doge_id = mgr
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "DOGE".to_string(),
+                asset_index: 4,
+                sz_decimals: 0,
+                tick_size: 0.0001,
+                lot_step_size: 1.0,
+                max_leverage: 20.0,
+                mark_price: 0.25,
+                mid_price: 0.25,
+                oracle_price: 0.25,
+                funding_rate_hourly: 0.0002,
+                day_volume_usdc: 40_000_000.0,
+                open_interest_usdc: 25_000_000.0,
+                prev_day_price: 0.28,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+
+        mgr.upsert_sleeve_signals_batch(&[
+            aegis_db::SignalUpsertInput {
+                asset_id: sol_id,
+                mark_price: 180.0,
+                day_volume_usdc: 35_000_000.0,
+                funding_rate_hourly: -0.0012,
+                annualized_vol: 0.72,
+                market_beta: 1.15,
+                s1_mom_score: 0.0,
+                s1_carry_score: 0.0,
+                s2_trend_alignment: 0,
+                s2_vol_surge_ratio: 1.0,
+                s3_funding_zscore: -2.0,
+                s3_flush_atr_mult: 0.0,
+                w_s1_carry_mom: 0.0,
+                w_s2_trend_breakout: 0.0,
+                w_s3_event_reversion: 0.075,
+                raw_combined_weight: 0.075,
+                target_weight: 0.1388,
+                current_weight: 0.0,
+                delta_weight: 0.1388,
+                event_trigger: Some("CARRY_PAIR".to_string()),
+                rebalance_action: "OPEN_LONG".to_string(),
+            },
+            aegis_db::SignalUpsertInput {
+                asset_id: avax_id,
+                mark_price: 36.0,
+                day_volume_usdc: 24_000_000.0,
+                funding_rate_hourly: 0.0014,
+                annualized_vol: 0.68,
+                market_beta: 1.20,
+                s1_mom_score: 0.0,
+                s1_carry_score: 0.0,
+                s2_trend_alignment: 0,
+                s2_vol_surge_ratio: 1.0,
+                s3_funding_zscore: 2.2,
+                s3_flush_atr_mult: 0.0,
+                w_s1_carry_mom: 0.0,
+                w_s2_trend_breakout: 0.0,
+                w_s3_event_reversion: -0.075,
+                raw_combined_weight: -0.075,
+                target_weight: -0.1388,
+                current_weight: 0.0,
+                delta_weight: -0.1388,
+                event_trigger: Some("CARRY_PAIR".to_string()),
+                rebalance_action: "OPEN_SHORT".to_string(),
+            },
+            // ETH is an already-held CARRY_PAIR position whose fresh signal is 0 because
+            // evaluate_carry_sleeve skips already-held legs; snapshot.s4_gross_weight must still include it.
+            aegis_db::SignalUpsertInput {
+                asset_id: eth_id,
+                mark_price: 3200.0,
+                day_volume_usdc: 90_000_000.0,
+                funding_rate_hourly: -0.0004,
+                annualized_vol: 0.55,
+                market_beta: 1.05,
+                s1_mom_score: 0.0,
+                s1_carry_score: 0.0,
+                s2_trend_alignment: 0,
+                s2_vol_surge_ratio: 1.0,
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: 0.0,
+                w_s1_carry_mom: 0.0,
+                w_s2_trend_breakout: 0.0,
+                w_s3_event_reversion: 0.0,
+                raw_combined_weight: 0.0,
+                target_weight: 0.12,
+                current_weight: 0.12,
+                delta_weight: 0.0,
+                event_trigger: None,
+                rebalance_action: "HOLD".to_string(),
+            },
+            // DOGE is a genuine Sleeve 3 CAPITULATION_FLUSH signal.
+            aegis_db::SignalUpsertInput {
+                asset_id: doge_id,
+                mark_price: 0.25,
+                day_volume_usdc: 40_000_000.0,
+                funding_rate_hourly: 0.0002,
+                annualized_vol: 0.85,
+                market_beta: 1.35,
+                s1_mom_score: 0.0,
+                s1_carry_score: 0.0,
+                s2_trend_alignment: 0,
+                s2_vol_surge_ratio: 1.5,
+                s3_funding_zscore: -2.9,
+                s3_flush_atr_mult: -3.4,
+                w_s1_carry_mom: 0.0,
+                w_s2_trend_breakout: 0.0,
+                w_s3_event_reversion: 0.10,
+                raw_combined_weight: 0.10,
+                target_weight: 0.185,
+                current_weight: 0.15,
+                delta_weight: 0.035,
+                event_trigger: Some("CAPITULATION_FLUSH".to_string()),
+                rebalance_action: "INCREASE".to_string(),
+            },
+        ])
+        .unwrap();
+
+        // Working S4 order on SOL (overlaps active SOL CARRY_PAIR signal -> must NOT double-count in s4_gross_weight)
+        let _sol_work = mgr
+            .create_working_order(&WorkingOrderInput {
+                asset_id: sol_id,
+                client_order_id: "web-s4-work-sol".to_string(),
+                side: OrderSide::Long,
+                limit_price: 180.0,
+                requested_quantity: 5.0,
+                reserved_margin_usdc: 486.0,
+                portfolio_weight: 0.1388,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.1388,
+                protective_stop_px: 172.0,
+                take_profit_px: Some(192.0),
+                exchange_order_id: Some("hl-web-s4-sol".to_string()),
+                reason: "CARRY_PAIR".to_string(),
+            })
+            .unwrap();
+
+        // Open S4 position on ETH (not currently in CARRY_PAIR signal -> MUST be included in s4_gross_weight)
+        let eth_open = mgr
+            .create_working_order(&WorkingOrderInput {
+                asset_id: eth_id,
+                client_order_id: "web-s4-open-eth".to_string(),
+                side: OrderSide::Long,
+                limit_price: 3200.0,
+                requested_quantity: 0.375,
+                reserved_margin_usdc: 648.0,
+                portfolio_weight: 0.12,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.12,
+                protective_stop_px: 3050.0,
+                take_profit_px: Some(3400.0),
+                exchange_order_id: Some("hl-web-s4-eth".to_string()),
+                reason: "CARRY_PAIR".to_string(),
+            })
+            .unwrap();
+        mgr.promote_working_to_open(
+            eth_open,
+            3200.0,
+            0.375,
+            0.18,
+            3050.0,
+            Some(3400.0),
+            Some("hl-web-s4-eth"),
+            "CARRY_FILLED",
+        )
+        .unwrap();
+
+        // Open genuine S3 position on DOGE
+        let doge_open = mgr
+            .create_working_order(&WorkingOrderInput {
+                asset_id: doge_id,
+                client_order_id: "web-s3-open-doge".to_string(),
+                side: OrderSide::Long,
+                limit_price: 0.25,
+                requested_quantity: 6000.0,
+                reserved_margin_usdc: 810.0,
+                portfolio_weight: 0.15,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.15,
+                protective_stop_px: 0.23,
+                take_profit_px: Some(0.28),
+                exchange_order_id: Some("hl-web-s3-doge".to_string()),
+                reason: "CAPITULATION_FLUSH".to_string(),
+            })
+            .unwrap();
+        mgr.promote_working_to_open(
+            doge_open,
+            0.25,
+            6000.0,
+            0.22,
+            0.23,
+            Some(0.28),
+            Some("hl-web-s3-doge"),
+            "S3_FILLED",
+        )
+        .unwrap();
+
+        mgr.insert_portfolio_snapshot(&SnapshotInsertInput {
+            total_equity_usdc: 10_000.0,
+            uncapped_equity_usdc: 10_000.0,
+            available_cash_usdc: 7_300.0,
+            reserved_order_cash_usdc: 486.0,
+            committed_notional_usdc: 2_700.0,
+            net_notional_usdc: 2_700.0,
+            gross_leverage_x: 0.27,
+            net_leverage_x: 0.27,
+            market_beta_exposure: 0.15,
+            market_breadth_bull: 0.55,
+            market_regime_label: "NEUTRAL_ROTATION".to_string(),
+            risk_tier: "extreme".to_string(),
+            leverage_multiplier: 1.85,
+            s1_gross_weight: 0.30,
+            s2_gross_weight: 0.20,
+            s3_gross_weight: 0.185,
+            working_order_count: 1,
+            open_long_count: 2,
+            open_short_count: 0,
+            eligible_coin_count: 4,
+        })
+        .unwrap();
+
+        mgr
+    })
+    .await
+    .unwrap();
+
+    let app = create_web_router(db, None);
+
+    // 1. Health still preserves 7 canonical MariaDB SQL views
+    let res_health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_health.status(), StatusCode::OK);
+    let health: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res_health.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(health["views_healthy_count"], 7);
+
+    // 2. Dashboard exposes v_assets_sleeve_s4, s4_gross_weight, and clean S3/S4 separation
+    let res_dash = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/dashboard")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_dash.status(), StatusCode::OK);
+    let dash: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res_dash.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(dash["views_healthy_count"], 7);
+
+    // Expected s4_gross_weight = |0.075 * 1.85| (SOL) + |-0.075 * 1.85| (AVAX) + |0.12| (held ETH) = 0.3975
+    let expected_s4 = 0.3975;
+    assert!(
+        (dash["snapshot"]["s4_gross_weight"].as_f64().unwrap() - expected_s4).abs() < 1e-4,
+        "Unexpected snapshot.s4_gross_weight: {}",
+        dash["snapshot"]["s4_gross_weight"]
+    );
+    assert!(
+        (dash["s4_gross_weight"].as_f64().unwrap() - expected_s4).abs() < 1e-4,
+        "Unexpected top-level s4_gross_weight: {}",
+        dash["s4_gross_weight"]
+    );
+    assert!(
+        (dash["snapshot"]["s3_gross_weight"].as_f64().unwrap() - 0.185).abs() < 1e-4,
+        "snapshot.s3_gross_weight must remain true S3 only"
+    );
+    let hist = dash["snapshots_history"].as_array().unwrap();
+    assert!((hist.last().unwrap()["s4_gross_weight"].as_f64().unwrap() - expected_s4).abs() < 1e-4);
+
+    // v_assets_sleeve_s4 assertions
+    let s4 = dash["v_assets_sleeve_s4"].as_array().unwrap();
+    assert_eq!(s4.len(), 4);
+    assert_eq!(s4[0]["event_trigger"], "CARRY_PAIR");
+    assert_eq!(s4[1]["event_trigger"], "CARRY_PAIR");
+    let sol_s4 = s4.iter().find(|r| r["symbol"] == "SOL-USDC").unwrap();
+    assert!((sol_s4["w_s4_carry_pairs"].as_f64().unwrap() - 0.075).abs() < 1e-6);
+    assert!((sol_s4["open_interest_usdc"].as_f64().unwrap() - 22_000_000.0).abs() < 1.0);
+    assert!((sol_s4["max_leverage"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!((sol_s4["market_beta"].as_f64().unwrap() - 1.15).abs() < 1e-6);
+    let doge_s4 = s4.iter().find(|r| r["symbol"] == "DOGE-USDC").unwrap();
+    assert_eq!(doge_s4["w_s4_carry_pairs"].as_f64().unwrap(), 0.0);
+    assert!(doge_s4["event_trigger"].is_null());
+
+    // v_assets_sleeve_s3 excludes AVAX and clears CARRY_PAIR from SOL while preserving DOGE S3
+    let s3 = dash["v_assets_sleeve_s3"].as_array().unwrap();
+    assert!(!s3.iter().any(|r| r["symbol"] == "AVAX-USDC"));
+    let sol_s3 = s3.iter().find(|r| r["symbol"] == "SOL-USDC").unwrap();
+    assert_eq!(sol_s3["w_s3_event_reversion"].as_f64().unwrap(), 0.0);
+    assert!(sol_s3["event_trigger"].is_null());
+    let doge_s3 = s3.iter().find(|r| r["symbol"] == "DOGE-USDC").unwrap();
+    assert!((doge_s3["w_s3_event_reversion"].as_f64().unwrap() - 0.10).abs() < 1e-6);
+    assert_eq!(doge_s3["event_trigger"], "CAPITULATION_FLUSH");
+
+    // Held & Ordered Sleeve 4 attribution
+    let held = dash["v_assets_held"].as_array().unwrap();
+    let eth_held = held.iter().find(|h| h["symbol"] == "ETH-USDC").unwrap();
+    assert!((eth_held["s4_weight_contrib"].as_f64().unwrap() - 0.12).abs() < 1e-6);
+    assert_eq!(eth_held["s3_weight_contrib"].as_f64().unwrap(), 0.0);
+    let doge_held = held.iter().find(|h| h["symbol"] == "DOGE-USDC").unwrap();
+    assert!((doge_held["s3_weight_contrib"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+    assert_eq!(doge_held["s4_weight_contrib"].as_f64().unwrap(), 0.0);
+
+    let ordered = dash["v_assets_ordered"].as_array().unwrap();
+    let sol_ord = ordered.iter().find(|o| o["symbol"] == "SOL-USDC").unwrap();
+    assert!((sol_ord["s4_weight_contrib"].as_f64().unwrap() - 0.1388).abs() < 1e-6);
+    assert_eq!(sol_ord["s3_weight_contrib"].as_f64().unwrap(), 0.0);
+
+    // 3. Config API validates Sleeve 4 keys cleanly
+    let valid_s4_cfg = ConfigUpdateRequest {
+        updates: Some(std::collections::HashMap::from([
+            ("enable_carry_sleeve".to_string(), serde_json::json!(true)),
+            ("s4_carry_budget".to_string(), serde_json::json!(0.20)),
+            ("carry_max_pairs".to_string(), serde_json::json!(3)),
+            ("carry_min_spread_bps".to_string(), serde_json::json!(12.0)),
+            (
+                "carry_max_pair_beta_gap".to_string(),
+                serde_json::json!(0.30),
+            ),
+            (
+                "carry_min_oi_usdc".to_string(),
+                serde_json::json!(10_000_000.0),
+            ),
+            (
+                "carry_min_day_volume_usdc".to_string(),
+                serde_json::json!(1_500_000.0),
+            ),
+            ("carry_max_hold_hours".to_string(), serde_json::json!(96.0)),
+        ])),
+        ..Default::default()
+    };
+    let res_cfg_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&valid_s4_cfg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cfg_ok.status(), StatusCode::OK);
+
+    let invalid_s4_cfg = ConfigUpdateRequest {
+        config_key: Some("s4_carry_budget".to_string()),
+        config_value: Some(serde_json::json!(0.95)),
+        ..Default::default()
+    };
+    let res_cfg_bad = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&invalid_s4_cfg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cfg_bad.status(), StatusCode::BAD_REQUEST);
+}

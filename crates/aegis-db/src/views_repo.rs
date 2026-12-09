@@ -10,17 +10,48 @@
 
 use crate::engine::DatabaseManager;
 use crate::row_decode::{
-    row_get_f64, row_get_i32, row_get_i64, row_get_opt_f64, row_get_opt_i64, row_get_opt_string,
-    row_get_string, row_get_u32,
+    decimal_param, row_get_f64, row_get_i32, row_get_i64, row_get_opt_f64, row_get_opt_i64,
+    row_get_opt_string, row_get_string, row_get_u32, DEC_24_8_MAX_ABS,
 };
 use aegis_core::{
     compute_position_pnl_pct, AegisError, ClosedPositionView, ConfigMap, CooldownAssetView,
     ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderedAssetView, PortfolioSnapshot,
     PriorityWatchView, Result, SleeveS1AssetView, SleeveS2AssetView, SleeveS3AssetView,
-    SystemConfigRow, TelemetryLogRecord,
+    SleeveS4AssetView, SystemConfigRow, TelemetryLogRecord,
 };
 use mysql::prelude::*;
-use mysql::PooledConn;
+use mysql::{params, PooledConn};
+use std::collections::HashSet;
+
+const CARRY_PAIR_TRIGGER: &str = "CARRY_PAIR";
+const DEFAULT_CARRY_MIN_OI_USDC: f64 = 15_000_000.0;
+const DEFAULT_CARRY_MIN_DAY_VOLUME_USDC: f64 = 2_000_000.0;
+
+fn extract_carry_thresholds_from_rows(rows: &Result<Vec<SystemConfigRow>>) -> (f64, f64) {
+    let mut min_oi = DEFAULT_CARRY_MIN_OI_USDC;
+    let mut min_vol = DEFAULT_CARRY_MIN_DAY_VOLUME_USDC;
+    if let Ok(cfg_rows) = rows {
+        for r in cfg_rows {
+            if r.config_key.eq_ignore_ascii_case("carry_min_oi_usdc") {
+                if let Ok(v) = r.config_value.trim().parse::<f64>() {
+                    if v.is_finite() {
+                        min_oi = v.clamp(0.0, 1_000_000_000.0);
+                    }
+                }
+            } else if r
+                .config_key
+                .eq_ignore_ascii_case("carry_min_day_volume_usdc")
+            {
+                if let Ok(v) = r.config_value.trim().parse::<f64>() {
+                    if v.is_finite() {
+                        min_vol = v.clamp(0.0, 1_000_000_000.0);
+                    }
+                }
+            }
+        }
+    }
+    (min_oi, min_vol)
+}
 
 /// Per-section read bundle returned over a single pooled `START TRANSACTION READ ONLY` connection
 /// for `aegis-web` (`R14-M22`, `R14-M28`).
@@ -36,6 +67,7 @@ pub struct DashboardReadBundle {
     pub sleeve_s1: Result<Vec<SleeveS1AssetView>>,
     pub sleeve_s2: Result<Vec<SleeveS2AssetView>>,
     pub sleeve_s3: Result<Vec<SleeveS3AssetView>>,
+    pub sleeve_s4: Result<Vec<SleeveS4AssetView>>,
     pub priority_watchlist: Result<Vec<PriorityWatchView>>,
     pub exchange_assets: Result<Vec<ExchangeAsset>>,
     pub order_audit: Result<Vec<OrderAuditRecord>>,
@@ -73,6 +105,8 @@ impl DatabaseManager {
         let sleeve_s1 = Self::get_sleeve_s1_view_with_conn(&mut conn);
         let sleeve_s2 = Self::get_sleeve_s2_view_with_conn(&mut conn);
         let sleeve_s3 = Self::get_sleeve_s3_view_with_conn(&mut conn);
+        let (carry_min_oi, carry_min_vol) = extract_carry_thresholds_from_rows(&system_config_rows);
+        let sleeve_s4 = Self::get_sleeve_s4_view_with_conn(&mut conn, carry_min_oi, carry_min_vol);
         let priority_watchlist = Self::get_priority_watchlist_with_conn(&mut conn);
         let exchange_assets = Self::list_exchange_assets_with_conn(&mut conn);
         let order_audit = Self::list_recent_order_audits_with_conn(&mut conn, 50);
@@ -107,6 +141,7 @@ impl DatabaseManager {
             sleeve_s1,
             sleeve_s2,
             sleeve_s3,
+            sleeve_s4,
             priority_watchlist,
             exchange_assets,
             order_audit,
@@ -139,11 +174,21 @@ impl DatabaseManager {
             )
             .map_err(|e| AegisError::Database(format!("get_assets_held view query failed: {e}")))?;
 
+        let carry_pids = if rows.is_empty() {
+            HashSet::new()
+        } else {
+            Self::list_active_trigger_position_ids_with_conn(conn, CARRY_PAIR_TRIGGER)
+                .unwrap_or_default()
+        };
+
         Ok(rows
             .iter()
             .map(|r| {
+                let position_id = row_get_i64(r, 0, 0);
+                let side = row_get_string(r, 5, "LONG");
                 let quantity = row_get_f64(r, 6, 0.0);
                 let committed_notional_usdc = row_get_f64(r, 7, 0.0);
+                let portfolio_weight = row_get_f64(r, 8, 0.0);
                 let entry_price = row_get_f64(r, 9, 0.0);
                 let unrealized_pnl_usdc = row_get_f64(r, 20, 0.0);
                 let unrealized_pnl_pct = compute_position_pnl_pct(
@@ -152,16 +197,36 @@ impl DatabaseManager {
                     quantity,
                     committed_notional_usdc,
                 );
+                let s1_weight_contrib = row_get_f64(r, 24, 0.0);
+                let s2_weight_contrib = row_get_f64(r, 25, 0.0);
+                let raw_s3_weight_contrib = row_get_f64(r, 26, 0.0);
+                let (s3_weight_contrib, s4_weight_contrib) = if carry_pids.contains(&position_id) {
+                    let s4_w = if raw_s3_weight_contrib.abs() > 1e-8 {
+                        raw_s3_weight_contrib
+                    } else if s1_weight_contrib.abs() <= 1e-8 && s2_weight_contrib.abs() <= 1e-8 {
+                        let sign = if side.eq_ignore_ascii_case("SHORT") {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        portfolio_weight.abs() * sign
+                    } else {
+                        0.0
+                    };
+                    (0.0, s4_w)
+                } else {
+                    (raw_s3_weight_contrib, 0.0)
+                };
                 HeldAssetView {
-                    position_id: row_get_i64(r, 0, 0),
+                    position_id,
                     asset_id: row_get_i64(r, 1, 0),
                     symbol: row_get_string(r, 2, ""),
                     coin: row_get_string(r, 3, ""),
                     client_order_id: row_get_string(r, 4, ""),
-                    side: row_get_string(r, 5, "LONG"),
+                    side,
                     quantity,
                     committed_notional_usdc,
-                    portfolio_weight: row_get_f64(r, 8, 0.0),
+                    portfolio_weight,
                     entry_price,
                     mark_price: row_get_f64(r, 10, 0.0),
                     protective_stop_px: row_get_f64(r, 11, 0.0),
@@ -178,9 +243,10 @@ impl DatabaseManager {
                     realized_pnl_usdc: row_get_f64(r, 21, 0.0),
                     funding_accrued_usdc: row_get_f64(r, 22, 0.0),
                     fees_paid_usdc: row_get_f64(r, 23, 0.0),
-                    s1_weight_contrib: row_get_f64(r, 24, 0.0),
-                    s2_weight_contrib: row_get_f64(r, 25, 0.0),
-                    s3_weight_contrib: row_get_f64(r, 26, 0.0),
+                    s1_weight_contrib,
+                    s2_weight_contrib,
+                    s3_weight_contrib,
+                    s4_weight_contrib,
                     latest_target_weight: row_get_f64(r, 27, 0.0),
                     latest_delta_weight: row_get_f64(r, 28, 0.0),
                     created_at_ms: row_get_i64(r, 29, 0),
@@ -215,32 +281,49 @@ impl DatabaseManager {
                 AegisError::Database(format!("get_assets_ordered view query failed: {e}"))
             })?;
 
+        let carry_pids = if rows.is_empty() {
+            HashSet::new()
+        } else {
+            Self::list_active_trigger_position_ids_with_conn(conn, CARRY_PAIR_TRIGGER)
+                .unwrap_or_default()
+        };
+
         Ok(rows
             .iter()
-            .map(|r| OrderedAssetView {
-                position_id: row_get_i64(r, 0, 0),
-                asset_id: row_get_i64(r, 1, 0),
-                symbol: row_get_string(r, 2, ""),
-                coin: row_get_string(r, 3, ""),
-                client_order_id: row_get_string(r, 4, ""),
-                exchange_order_id: row_get_opt_string(r, 5),
-                side: row_get_string(r, 6, "LONG"),
-                fsm_state: row_get_string(r, 7, "WORKING_ALO"),
-                requested_quantity: row_get_f64(r, 8, 0.0),
-                filled_quantity: row_get_f64(r, 9, 0.0),
-                reserved_margin_usdc: row_get_f64(r, 10, 0.0),
-                limit_price: row_get_f64(r, 11, 0.0),
-                mid_price: row_get_f64(r, 12, 0.0),
-                mark_price: row_get_f64(r, 13, 0.0),
-                distance_from_mid_bps: row_get_f64(r, 14, 0.0),
-                chase_count: row_get_u32(r, 15, 0),
-                protective_stop_px: row_get_f64(r, 16, 0.0),
-                take_profit_px: row_get_f64(r, 17, 0.0),
-                s1_weight_contrib: row_get_f64(r, 18, 0.0),
-                s2_weight_contrib: row_get_f64(r, 19, 0.0),
-                s3_weight_contrib: row_get_f64(r, 20, 0.0),
-                created_at_ms: row_get_i64(r, 21, 0),
-                updated_at_ms: row_get_i64(r, 22, 0),
+            .map(|r| {
+                let position_id = row_get_i64(r, 0, 0);
+                let raw_s3_weight_contrib = row_get_f64(r, 20, 0.0);
+                let (s3_weight_contrib, s4_weight_contrib) = if carry_pids.contains(&position_id) {
+                    (0.0, raw_s3_weight_contrib)
+                } else {
+                    (raw_s3_weight_contrib, 0.0)
+                };
+                OrderedAssetView {
+                    position_id,
+                    asset_id: row_get_i64(r, 1, 0),
+                    symbol: row_get_string(r, 2, ""),
+                    coin: row_get_string(r, 3, ""),
+                    client_order_id: row_get_string(r, 4, ""),
+                    exchange_order_id: row_get_opt_string(r, 5),
+                    side: row_get_string(r, 6, "LONG"),
+                    fsm_state: row_get_string(r, 7, "WORKING_ALO"),
+                    requested_quantity: row_get_f64(r, 8, 0.0),
+                    filled_quantity: row_get_f64(r, 9, 0.0),
+                    reserved_margin_usdc: row_get_f64(r, 10, 0.0),
+                    limit_price: row_get_f64(r, 11, 0.0),
+                    mid_price: row_get_f64(r, 12, 0.0),
+                    mark_price: row_get_f64(r, 13, 0.0),
+                    distance_from_mid_bps: row_get_f64(r, 14, 0.0),
+                    chase_count: row_get_u32(r, 15, 0),
+                    protective_stop_px: row_get_f64(r, 16, 0.0),
+                    take_profit_px: row_get_f64(r, 17, 0.0),
+                    s1_weight_contrib: row_get_f64(r, 18, 0.0),
+                    s2_weight_contrib: row_get_f64(r, 19, 0.0),
+                    s3_weight_contrib,
+                    s4_weight_contrib,
+                    created_at_ms: row_get_i64(r, 21, 0),
+                    updated_at_ms: row_get_i64(r, 22, 0),
+                }
             })
             .collect())
     }
@@ -384,23 +467,161 @@ impl DatabaseManager {
             )
             .map_err(|e| AegisError::Database(format!("get_sleeve_s3_view query failed: {e}")))?;
 
+        let mut scrubbed_carry = false;
+        let mut items: Vec<SleeveS3AssetView> = rows
+            .iter()
+            .map(|r| {
+                let raw_trigger = row_get_opt_string(r, 10);
+                let is_carry_pair = raw_trigger.as_deref() == Some(CARRY_PAIR_TRIGGER);
+                if is_carry_pair {
+                    scrubbed_carry = true;
+                }
+                SleeveS3AssetView {
+                    asset_id: row_get_i64(r, 0, 0),
+                    symbol: row_get_string(r, 1, ""),
+                    coin: row_get_string(r, 2, ""),
+                    mark_price: row_get_f64(r, 3, 0.0),
+                    day_volume_usdc: row_get_f64(r, 4, 0.0),
+                    funding_rate_hourly: row_get_f64(r, 5, 0.0),
+                    funding_apr_pct: row_get_f64(r, 6, 0.0),
+                    s3_funding_zscore: row_get_f64(r, 7, 0.0),
+                    s3_flush_atr_mult: row_get_f64(r, 8, 0.0),
+                    w_s3_event_reversion: if is_carry_pair {
+                        0.0
+                    } else {
+                        row_get_f64(r, 9, 0.0)
+                    },
+                    event_trigger: if is_carry_pair { None } else { raw_trigger },
+                    target_weight: row_get_f64(r, 11, 0.0),
+                    current_weight: row_get_f64(r, 12, 0.0),
+                    updated_at_ms: row_get_i64(r, 13, 0),
+                }
+            })
+            .collect();
+        if scrubbed_carry {
+            items.sort_by(|a, b| {
+                b.w_s3_event_reversion
+                    .abs()
+                    .total_cmp(&a.w_s3_event_reversion.abs())
+                    .then_with(|| a.s3_funding_zscore.total_cmp(&b.s3_funding_zscore))
+            });
+        }
+        Ok(items)
+    }
+
+    /// Queries derived Sleeve 4 view (`v_assets_sleeve_s4`: Delta-Neutral Funding Carry Pairs)
+    /// directly over `sleeve_signals` + `exchange_assets` using live carry liquidity thresholds
+    /// without altering MariaDB's 7 canonical SQL views.
+    pub fn get_sleeve_s4_view(&self) -> Result<Vec<SleeveS4AssetView>> {
+        let cfg = self.load_config_or_default();
+        let min_oi = cfg
+            .get_f64("carry_min_oi_usdc", DEFAULT_CARRY_MIN_OI_USDC)
+            .clamp(0.0, 1_000_000_000.0);
+        let min_vol = cfg
+            .get_f64(
+                "carry_min_day_volume_usdc",
+                DEFAULT_CARRY_MIN_DAY_VOLUME_USDC,
+            )
+            .clamp(0.0, 1_000_000_000.0);
+        let mut conn = self.get_conn()?;
+        Self::get_sleeve_s4_view_with_conn(&mut conn, min_oi, min_vol)
+    }
+
+    pub(crate) fn get_sleeve_s4_view_with_conn(
+        conn: &mut PooledConn,
+        min_oi_usdc: f64,
+        min_day_volume_usdc: f64,
+    ) -> Result<Vec<SleeveS4AssetView>> {
+        let min_oi_dec =
+            decimal_param(min_oi_usdc.clamp(0.0, 1_000_000_000.0), 8, DEC_24_8_MAX_ABS)?;
+        let min_vol_dec = decimal_param(
+            min_day_volume_usdc.clamp(0.0, 1_000_000_000.0),
+            8,
+            DEC_24_8_MAX_ABS,
+        )?;
+        let rows: Vec<mysql::Row> = conn
+            .exec(
+                r#"SELECT a.id AS asset_id,
+                          a.symbol,
+                          a.coin,
+                          a.mark_price,
+                          a.day_volume_usdc,
+                          a.open_interest_usdc,
+                          a.max_leverage,
+                          a.funding_rate_hourly,
+                          ROUND(a.funding_rate_hourly * 24.0 * 365.0 * 100.0, 2) AS funding_apr_pct,
+                          s.market_beta,
+                          CASE
+                              WHEN COALESCE(s.event_trigger, '') = 'CARRY_PAIR'
+                              THEN s.w_s3_event_reversion
+                              ELSE 0.00000000
+                          END AS w_s4_carry_pairs,
+                          CASE
+                              WHEN COALESCE(s.event_trigger, '') = 'CARRY_PAIR'
+                              THEN s.event_trigger
+                              ELSE NULL
+                          END AS event_trigger,
+                          s.target_weight,
+                          s.current_weight,
+                          s.updated_at_ms
+                   FROM sleeve_signals s
+                   INNER JOIN exchange_assets a ON a.id = s.asset_id
+                   WHERE (
+                       (a.is_core_eligible = 1 OR a.is_event_eligible = 1)
+                       AND a.mark_price > 0
+                       AND a.open_interest_usdc >= CAST(:min_oi AS DECIMAL(24,8))
+                       AND a.day_volume_usdc >= CAST(:min_vol AS DECIMAL(24,8))
+                       AND a.max_leverage >= 10.0
+                   )
+                      OR COALESCE(s.event_trigger, '') = 'CARRY_PAIR'
+                      OR EXISTS (
+                          SELECT 1
+                          FROM positions p
+                          WHERE p.asset_id = a.id
+                            AND p.status IN ('WORKING', 'OPEN')
+                            AND (
+                                SELECT oa.reason
+                                FROM order_audit oa
+                                WHERE oa.position_id = p.id
+                                  AND oa.from_state = 'NEW'
+                                ORDER BY oa.created_at_ms ASC, oa.id ASC
+                                LIMIT 1
+                            ) = 'CARRY_PAIR'
+                      )
+                   ORDER BY ABS(
+                       CASE
+                           WHEN COALESCE(s.event_trigger, '') = 'CARRY_PAIR'
+                           THEN s.w_s3_event_reversion
+                           ELSE 0.00000000
+                       END
+                   ) DESC,
+                   ABS(a.funding_rate_hourly) DESC,
+                   a.open_interest_usdc DESC"#,
+                params! {
+                    "min_oi" => &min_oi_dec,
+                    "min_vol" => &min_vol_dec,
+                },
+            )
+            .map_err(|e| AegisError::Database(format!("get_sleeve_s4_view query failed: {e}")))?;
+
         Ok(rows
             .iter()
-            .map(|r| SleeveS3AssetView {
+            .map(|r| SleeveS4AssetView {
                 asset_id: row_get_i64(r, 0, 0),
                 symbol: row_get_string(r, 1, ""),
                 coin: row_get_string(r, 2, ""),
                 mark_price: row_get_f64(r, 3, 0.0),
                 day_volume_usdc: row_get_f64(r, 4, 0.0),
-                funding_rate_hourly: row_get_f64(r, 5, 0.0),
-                funding_apr_pct: row_get_f64(r, 6, 0.0),
-                s3_funding_zscore: row_get_f64(r, 7, 0.0),
-                s3_flush_atr_mult: row_get_f64(r, 8, 0.0),
-                w_s3_event_reversion: row_get_f64(r, 9, 0.0),
-                event_trigger: row_get_opt_string(r, 10),
-                target_weight: row_get_f64(r, 11, 0.0),
-                current_weight: row_get_f64(r, 12, 0.0),
-                updated_at_ms: row_get_i64(r, 13, 0),
+                open_interest_usdc: row_get_f64(r, 5, 0.0),
+                max_leverage: row_get_f64(r, 6, 0.0),
+                funding_rate_hourly: row_get_f64(r, 7, 0.0),
+                funding_apr_pct: row_get_f64(r, 8, 0.0),
+                market_beta: row_get_f64(r, 9, 1.0),
+                w_s4_carry_pairs: row_get_f64(r, 10, 0.0),
+                event_trigger: row_get_opt_string(r, 11),
+                target_weight: row_get_f64(r, 12, 0.0),
+                current_weight: row_get_f64(r, 13, 0.0),
+                updated_at_ms: row_get_i64(r, 14, 0),
             })
             .collect())
     }

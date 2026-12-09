@@ -1685,6 +1685,7 @@ pub fn record_bar_snapshot(
         s1_gross_weight: cycle_out.s1_gross_weight,
         s2_gross_weight: cycle_out.s2_gross_weight,
         s3_gross_weight: cycle_out.s3_gross_weight,
+        s4_gross_weight: cycle_out.s4_gross_weight,
         working_order_count: end_ledger.working_order_count,
         open_long_count: end_ledger.open_long_count,
         open_short_count: end_ledger.open_short_count,

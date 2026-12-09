@@ -150,6 +150,7 @@ fn make_sig_out(signals: Vec<SleeveSignalInput>) -> SignalCycleOutput {
         s1_gross_weight: 0.25,
         s2_gross_weight: 0.0,
         s3_gross_weight: 0.0,
+        s4_gross_weight: 0.0,
         total_gross_weight: 0.25,
         total_net_weight: 0.25,
         signals,
