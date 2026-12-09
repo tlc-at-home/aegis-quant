@@ -180,7 +180,7 @@ impl DatabaseManager {
             .iter()
             .all(|t| table_counts.contains_key(*t));
 
-        let verified = (matches!(version.as_str(), "2.0.0" | "2.1.0")
+        let verified = (matches!(version.as_str(), "2.0.0" | "2.1.0" | "2.2.0")
             || version == aegis_core::PLATFORM_VERSION)
             && !database.is_empty()
             && timestamp_ms > 0

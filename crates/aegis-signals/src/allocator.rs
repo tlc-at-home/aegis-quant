@@ -6,7 +6,7 @@
 //! enforces single-asset (`0.15`) and gross leverage caps, and classifies `rebalance_action`.
 
 use crate::breadth::{MarketRegime, RegimeGateConfig, RegimeGateState, MIN_REGIME_GATE_COINS};
-use crate::carry_momentum::CarryMomentumMetrics;
+use crate::carry_momentum::{CarryMomentumMetrics, S1ScoringConfig};
 use crate::carry_sleeve::{CarrySleeveConfig, TRIGGER_CARRY_PAIR};
 use crate::chop_carry_rv::{ChopCarryRvConfig, TRIGGER_CHOP_CARRY_RV_PAIR};
 use crate::event_reversion::EventReversionMetrics;
@@ -157,6 +157,15 @@ pub struct HeldPositionContext {
     /// `true` when position originated from `CHOP_CARRY_RV_PAIR` (`RotationalChop` Sleeve 3 RV).
     #[serde(default)]
     pub is_chop_pair: bool,
+    /// `true` when position is an active Sleeve 4 `CARRY_PAIR` leg.
+    #[serde(default)]
+    pub is_carry_pair: bool,
+    /// Net hourly funding spread (bps) observed when the carry pair was opened (`0.0` when unknown).
+    #[serde(default)]
+    pub carry_entry_spread_bps: f64,
+    /// Accumulated hours the carry pair spread has been non-positive (funding flip clock).
+    #[serde(default)]
+    pub carry_flip_hours: f64,
 }
 
 /// Parameter bundle for 2-arg [`apply_held_exit_hysteresis`] (`R14-L21`).
@@ -172,6 +181,7 @@ struct HeldHysteresisInput {
     counter_regime_held: bool,
     chop_counter_breadth_exit: bool,
     is_chop_leg: bool,
+    is_carry_leg: bool,
     s1_mom_score: f64,
     s1_carry_score: f64,
     s2_trend_alignment: i32,
@@ -222,6 +232,246 @@ impl ShortBottomGuardMode {
             Self::Conjunctive => bouncing_from_low || (rsi_14 < 36.0 && range_pos < 0.22),
         }
     }
+}
+
+/// Portfolio market-beta neutralization mode (`beta_neutralization_mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BetaNeutralizationMode {
+    /// Projects directional drafts onto the beta-orthogonal subspace: `w - b * (b'w) / (b'b)`.
+    #[default]
+    SubspaceProjection,
+    /// Offsets non-BTC directional net beta `sum(w_i * b_i)` with an explicit BTC hedge leg.
+    BtcHedgeLeg,
+    /// Legacy per-asset tilt `(avg_beta / beta).clamp(0.50, 2.00)`.
+    BetaTilt,
+}
+
+impl BetaNeutralizationMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "btc_hedge_leg" => Self::BtcHedgeLeg,
+            "beta_tilt" => Self::BetaTilt,
+            _ => Self::SubspaceProjection,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SubspaceProjection => "subspace_projection",
+            Self::BtcHedgeLeg => "btc_hedge_leg",
+            Self::BetaTilt => "beta_tilt",
+        }
+    }
+}
+
+/// Projects `weights` onto the subspace orthogonal to `betas` (`w - b * (b'w) / (b'b)`).
+///
+/// Returns `weights` unchanged unless at least 2 entries are active (`|w| > 1e-9`) with finite,
+/// positive betas and `b'b` is non-degenerate, so a single-asset book is never zeroed out.
+pub fn project_beta_neutral(weights: &[f64], betas: &[f64]) -> Vec<f64> {
+    let n = weights.len().min(betas.len());
+    let mut out: Vec<f64> = weights.to_vec();
+    let active: Vec<usize> = (0..n)
+        .filter(|&i| {
+            weights[i].is_finite()
+                && weights[i].abs() > 1e-9
+                && betas[i].is_finite()
+                && betas[i] > 1e-9
+        })
+        .collect();
+    if active.len() < 2 {
+        return out;
+    }
+    let btw: f64 = active.iter().map(|&i| betas[i] * weights[i]).sum();
+    let btb: f64 = active.iter().map(|&i| betas[i] * betas[i]).sum();
+    if !btw.is_finite() || !btb.is_finite() || btb <= 1e-12 {
+        return out;
+    }
+    let k = btw / btb;
+    for &i in &active {
+        out[i] = weights[i] - betas[i] * k;
+    }
+    out
+}
+
+/// Annualized EWMA portfolio volatility from per-bar portfolio returns.
+///
+/// `span_days` is converted to bars via `bar_hours` (`alpha = 2 / (span_bars + 1)`), the variance
+/// is seeded with the mean square of the first `min(10, n)` returns (zero-mean assumption), and the
+/// result is annualized with `sqrt(24 * 365 / bar_hours)`. Returns `None` with fewer than 10 finite
+/// returns or invalid `bar_hours` / `span_days`.
+pub fn compute_portfolio_ewma_vol(returns: &[f64], bar_hours: f64, span_days: f64) -> Option<f64> {
+    if !bar_hours.is_finite() || bar_hours <= 0.0 || !span_days.is_finite() || span_days <= 0.0 {
+        return None;
+    }
+    let clean: Vec<f64> = returns.iter().copied().filter(|r| r.is_finite()).collect();
+    if clean.len() < 10 {
+        return None;
+    }
+    let span_bars = (span_days * 24.0 / bar_hours).max(1.0);
+    let alpha = 2.0 / (span_bars + 1.0);
+    let seed_n = clean.len().min(10);
+    let mut var = clean[..seed_n].iter().map(|r| r * r).sum::<f64>() / seed_n as f64;
+    for r in &clean[seed_n..] {
+        var = (1.0 - alpha) * var + alpha * r * r;
+    }
+    let ann = (var.max(0.0) * (24.0 * 365.0 / bar_hours)).sqrt();
+    ann.is_finite().then_some(ann)
+}
+
+/// Rolling realized per-sleeve performance (`[S1, S2, S3, S4]`) over `lookback_days`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SleeveRollingPerformance {
+    /// Annualized Sharpe ratio per sleeve over the lookback window.
+    pub sharpe: [f64; 4],
+    /// Number of daily observations backing each Sharpe estimate.
+    pub observations: [usize; 4],
+    pub lookback_days: u32,
+}
+
+/// Minimum daily observations required before a sleeve's Sharpe tilts its budget.
+pub const MIN_SLEEVE_PERF_OBSERVATIONS: usize = 14;
+/// Per-sleeve dynamic budget bounds `[S1, S2, S3, S4]`.
+pub const DYNAMIC_SLEEVE_BUDGET_BOUNDS: [(f64, f64); 4] =
+    [(0.25, 0.55), (0.25, 0.55), (0.05, 0.20), (0.10, 0.40)];
+
+impl SleeveRollingPerformance {
+    /// Builds annualized Sharpe ratios (`mean / std * sqrt(365)`) from per-sleeve daily returns,
+    /// using only the trailing `lookback_days` observations.
+    pub fn from_daily_returns(daily_returns: [&[f64]; 4], lookback_days: u32) -> Self {
+        let mut sharpe = [0.0; 4];
+        let mut observations = [0usize; 4];
+        let lb = (lookback_days.max(1)) as usize;
+        for (i, series) in daily_returns.iter().enumerate() {
+            let start = series.len().saturating_sub(lb);
+            let clean: Vec<f64> = series[start..]
+                .iter()
+                .copied()
+                .filter(|r| r.is_finite())
+                .collect();
+            observations[i] = clean.len();
+            if clean.len() < 2 {
+                continue;
+            }
+            let n = clean.len() as f64;
+            let mean = clean.iter().sum::<f64>() / n;
+            let var = clean.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+            let sd = var.sqrt();
+            if sd > 1e-12 {
+                let sr = mean / sd * 365.0_f64.sqrt();
+                if sr.is_finite() {
+                    sharpe[i] = sr;
+                }
+            }
+        }
+        Self {
+            sharpe,
+            observations,
+            lookback_days,
+        }
+    }
+}
+
+/// Projects `w` onto `{ sum(w) = 1, lo_i <= w_i <= hi_i }` by iterative clamp-and-redistribute.
+fn project_bounded_simplex(mut w: [f64; 4], bounds: &[(f64, f64); 4]) -> [f64; 4] {
+    for (wi, (lo, hi)) in w.iter_mut().zip(bounds.iter()) {
+        *wi = if wi.is_finite() {
+            wi.clamp(*lo, *hi)
+        } else {
+            *lo
+        };
+    }
+    for _ in 0..64 {
+        let sum: f64 = w.iter().sum();
+        let diff = 1.0 - sum;
+        if diff.abs() <= 1e-12 {
+            break;
+        }
+        let free: Vec<usize> = (0..4)
+            .filter(|&i| {
+                (diff > 0.0 && w[i] < bounds[i].1 - 1e-15)
+                    || (diff < 0.0 && w[i] > bounds[i].0 + 1e-15)
+            })
+            .collect();
+        if free.is_empty() {
+            break;
+        }
+        let free_sum: f64 = free.iter().map(|&i| w[i]).sum();
+        for &i in &free {
+            let share = if free_sum > 1e-12 {
+                w[i] / free_sum
+            } else {
+                1.0 / free.len() as f64
+            };
+            w[i] = (w[i] + diff * share).clamp(bounds[i].0, bounds[i].1);
+        }
+    }
+    w
+}
+
+/// Computes performance-tilted sleeve budgets `[S1, S2, S3, S4]` normalized to `1.0`.
+///
+/// Each sleeve's prior is tilted by `(1 + 0.5 * sharpe.clamp(-1.5, 3.0))` (Sharpe ignored below
+/// [`MIN_SLEEVE_PERF_OBSERVATIONS`]), the tilted vector is normalized, then shrunk toward the
+/// normalized priors (`shrinkage = 1.0` returns the priors), and finally projected onto the
+/// per-sleeve bounds S1/S2 `[0.25, 0.55]`, S3 `[0.05, 0.20]`, S4 `[0.10, 0.40]` summing to `1.0`.
+pub fn compute_dynamic_sleeve_budgets(
+    priors: [f64; 4],
+    perf: &SleeveRollingPerformance,
+    shrinkage: f64,
+) -> [f64; 4] {
+    let bounds = DYNAMIC_SLEEVE_BUDGET_BOUNDS;
+    let mut prior_n = [0.0; 4];
+    for i in 0..4 {
+        prior_n[i] = if priors[i].is_finite() {
+            priors[i].max(0.0)
+        } else {
+            0.0
+        };
+    }
+    let prior_sum: f64 = prior_n.iter().sum();
+    if prior_sum <= 1e-12 {
+        prior_n = [0.40, 0.35, 0.10, 0.15];
+    } else {
+        for p in prior_n.iter_mut() {
+            *p /= prior_sum;
+        }
+    }
+    let shrink = if shrinkage.is_finite() {
+        shrinkage.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+
+    let mut tilted = [0.0; 4];
+    for i in 0..4 {
+        let sr =
+            if perf.observations[i] >= MIN_SLEEVE_PERF_OBSERVATIONS && perf.sharpe[i].is_finite() {
+                perf.sharpe[i].clamp(-1.5, 3.0)
+            } else {
+                0.0
+            };
+        tilted[i] = prior_n[i] * (1.0 + 0.5 * sr).max(0.05);
+    }
+    let tilted_sum: f64 = tilted.iter().sum();
+    if tilted_sum > 1e-12 {
+        for t in tilted.iter_mut() {
+            *t /= tilted_sum;
+        }
+    } else {
+        tilted = prior_n;
+    }
+
+    let mut blended = [0.0; 4];
+    for i in 0..4 {
+        blended[i] = shrink * prior_n[i] + (1.0 - shrink) * tilted[i];
+    }
+    let out = project_bounded_simplex(blended, &bounds);
+    let mut rounded = [0.0; 4];
+    for i in 0..4 {
+        rounded[i] = round_dp(out[i], 6);
+    }
+    rounded
 }
 
 /// Allocator configuration parameters loaded from `system_config` or defaults.
@@ -295,6 +545,40 @@ pub struct AllocatorConfig {
     pub vol_target_max_mult: f64,
     #[serde(default)]
     pub carry_sleeve: CarrySleeveConfig,
+    #[serde(default)]
+    pub beta_neutralization_mode: BetaNeutralizationMode,
+    #[serde(default = "default_true")]
+    pub s1_residual_momentum_enabled: bool,
+    #[serde(default = "default_s1_momentum_weight")]
+    pub s1_momentum_weight: f64,
+    #[serde(default = "default_s1_carry_weight")]
+    pub s1_carry_weight: f64,
+    #[serde(default = "default_true")]
+    pub s2_continuous_scoring_enabled: bool,
+    #[serde(default = "default_true")]
+    pub enable_funding_forecast_model: bool,
+    #[serde(default = "default_true")]
+    pub enable_dynamic_sleeve_allocation: bool,
+    #[serde(default = "default_dynamic_sleeve_lookback_days")]
+    pub dynamic_sleeve_lookback_days: u32,
+    #[serde(default = "default_dynamic_sleeve_shrinkage")]
+    pub dynamic_sleeve_shrinkage: f64,
+}
+
+fn default_s1_momentum_weight() -> f64 {
+    0.55
+}
+
+fn default_s1_carry_weight() -> f64 {
+    0.45
+}
+
+fn default_dynamic_sleeve_lookback_days() -> u32 {
+    90
+}
+
+fn default_dynamic_sleeve_shrinkage() -> f64 {
+    0.50
 }
 
 fn default_true() -> bool {
@@ -362,8 +646,8 @@ impl Default for AllocatorConfig {
             max_single_asset_weight: RiskTier::Extreme.default_max_single_asset_weight(None),
             min_rebalance_delta_weight: 0.025,
             max_open_positions: 6,
-            s1_carry_mom_budget: 0.45,
-            s2_trend_breakout_budget: 0.40,
+            s1_carry_mom_budget: 0.40,
+            s2_trend_breakout_budget: 0.35,
             s3_event_reversion_budget: 0.10,
             enable_breadth_regime_gate: true,
             breadth_bull_block_shorts_threshold: 0.68,
@@ -394,6 +678,15 @@ impl Default for AllocatorConfig {
             vol_target_min_mult: 0.40,
             vol_target_max_mult: 1.40,
             carry_sleeve: CarrySleeveConfig::default(),
+            beta_neutralization_mode: BetaNeutralizationMode::default(),
+            s1_residual_momentum_enabled: true,
+            s1_momentum_weight: 0.55,
+            s1_carry_weight: 0.45,
+            s2_continuous_scoring_enabled: true,
+            enable_funding_forecast_model: true,
+            enable_dynamic_sleeve_allocation: true,
+            dynamic_sleeve_lookback_days: 90,
+            dynamic_sleeve_shrinkage: 0.50,
         }
     }
 }
@@ -415,9 +708,9 @@ impl AllocatorConfig {
                 .clamp(0.01, 1.00),
             min_rebalance_delta_weight,
             max_open_positions: cfg.get_usize("max_open_positions", 6).clamp(1, 100),
-            s1_carry_mom_budget: cfg.get_f64("s1_carry_mom_budget", 0.45).clamp(0.0, 1.50),
+            s1_carry_mom_budget: cfg.get_f64("s1_carry_mom_budget", 0.40).clamp(0.0, 1.50),
             s2_trend_breakout_budget: cfg
-                .get_f64("s2_trend_breakout_budget", 0.40)
+                .get_f64("s2_trend_breakout_budget", 0.35)
                 .clamp(0.0, 1.50),
             s3_event_reversion_budget: cfg
                 .get_f64("s3_event_reversion_budget", 0.10)
@@ -490,7 +783,42 @@ impl AllocatorConfig {
             vol_target_min_mult: cfg.get_f64("vol_target_min_mult", 0.40).clamp(0.10, 1.00),
             vol_target_max_mult: cfg.get_f64("vol_target_max_mult", 1.40).clamp(1.00, 3.00),
             carry_sleeve: CarrySleeveConfig::from_config_map(cfg),
+            beta_neutralization_mode: BetaNeutralizationMode::parse(
+                &cfg.get_str("beta_neutralization_mode", "subspace_projection"),
+            ),
+            s1_residual_momentum_enabled: cfg.get_bool("s1_residual_momentum_enabled", true),
+            s1_momentum_weight: cfg.get_f64("s1_momentum_weight", 0.55).clamp(0.0, 1.0),
+            s1_carry_weight: cfg.get_f64("s1_carry_weight", 0.45).clamp(0.0, 1.0),
+            s2_continuous_scoring_enabled: cfg.get_bool("s2_continuous_scoring_enabled", true),
+            enable_funding_forecast_model: cfg.get_bool("enable_funding_forecast_model", true),
+            enable_dynamic_sleeve_allocation: cfg
+                .get_bool("enable_dynamic_sleeve_allocation", true),
+            dynamic_sleeve_lookback_days: cfg
+                .get_i64("dynamic_sleeve_lookback_days", 90)
+                .clamp(14, 365) as u32,
+            dynamic_sleeve_shrinkage: cfg
+                .get_f64("dynamic_sleeve_shrinkage", 0.50)
+                .clamp(0.0, 1.0),
         }
+    }
+
+    /// Sleeve 1 scoring parameters derived from this config.
+    pub fn s1_scoring(&self) -> S1ScoringConfig {
+        S1ScoringConfig {
+            residual_momentum_enabled: self.s1_residual_momentum_enabled,
+            momentum_weight: self.s1_momentum_weight,
+            carry_weight: self.s1_carry_weight,
+        }
+    }
+
+    /// Prior sleeve budgets `[S1, S2, S3, S4]`.
+    pub fn sleeve_budget_priors(&self) -> [f64; 4] {
+        [
+            self.s1_carry_mom_budget,
+            self.s2_trend_breakout_budget,
+            self.s3_event_reversion_budget,
+            self.carry_sleeve.budget,
+        ]
     }
 
     pub fn effective_leverage_multiplier(&self) -> f64 {
@@ -711,12 +1039,13 @@ fn apply_held_exit_hysteresis(
         cfg.early_loser_r0_mult,
         cfg.early_loser_max_loss_pct,
     );
-    let is_loser = !input.is_chop_leg
+    let is_neutral_pair_leg = input.is_chop_leg || input.is_carry_leg;
+    let is_loser = !is_neutral_pair_leg
         && cfg.early_loser_invalidation_enabled
         && input.unrealized_pnl_pct.is_finite()
         && input.unrealized_pnl_pct <= loser_thresh;
-    let chop_exit_flat = input.is_chop_leg && input.w_s3.abs() <= 1e-6;
-    let is_winner = !chop_exit_flat
+    let pair_exit_flat = is_neutral_pair_leg && input.w_s3.abs() <= 1e-6;
+    let is_winner = !pair_exit_flat
         && cfg.early_loser_invalidation_enabled
         && input.unrealized_pnl_pct.is_finite()
         && input.unrealized_pnl_pct >= 0.005;
@@ -774,7 +1103,7 @@ fn apply_held_exit_hysteresis(
             return (input.unblocked_scaled_weight, false, base_emergency);
         }
 
-        let has_mild_long_support = !chop_exit_flat
+        let has_mild_long_support = !pair_exit_flat
             && (input.raw_combined_weight > 0.0
                 || (input.s1_mom_score > 0.01 && s1_composite > 0.0)
                 || s1_composite > sup_thresh
@@ -829,7 +1158,7 @@ fn apply_held_exit_hysteresis(
             return (input.unblocked_scaled_weight, false, base_emergency);
         }
 
-        let has_mild_short_support = !chop_exit_flat
+        let has_mild_short_support = !pair_exit_flat
             && (input.raw_combined_weight < 0.0
                 || (input.s1_mom_score < -0.01 && s1_composite < 0.0)
                 || s1_composite < -sup_thresh
@@ -898,12 +1227,39 @@ pub fn allocate_multi_sleeve_weights_with_context(
     regime_gate: &RegimeGateState,
     cfg: &AllocatorConfig,
 ) -> Vec<SleeveSignalInput> {
+    allocate_multi_sleeve_weights_with_portfolio_vol(
+        assets,
+        s1_map,
+        s2_map,
+        s3_map,
+        held_contexts,
+        active_cooldowns,
+        regime_gate,
+        cfg,
+        None,
+    )
+}
+
+/// Multi-sleeve allocator accepting an optional realized portfolio EWMA volatility override
+/// (falls back to weighted single-asset volatility on cold start when `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn allocate_multi_sleeve_weights_with_portfolio_vol(
+    assets: &[ExchangeAsset],
+    s1_map: &HashMap<i64, CarryMomentumMetrics>,
+    s2_map: &HashMap<i64, TrendBreakoutMetrics>,
+    s3_map: &HashMap<i64, EventReversionMetrics>,
+    held_contexts: &HashMap<i64, HeldPositionContext>,
+    active_cooldowns: &[CooldownAssetView],
+    regime_gate: &RegimeGateState,
+    cfg: &AllocatorConfig,
+    realized_portfolio_vol: Option<f64>,
+) -> Vec<SleeveSignalInput> {
     let mut empty_confirm = HashMap::new();
     let empty_ts = HashMap::new();
     let empty_dev = HashMap::new();
     let empty_ext72 = HashMap::new();
     let empty_vetoed = HashSet::new();
-    allocate_multi_sleeve_weights_full(
+    allocate_multi_sleeve_weights_full_with_vol(
         assets,
         s1_map,
         s2_map,
@@ -918,6 +1274,7 @@ pub fn allocate_multi_sleeve_weights_with_context(
         &empty_vetoed,
         0,
         &mut empty_confirm,
+        realized_portfolio_vol,
     )
 }
 
@@ -960,6 +1317,7 @@ pub(crate) fn allocate_multi_sleeve_weights_with_exit_confirm(
 
 /// Full internal allocator entrypoint with 72h range-extreme stats and macro regime confirmation gating.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn allocate_multi_sleeve_weights_full(
     assets: &[ExchangeAsset],
     s1_map: &HashMap<i64, CarryMomentumMetrics>,
@@ -975,6 +1333,44 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
     range_bottom_vetoed_ids: &HashSet<i64>,
     unconfirmed_regime_bias: i8,
     exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
+) -> Vec<SleeveSignalInput> {
+    allocate_multi_sleeve_weights_full_with_vol(
+        assets,
+        s1_map,
+        s2_map,
+        s3_map,
+        held_contexts,
+        active_cooldowns,
+        regime_gate,
+        cfg,
+        bar_ts_by_asset,
+        dev_24h_by_asset,
+        ext_72h_by_asset,
+        range_bottom_vetoed_ids,
+        unconfirmed_regime_bias,
+        exit_confirm_by_asset,
+        None,
+    )
+}
+
+/// Full internal allocator entrypoint supporting optional realized portfolio EWMA volatility.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
+    assets: &[ExchangeAsset],
+    s1_map: &HashMap<i64, CarryMomentumMetrics>,
+    s2_map: &HashMap<i64, TrendBreakoutMetrics>,
+    s3_map: &HashMap<i64, EventReversionMetrics>,
+    held_contexts: &HashMap<i64, HeldPositionContext>,
+    active_cooldowns: &[CooldownAssetView],
+    regime_gate: &RegimeGateState,
+    cfg: &AllocatorConfig,
+    bar_ts_by_asset: &HashMap<i64, i64>,
+    dev_24h_by_asset: &HashMap<i64, f64>,
+    ext_72h_by_asset: &HashMap<i64, (f64, f64, f64)>,
+    range_bottom_vetoed_ids: &HashSet<i64>,
+    unconfirmed_regime_bias: i8,
+    exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
+    realized_portfolio_vol: Option<f64>,
 ) -> Vec<SleeveSignalInput> {
     let lev_mult = cfg.effective_leverage_multiplier();
     let max_single = cfg.max_single_asset_weight.max(0.01);
@@ -1018,69 +1414,32 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
         event_trigger: Option<String>,
     }
 
-    let mut drafts = Vec::with_capacity(assets.len());
+    struct PreDraft {
+        w_s1: f64,
+        w_s2: f64,
+        w_s3: f64,
+        beta: f64,
+        asset_eligible: bool,
+        quality_ok: bool,
+        is_carry_pair: bool,
+        is_chop_leg: bool,
+        is_btc: bool,
+        is_btc_hedge_leg: bool,
+    }
 
-    // Pre-pass: portfolio beta and volatility estimates for beta-aware scaling and vol targeting.
+    let mut drafts = Vec::with_capacity(assets.len());
+    let mut pre_drafts = Vec::with_capacity(assets.len());
+
+    // Pre-pass: gather quality-filtered sleeve weights, carry/chop flags, and single-asset vol fallback.
     let mut beta_num = 0.0;
     let mut beta_den = 0.0;
     let mut vol_num = 0.0;
     let mut vol_den = 0.0;
     for asset in assets {
         let s1 = s1_map.get(&asset.id);
-        let raw = s1.map(|x| x.w_s1_carry_mom).unwrap_or(0.0)
-            + s2_map
-                .get(&asset.id)
-                .map(|x| x.w_s2_trend_breakout)
-                .unwrap_or(0.0)
-            + s3_map
-                .get(&asset.id)
-                .map(|x| x.w_s3_event_reversion)
-                .unwrap_or(0.0);
-        if raw.abs() <= 1e-9 {
-            continue;
-        }
-        let beta = s1.map(|x| x.market_beta).unwrap_or(1.0);
-        let vol = s1.map(|x| x.annualized_vol).unwrap_or(0.65).max(0.05);
-        beta_num += raw.abs() * beta;
-        beta_den += raw.abs();
-        vol_num += raw.abs() * vol;
-        vol_den += raw.abs();
-    }
-    let avg_beta = if beta_den > 1e-9 {
-        beta_num / beta_den
-    } else {
-        1.0
-    };
-    let realized_vol = if vol_den > 1e-9 {
-        vol_num / vol_den
-    } else {
-        0.65
-    };
-    let vol_mult = if cfg.portfolio_vol_target > 1e-6 {
-        (cfg.portfolio_vol_target / realized_vol.max(0.05))
-            .clamp(cfg.vol_target_min_mult, cfg.vol_target_max_mult)
-    } else {
-        1.0
-    };
-
-    for asset in assets {
-        let s1 = s1_map.get(&asset.id);
         let s2 = s2_map.get(&asset.id);
         let s3 = s3_map.get(&asset.id);
-
-        let annualized_vol = s1.map(|x| x.annualized_vol).unwrap_or(0.65);
-        let market_beta = s1.map(|x| x.market_beta).unwrap_or(1.0);
-        let s1_mom_score = s1.map(|x| x.s1_mom_score).unwrap_or(0.0);
-        let s1_carry_score = s1.map(|x| x.s1_carry_score).unwrap_or(0.0);
-        let raw_w_s1 = s1.map(|x| x.w_s1_carry_mom).unwrap_or(0.0);
-
-        let s2_trend_alignment = s2.map(|x| x.s2_trend_alignment).unwrap_or(0);
-        let s2_vol_surge_ratio = s2.map(|x| x.s2_vol_surge_ratio).unwrap_or(1.0);
-        let raw_w_s2 = s2.map(|x| x.w_s2_trend_breakout).unwrap_or(0.0);
-
-        let s3_funding_zscore = s3.map(|x| x.s3_funding_zscore).unwrap_or(0.0);
-        let s3_flush_atr_mult = s3.map(|x| x.s3_flush_atr_mult).unwrap_or(0.0);
-        let raw_w_s3 = s3.map(|x| x.w_s3_event_reversion).unwrap_or(0.0);
+        let ctx = held_contexts.get(&asset.id).copied().unwrap_or_default();
 
         let asset_eligible = asset.is_core_eligible || asset.is_event_eligible;
         let sleeve_quality_ok = s1.is_none_or(|x| x.passes_quality)
@@ -1092,23 +1451,193 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
                 .is_some_and(|bps| bps <= MAX_ONE_TICK_BPS);
         let quality_ok = sleeve_quality_ok && tick_ok;
 
-        let mut w_s1 = if quality_ok { raw_w_s1 } else { 0.0 };
-        let mut w_s2 = if quality_ok { raw_w_s2 } else { 0.0 };
-        let mut w_s3 = if quality_ok { raw_w_s3 } else { 0.0 };
+        let w_s1 = if quality_ok {
+            s1.map(|x| x.w_s1_carry_mom).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let w_s2 = if quality_ok {
+            s2.map(|x| x.w_s2_trend_breakout).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let w_s3 = if quality_ok {
+            s3.map(|x| x.w_s3_event_reversion).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let s3_event_trigger = if quality_ok {
+            s3.and_then(|x| x.event_trigger.as_deref())
+        } else {
+            None
+        };
+        let is_carry_pair = s3_event_trigger == Some(TRIGGER_CARRY_PAIR);
+        let is_chop_leg = ctx.is_chop_pair || s3_event_trigger == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
+        let is_btc =
+            asset.coin.eq_ignore_ascii_case("BTC") || asset.symbol.eq_ignore_ascii_case("BTC-USDC");
+        let beta = s1
+            .map(|x| x.market_beta)
+            .filter(|b| b.is_finite() && *b > 1e-9)
+            .unwrap_or(1.0);
+        let raw = w_s1 + w_s2 + w_s3;
+        if raw.abs() > 1e-9 {
+            let vol = s1.map(|x| x.annualized_vol).unwrap_or(0.65).max(0.05);
+            if !is_carry_pair && !is_chop_leg {
+                beta_num += raw.abs() * beta;
+                beta_den += raw.abs();
+            }
+            vol_num += raw.abs() * vol;
+            vol_den += raw.abs();
+        }
+        pre_drafts.push(PreDraft {
+            w_s1,
+            w_s2,
+            w_s3,
+            beta,
+            asset_eligible,
+            quality_ok,
+            is_carry_pair,
+            is_chop_leg,
+            is_btc,
+            is_btc_hedge_leg: false,
+        });
+    }
 
-        // Beta-aware scaling: tilt exposure from high-beta names toward the portfolio average.
-        // This reduces concentration in high-beta alts without flipping positions or zeroing a
-        // long-only book; full neutrality would require an explicit BTC hedge leg.
-        let raw_pre = w_s1 + w_s2 + w_s3;
-        if cfg.enable_beta_neutralization && raw_pre.abs() > 1e-9 {
-            let beta = s1.map(|x| x.market_beta).unwrap_or(1.0);
-            if beta > 1e-9 && avg_beta > 1e-9 {
-                let factor = (avg_beta / beta).clamp(0.50, 2.00);
-                w_s1 *= factor;
-                w_s2 *= factor;
-                w_s3 *= factor;
+    let avg_beta = if beta_den > 1e-9 {
+        beta_num / beta_den
+    } else {
+        1.0
+    };
+    let fallback_single_asset_vol = if vol_den > 1e-9 {
+        vol_num / vol_den
+    } else {
+        0.65
+    };
+    let realized_vol = realized_portfolio_vol
+        .filter(|v| v.is_finite() && *v > 1e-6)
+        .unwrap_or(fallback_single_asset_vol);
+    let vol_mult = if cfg.portfolio_vol_target > 1e-6 {
+        (cfg.portfolio_vol_target / realized_vol.max(0.05))
+            .clamp(cfg.vol_target_min_mult, cfg.vol_target_max_mult)
+    } else {
+        1.0
+    };
+
+    // Switchable market-beta neutralization across directional drafts (never alters carry/chop legs).
+    if cfg.enable_beta_neutralization {
+        match cfg.beta_neutralization_mode {
+            BetaNeutralizationMode::SubspaceProjection => {
+                let dir_indices: Vec<usize> = pre_drafts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.quality_ok
+                            && p.asset_eligible
+                            && !p.is_carry_pair
+                            && !p.is_chop_leg
+                            && (p.w_s1 + p.w_s2 + p.w_s3).abs() > 1e-9
+                            && p.beta.is_finite()
+                            && p.beta > 1e-9
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if dir_indices.len() >= 2 {
+                    let weights_vec: Vec<f64> = dir_indices
+                        .iter()
+                        .map(|&i| pre_drafts[i].w_s1 + pre_drafts[i].w_s2 + pre_drafts[i].w_s3)
+                        .collect();
+                    let betas_vec: Vec<f64> =
+                        dir_indices.iter().map(|&i| pre_drafts[i].beta).collect();
+                    let projected = project_beta_neutral(&weights_vec, &betas_vec);
+                    for (k, &idx) in dir_indices.iter().enumerate() {
+                        let w_old = weights_vec[k];
+                        let w_new = projected[k];
+                        if w_old * w_new > 0.0 && w_old.abs() > 1e-9 {
+                            let scale = w_new / w_old;
+                            pre_drafts[idx].w_s1 *= scale;
+                            pre_drafts[idx].w_s2 *= scale;
+                            pre_drafts[idx].w_s3 *= scale;
+                        } else {
+                            pre_drafts[idx].w_s1 = w_new;
+                            pre_drafts[idx].w_s2 = 0.0;
+                            pre_drafts[idx].w_s3 = 0.0;
+                        }
+                    }
+                }
+            }
+            BetaNeutralizationMode::BtcHedgeLeg => {
+                let btc_idx = pre_drafts.iter().position(|p| {
+                    p.is_btc
+                        && p.quality_ok
+                        && p.asset_eligible
+                        && !p.is_carry_pair
+                        && !p.is_chop_leg
+                });
+                let net_beta: f64 = pre_drafts
+                    .iter()
+                    .filter(|p| {
+                        !p.is_btc
+                            && p.quality_ok
+                            && p.asset_eligible
+                            && !p.is_carry_pair
+                            && !p.is_chop_leg
+                    })
+                    .map(|p| (p.w_s1 + p.w_s2 + p.w_s3) * p.beta)
+                    .sum();
+                if let Some(bidx) = btc_idx {
+                    if net_beta.is_finite() && net_beta.abs() > 1e-9 {
+                        let max_btc_raw = (max_single / lev_mult.max(1e-6)).max(0.0);
+                        let btc_target = (-net_beta).clamp(-max_btc_raw, max_btc_raw);
+                        pre_drafts[bidx].w_s1 = btc_target;
+                        pre_drafts[bidx].w_s2 = 0.0;
+                        pre_drafts[bidx].w_s3 = 0.0;
+                        pre_drafts[bidx].is_btc_hedge_leg = true;
+                    }
+                }
+            }
+            BetaNeutralizationMode::BetaTilt => {
+                for p in &mut pre_drafts {
+                    let raw_pre = p.w_s1 + p.w_s2 + p.w_s3;
+                    if !p.is_carry_pair
+                        && !p.is_chop_leg
+                        && raw_pre.abs() > 1e-9
+                        && p.beta > 1e-9
+                        && avg_beta > 1e-9
+                    {
+                        let factor = (avg_beta / p.beta).clamp(0.50, 2.00);
+                        p.w_s1 *= factor;
+                        p.w_s2 *= factor;
+                        p.w_s3 *= factor;
+                    }
+                }
             }
         }
+    }
+
+    for (asset, pre) in assets.iter().zip(pre_drafts) {
+        let s1 = s1_map.get(&asset.id);
+        let s2 = s2_map.get(&asset.id);
+        let s3 = s3_map.get(&asset.id);
+
+        let annualized_vol = s1.map(|x| x.annualized_vol).unwrap_or(0.65);
+        let market_beta = s1.map(|x| x.market_beta).unwrap_or(1.0);
+        let s1_mom_score = s1.map(|x| x.s1_mom_score).unwrap_or(0.0);
+        let s1_carry_score = s1.map(|x| x.s1_carry_score).unwrap_or(0.0);
+
+        let s2_trend_alignment = s2.map(|x| x.s2_trend_alignment).unwrap_or(0);
+        let s2_vol_surge_ratio = s2.map(|x| x.s2_vol_surge_ratio).unwrap_or(1.0);
+
+        let s3_funding_zscore = s3.map(|x| x.s3_funding_zscore).unwrap_or(0.0);
+        let s3_flush_atr_mult = s3.map(|x| x.s3_flush_atr_mult).unwrap_or(0.0);
+
+        let asset_eligible = pre.asset_eligible;
+        let quality_ok = pre.quality_ok;
+        let is_carry_pair = pre.is_carry_pair;
+        let is_chop_leg = pre.is_chop_leg;
+        let is_btc_hedge_leg = pre.is_btc_hedge_leg;
+        let w_s1 = pre.w_s1;
+        let w_s2 = pre.w_s2;
+        let w_s3 = pre.w_s3;
 
         let is_downward_flush = (w_s3 > 0.0
             && s3_flush_atr_mult < 0.0
@@ -1125,34 +1654,28 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
             w_s2
         };
 
-        let s3_event_trigger = if quality_ok {
-            s3.and_then(|x| x.event_trigger.as_deref())
+        let ctx = held_contexts.get(&asset.id).copied().unwrap_or_default();
+        // Carry pairs are market-neutral and must not be aged out by the directional regime
+        // multipliers; they are recycled on their own max-hold clock instead.
+        let (w_s3, carry_expired) = if is_carry_pair && ctx.opened_at_ms > 0 {
+            let now_ms = bar_ts_by_asset.get(&asset.id).copied().unwrap_or(0);
+            let age_hours = (now_ms.saturating_sub(ctx.opened_at_ms)) as f64 / 3_600_000.0;
+            if now_ms > 0 && age_hours >= cfg.carry_sleeve.max_hold_hours {
+                (0.0, true)
+            } else {
+                (w_s3, false)
+            }
         } else {
-            None
+            (w_s3, false)
         };
-        let is_carry_pair = s3_event_trigger == Some(TRIGGER_CARRY_PAIR);
-        let event_trigger = if quality_ok {
+        let is_carry_pair = is_carry_pair && !carry_expired;
+        let is_carry_leg = ctx.is_carry_pair || is_carry_pair;
+        let event_trigger = if quality_ok && !carry_expired {
             s3.and_then(|x| x.event_trigger.clone())
                 .or_else(|| s2.and_then(|x| x.event_trigger.clone()))
         } else {
             None
         };
-
-        let ctx = held_contexts.get(&asset.id).copied().unwrap_or_default();
-        // Carry pairs are market-neutral and must not be aged out by the directional regime
-        // multipliers; they are recycled on their own max-hold clock instead.
-        let w_s3 = if is_carry_pair && ctx.opened_at_ms > 0 {
-            let now_ms = bar_ts_by_asset.get(&asset.id).copied().unwrap_or(0);
-            let age_hours = (now_ms.saturating_sub(ctx.opened_at_ms)) as f64 / 3_600_000.0;
-            if now_ms > 0 && age_hours >= cfg.carry_sleeve.max_hold_hours {
-                0.0
-            } else {
-                w_s3
-            }
-        } else {
-            w_s3
-        };
-        let is_chop_leg = ctx.is_chop_pair || s3_event_trigger == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
         let cur_w = round_dp(ctx.current_weight, 4);
         let loser_thresh = effective_early_loser_threshold(
             ctx.entry_r0_pct,
@@ -1160,6 +1683,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
             cfg.hysteresis.early_loser_max_loss_pct,
         );
         let is_loser = !is_chop_leg
+            && !is_carry_leg
             && cfg.hysteresis.early_loser_invalidation_enabled
             && ctx.unrealized_pnl_pct.is_finite()
             && ctx.unrealized_pnl_pct <= loser_thresh;
@@ -1274,6 +1798,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
             counter_regime_held,
             chop_counter_breadth_exit,
             is_chop_leg,
+            is_carry_leg,
             s1_mom_score,
             s1_carry_score,
             s2_trend_alignment,
@@ -1344,7 +1869,8 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
         let mut capped_single = post_cooldown_weight.clamp(-max_single, max_single);
 
         // Solo-S1 Weight Cap: cap unconfirmed solo-S1 entries below max_single_asset_weight
-        if cfg.solo_s1_max_weight.is_finite()
+        if !is_btc_hedge_leg
+            && cfg.solo_s1_max_weight.is_finite()
             && cfg.solo_s1_max_weight > 0.0
             && w_s1.abs() > 1e-6
             && w_s2.abs() < 1e-6
@@ -3755,6 +4281,7 @@ mod tests {
                 entry_r0_pct: 0.026,
                 opened_at_ms: 1_700_000_000_000,
                 is_chop_pair: true,
+                ..Default::default()
             },
         );
         held.insert(
@@ -3765,6 +4292,7 @@ mod tests {
                 entry_r0_pct: 0.026,
                 opened_at_ms: 1_700_000_000_000,
                 is_chop_pair: true,
+                ..Default::default()
             },
         );
         let chop_gate = RegimeGateState {
@@ -3918,6 +4446,7 @@ mod tests {
                 entry_r0_pct: 0.04,
                 opened_at_ms: 1_700_000_000_000,
                 is_chop_pair: false,
+                ..Default::default()
             },
         )]);
         let neutral_gate = RegimeGateState {
@@ -4026,6 +4555,7 @@ mod tests {
                 entry_r0_pct: 0.04,
                 opened_at_ms: 1_700_000_000_000,
                 is_chop_pair: false,
+                ..Default::default()
             },
         )]);
         let dev_map = HashMap::from([(11, 2.8), (12, -3.1), (13, -3.5)]);
@@ -4282,6 +4812,7 @@ mod tests {
                 entry_r0_pct: 0.04,
                 opened_at_ms: 1_700_000_000_000,
                 is_chop_pair: false,
+                ..Default::default()
             },
         )]);
         let cd = CooldownAssetView {
@@ -4399,6 +4930,7 @@ mod tests {
                     entry_r0_pct: 0.04,
                     opened_at_ms: 1_700_000_000_000,
                     is_chop_pair: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -4409,6 +4941,7 @@ mod tests {
                     entry_r0_pct: 0.026,
                     opened_at_ms: 1_700_000_000_000,
                     is_chop_pair: true,
+                    ..Default::default()
                 },
             ),
             (
@@ -4419,6 +4952,7 @@ mod tests {
                     entry_r0_pct: 0.04,
                     opened_at_ms: 1_700_000_000_000,
                     is_chop_pair: false,
+                    ..Default::default()
                 },
             ),
         ]);
@@ -4604,5 +5138,465 @@ mod tests {
         assert_eq!(b_sig.rebalance_action, ACTION_OVEREXTENDED_BLOCKED);
         assert!(a_sig.target_weight < 0.0);
         assert_eq!(a_sig.rebalance_action, ACTION_OPEN_SHORT);
+    }
+
+    #[test]
+    fn test_v22_rebalanced_budgets_risk_tier_and_config_parsing() {
+        let d = AllocatorConfig::default();
+        assert_eq!(d.risk_tier, RiskTier::Extreme);
+        assert!((d.effective_leverage_multiplier() - 1.85).abs() < 1e-12);
+        assert!((d.s1_carry_mom_budget - 0.40).abs() < 1e-12);
+        assert!((d.s2_trend_breakout_budget - 0.35).abs() < 1e-12);
+        assert!((d.s3_event_reversion_budget - 0.10).abs() < 1e-12);
+        assert!((d.carry_sleeve.budget - 0.15).abs() < 1e-12);
+        assert_eq!(
+            d.beta_neutralization_mode,
+            BetaNeutralizationMode::SubspaceProjection
+        );
+        assert!(d.s1_residual_momentum_enabled);
+        assert!((d.s1_momentum_weight - 0.55).abs() < 1e-12);
+        assert!((d.s1_carry_weight - 0.45).abs() < 1e-12);
+        assert!(d.s2_continuous_scoring_enabled);
+        assert!(d.enable_funding_forecast_model);
+        assert!(d.enable_dynamic_sleeve_allocation);
+        assert_eq!(d.dynamic_sleeve_lookback_days, 90);
+        assert!((d.dynamic_sleeve_shrinkage - 0.50).abs() < 1e-12);
+
+        let mut cm = ConfigMap::new();
+        cm.insert("beta_neutralization_mode", "btc_hedge_leg");
+        cm.insert("s1_momentum_weight", "0.60");
+        cm.insert("s1_carry_weight", "0.40");
+        cm.insert("s1_residual_momentum_enabled", "false");
+        cm.insert("s2_continuous_scoring_enabled", "false");
+        cm.insert("enable_funding_forecast_model", "false");
+        cm.insert("enable_dynamic_sleeve_allocation", "false");
+        cm.insert("dynamic_sleeve_lookback_days", "60");
+        cm.insert("dynamic_sleeve_shrinkage", "0.25");
+        let parsed = AllocatorConfig::from_config_map(&cm);
+        assert_eq!(
+            parsed.beta_neutralization_mode,
+            BetaNeutralizationMode::BtcHedgeLeg
+        );
+        assert_eq!(
+            BetaNeutralizationMode::parse("beta_tilt"),
+            BetaNeutralizationMode::BetaTilt
+        );
+        assert_eq!(
+            BetaNeutralizationMode::parse("unknown"),
+            BetaNeutralizationMode::SubspaceProjection
+        );
+        assert_eq!(
+            BetaNeutralizationMode::SubspaceProjection.as_str(),
+            "subspace_projection"
+        );
+        assert_eq!(
+            BetaNeutralizationMode::BtcHedgeLeg.as_str(),
+            "btc_hedge_leg"
+        );
+        assert_eq!(BetaNeutralizationMode::BetaTilt.as_str(), "beta_tilt");
+        assert!(!parsed.s1_residual_momentum_enabled);
+        assert!((parsed.s1_momentum_weight - 0.60).abs() < 1e-12);
+        assert!((parsed.s1_carry_weight - 0.40).abs() < 1e-12);
+        assert!(!parsed.s2_continuous_scoring_enabled);
+        assert!(!parsed.enable_funding_forecast_model);
+        assert!(!parsed.enable_dynamic_sleeve_allocation);
+        assert_eq!(parsed.dynamic_sleeve_lookback_days, 60);
+        assert!((parsed.dynamic_sleeve_shrinkage - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_v22_beta_neutralization_all_three_modes_and_pair_exclusions() {
+        let mut btc = test_asset(1, 50_000_000.0);
+        btc.coin = "BTC".to_string();
+        btc.symbol = "BTC-USDC".to_string();
+        let sol = test_asset(2, 20_000_000.0);
+        let eth = test_asset(3, 30_000_000.0);
+        let carry_l = test_asset(4, 25_000_000.0);
+        let carry_s = test_asset(5, 25_000_000.0);
+        let chop_l = test_asset(6, 25_000_000.0);
+
+        let mk_s1 = |id: i64, sym: &str, beta: f64, w: f64| CarryMomentumMetrics {
+            asset_id: id,
+            symbol: sym.to_string(),
+            annualized_vol: 0.50,
+            market_beta: beta,
+            s1_mom_score: if w >= 0.0 { 0.4 } else { -0.4 },
+            s1_carry_score: 0.0,
+            w_s1_carry_mom: w,
+            passes_quality: true,
+        };
+        let mk_s3_pair = |id: i64, sym: &str, w: f64, trig: &str| EventReversionMetrics {
+            asset_id: id,
+            symbol: sym.to_string(),
+            s3_funding_zscore: 0.0,
+            s3_flush_atr_mult: 0.0,
+            w_s3_event_reversion: w,
+            event_trigger: Some(trig.to_string()),
+            passes_quality: true,
+        };
+
+        // 1. SubspaceProjection on >= 2 directional drafts achieves b'w ~ 0 while leaving carry & chop untouched
+        let assets = vec![
+            sol.clone(),
+            eth.clone(),
+            carry_l.clone(),
+            carry_s.clone(),
+            chop_l.clone(),
+        ];
+        let s1 = HashMap::from([
+            (2, mk_s1(2, &sol.symbol, 1.5, 0.14)),
+            (3, mk_s1(3, &eth.symbol, 1.0, 0.04)),
+            (4, mk_s1(4, &carry_l.symbol, 1.2, 0.0)),
+            (5, mk_s1(5, &carry_s.symbol, 1.2, 0.0)),
+            (6, mk_s1(6, &chop_l.symbol, 1.1, 0.0)),
+        ]);
+        let s3 = HashMap::from([
+            (4, mk_s3_pair(4, &carry_l.symbol, 0.08, TRIGGER_CARRY_PAIR)),
+            (5, mk_s3_pair(5, &carry_s.symbol, -0.08, TRIGGER_CARRY_PAIR)),
+            (
+                6,
+                mk_s3_pair(6, &chop_l.symbol, 0.07, TRIGGER_CHOP_CARRY_RV_PAIR),
+            ),
+        ]);
+        let cfg_proj = AllocatorConfig {
+            enable_beta_neutralization: true,
+            beta_neutralization_mode: BetaNeutralizationMode::SubspaceProjection,
+            max_single_asset_weight: 0.50,
+            max_gross_leverage_x: 3.0,
+            ..AllocatorConfig::default()
+        };
+        let out_proj = allocate_multi_sleeve_weights(
+            &assets,
+            &s1,
+            &HashMap::new(),
+            &s3,
+            &HashMap::new(),
+            &[],
+            &cfg_proj,
+        );
+        let dir_beta: f64 = out_proj
+            .iter()
+            .filter(|s| s.asset_id == 2 || s.asset_id == 3)
+            .map(|s| s.target_weight * s.market_beta)
+            .sum();
+        assert!(
+            dir_beta.abs() < 1e-3,
+            "SubspaceProjection directional net beta must be ~0, got {dir_beta}"
+        );
+        let lev = cfg_proj.effective_leverage_multiplier();
+        let cl_sig = out_proj.iter().find(|s| s.asset_id == 4).unwrap();
+        let cs_sig = out_proj.iter().find(|s| s.asset_id == 5).unwrap();
+        let ch_sig = out_proj.iter().find(|s| s.asset_id == 6).unwrap();
+        assert!((cl_sig.target_weight - round_dp(0.08 * lev, 4)).abs() < 1e-4);
+        assert!((cs_sig.target_weight - round_dp(-0.08 * lev, 4)).abs() < 1e-4);
+        assert!((ch_sig.target_weight - round_dp(0.07 * lev, 4)).abs() < 1e-4);
+
+        // 2. SubspaceProjection on a 1-asset portfolio MUST NOT zero it out
+        let single_s1 = HashMap::from([(2, mk_s1(2, &sol.symbol, 1.5, 0.14))]);
+        let single_out = allocate_multi_sleeve_weights(
+            std::slice::from_ref(&sol),
+            &single_s1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &cfg_proj,
+        );
+        assert!(
+            (single_out[0].target_weight - round_dp(0.14 * lev, 4)).abs() < 1e-4,
+            "1-asset portfolio must not be zeroed by SubspaceProjection, got {}",
+            single_out[0].target_weight
+        );
+
+        // 3. BtcHedgeLeg offsets non-BTC directional net beta via -net_beta on BTC (clamped to max_single/lev)
+        let btc_assets = vec![
+            btc.clone(),
+            sol.clone(),
+            eth.clone(),
+            carry_l.clone(),
+            carry_s.clone(),
+        ];
+        let btc_s1 = HashMap::from([
+            (1, mk_s1(1, &btc.symbol, 1.0, 0.0)),
+            (2, mk_s1(2, &sol.symbol, 1.5, 0.08)), // beta = +0.12
+            (3, mk_s1(3, &eth.symbol, 1.0, 0.05)), // beta = +0.05 -> total non-BTC = +0.17
+        ]);
+        let btc_s3 = HashMap::from([
+            (4, mk_s3_pair(4, &carry_l.symbol, 0.06, TRIGGER_CARRY_PAIR)),
+            (5, mk_s3_pair(5, &carry_s.symbol, -0.06, TRIGGER_CARRY_PAIR)),
+        ]);
+        let cfg_btc = AllocatorConfig {
+            enable_beta_neutralization: true,
+            beta_neutralization_mode: BetaNeutralizationMode::BtcHedgeLeg,
+            max_single_asset_weight: 0.40,
+            max_gross_leverage_x: 3.0,
+            ..AllocatorConfig::default()
+        };
+        let out_btc = allocate_multi_sleeve_weights(
+            &btc_assets,
+            &btc_s1,
+            &HashMap::new(),
+            &btc_s3,
+            &HashMap::new(),
+            &[],
+            &cfg_btc,
+        );
+        let btc_sig = out_btc.iter().find(|s| s.asset_id == 1).unwrap();
+        assert!(
+            (btc_sig.target_weight - round_dp(-0.17 * lev, 4)).abs() < 1e-3,
+            "BTC hedge leg should equal -net_beta * lev ({}), got {}",
+            -0.17 * lev,
+            btc_sig.target_weight
+        );
+        let total_dir_beta: f64 = out_btc
+            .iter()
+            .filter(|s| s.asset_id <= 3)
+            .map(|s| s.target_weight * s.market_beta)
+            .sum();
+        assert!(
+            total_dir_beta.abs() < 1e-3,
+            "BtcHedgeLeg directional portfolio beta must be ~0, got {total_dir_beta}"
+        );
+        // Tight single-asset cap clamps BTC hedge leg to -max_single
+        let cfg_btc_tight = AllocatorConfig {
+            max_single_asset_weight: 0.20,
+            ..cfg_btc.clone()
+        };
+        let out_btc_clamped = allocate_multi_sleeve_weights(
+            &btc_assets,
+            &btc_s1,
+            &HashMap::new(),
+            &btc_s3,
+            &HashMap::new(),
+            &[],
+            &cfg_btc_tight,
+        );
+        let btc_clamped = out_btc_clamped.iter().find(|s| s.asset_id == 1).unwrap();
+        assert!((btc_clamped.target_weight - (-0.20)).abs() < 1e-4);
+
+        // 4. BetaTilt scales high-beta down and low-beta up via (avg_beta / beta).clamp(0.5, 2.0)
+        let cfg_tilt = AllocatorConfig {
+            enable_beta_neutralization: true,
+            beta_neutralization_mode: BetaNeutralizationMode::BetaTilt,
+            max_single_asset_weight: 0.50,
+            max_gross_leverage_x: 3.0,
+            ..AllocatorConfig::default()
+        };
+        let tilt_s1 = HashMap::from([
+            (2, mk_s1(2, &sol.symbol, 2.0, 0.10)),
+            (3, mk_s1(3, &eth.symbol, 1.0, 0.10)),
+        ]);
+        let out_tilt = allocate_multi_sleeve_weights(
+            &[sol, eth],
+            &tilt_s1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &cfg_tilt,
+        );
+        let sol_t = out_tilt.iter().find(|s| s.asset_id == 2).unwrap();
+        let eth_t = out_tilt.iter().find(|s| s.asset_id == 3).unwrap();
+        assert!(
+            eth_t.target_weight > sol_t.target_weight * 1.5,
+            "BetaTilt must overweight low-beta ETH ({}) vs high-beta SOL ({})",
+            eth_t.target_weight,
+            sol_t.target_weight
+        );
+    }
+
+    #[test]
+    fn test_v22_portfolio_ewma_vol_and_realized_vol_override() {
+        // Cold start (< 10 finite returns) -> None
+        assert_eq!(compute_portfolio_ewma_vol(&[0.01; 9], 4.0, 14.0), None);
+        assert_eq!(compute_portfolio_ewma_vol(&[0.01; 20], 0.0, 14.0), None);
+        assert_eq!(compute_portfolio_ewma_vol(&[0.01; 20], 4.0, -1.0), None);
+
+        // Constant +/-1% daily returns -> annualized vol = 0.01 * sqrt(365) ~ 0.19105
+        let daily: Vec<f64> = (0..40)
+            .map(|i| if i % 2 == 0 { 0.01 } else { -0.01 })
+            .collect();
+        let v_daily = compute_portfolio_ewma_vol(&daily, 24.0, 14.0).unwrap();
+        let expected = 0.01 * 365.0_f64.sqrt();
+        assert!(
+            (v_daily - expected).abs() < 1e-6,
+            "Expected {expected}, got {v_daily}"
+        );
+
+        // Regime shift: high-vol tail yields higher EWMA vol than low-vol tail
+        let mut shift_up = vec![0.005; 30];
+        shift_up.extend(vec![0.03; 20]);
+        let mut shift_down = vec![0.03; 30];
+        shift_down.extend(vec![0.005; 20]);
+        assert!(
+            compute_portfolio_ewma_vol(&shift_up, 24.0, 10.0).unwrap()
+                > compute_portfolio_ewma_vol(&shift_down, 24.0, 10.0).unwrap()
+        );
+
+        // Allocator uses realized_portfolio_vol override when Some, falling back to single-asset vol when None
+        let a = test_asset(1, 20_000_000.0);
+        let s1 = HashMap::from([(
+            1,
+            CarryMomentumMetrics {
+                asset_id: 1,
+                symbol: a.symbol.clone(),
+                annualized_vol: 0.60, // fallback single-asset vol -> vol_mult = 0.30/0.60 = 0.50
+                market_beta: 1.0,
+                s1_mom_score: 0.5,
+                s1_carry_score: 0.0,
+                w_s1_carry_mom: 0.10,
+                passes_quality: true,
+            },
+        )]);
+        let cfg = AllocatorConfig {
+            portfolio_vol_target: 0.30,
+            vol_target_min_mult: 0.40,
+            vol_target_max_mult: 1.40,
+            max_single_asset_weight: 0.50,
+            ..AllocatorConfig::default()
+        };
+        let out_cold = allocate_multi_sleeve_weights_with_portfolio_vol(
+            std::slice::from_ref(&a),
+            &s1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            None,
+        );
+        let out_low_realized = allocate_multi_sleeve_weights_with_portfolio_vol(
+            &[a],
+            &s1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            Some(0.25), // vol_mult = 0.30/0.25 = 1.20
+        );
+        assert!(
+            out_low_realized[0].target_weight > out_cold[0].target_weight * 2.0,
+            "Realized portfolio vol override (0.25 -> {}) must scale above single-asset fallback (0.60 -> {})",
+            out_low_realized[0].target_weight,
+            out_cold[0].target_weight
+        );
+    }
+
+    #[test]
+    fn test_v22_dynamic_sleeve_budgets_clamps_shrinkage_and_normalization() {
+        let priors = [0.40, 0.35, 0.10, 0.15];
+
+        // 1. Cold start (< 14 observations) -> returns priors unchanged
+        let cold = SleeveRollingPerformance {
+            sharpe: [3.0, -2.0, 2.0, 3.0],
+            observations: [5, 5, 5, 5],
+            lookback_days: 90,
+        };
+        let b_cold = compute_dynamic_sleeve_budgets(priors, &cold, 0.50);
+        for i in 0..4 {
+            assert!((b_cold[i] - priors[i]).abs() < 1e-6);
+        }
+
+        // 2. shrinkage = 1.0 returns priors even with strong Sharpes
+        let strong_s4 = SleeveRollingPerformance {
+            sharpe: [0.2, -0.5, 0.0, 2.8],
+            observations: [90, 90, 90, 90],
+            lookback_days: 90,
+        };
+        let b_prior_only = compute_dynamic_sleeve_budgets(priors, &strong_s4, 1.0);
+        for i in 0..4 {
+            assert!((b_prior_only[i] - priors[i]).abs() < 1e-6);
+        }
+
+        // 3. shrinkage = 0.5 tilts S4 up and S2 down, strictly inside bounds and normalized to 1.0
+        let b_mid = compute_dynamic_sleeve_budgets(priors, &strong_s4, 0.50);
+        assert!(b_mid[3] > priors[3], "High-Sharpe S4 must grow: {b_mid:?}");
+        assert!(
+            b_mid[1] < priors[1],
+            "Negative-Sharpe S2 must shrink: {b_mid:?}"
+        );
+        assert!((b_mid.iter().sum::<f64>() - 1.0).abs() < 1e-5);
+        for (i, &(lo, hi)) in DYNAMIC_SLEEVE_BUDGET_BOUNDS.iter().enumerate() {
+            assert!(
+                b_mid[i] >= lo - 1e-6 && b_mid[i] <= hi + 1e-6,
+                "Sleeve {i} budget {} outside [{lo}, {hi}]",
+                b_mid[i]
+            );
+        }
+
+        // 4. Extreme Sharpes with shrinkage = 0.0 still obey all clamps AND sum to 1.0
+        let extreme = SleeveRollingPerformance {
+            sharpe: [10.0, -10.0, -10.0, 10.0],
+            observations: [90, 90, 90, 90],
+            lookback_days: 90,
+        };
+        let b_ext = compute_dynamic_sleeve_budgets(priors, &extreme, 0.0);
+        assert!((b_ext.iter().sum::<f64>() - 1.0).abs() < 1e-5);
+        for (i, &(lo, hi)) in DYNAMIC_SLEEVE_BUDGET_BOUNDS.iter().enumerate() {
+            assert!(
+                b_ext[i] >= lo - 1e-6 && b_ext[i] <= hi + 1e-6,
+                "Extreme sleeve {i} budget {} outside [{lo}, {hi}]",
+                b_ext[i]
+            );
+        }
+
+        // 5. from_daily_returns computes positive Sharpe for positive drift and negative for losses
+        let pos: Vec<f64> = (0..60)
+            .map(|i| if i % 3 == 0 { 0.001 } else { 0.004 })
+            .collect();
+        let neg: Vec<f64> = (0..60)
+            .map(|i| if i % 3 == 0 { -0.001 } else { -0.004 })
+            .collect();
+        let flat = vec![0.0; 60];
+        let perf = SleeveRollingPerformance::from_daily_returns([&pos, &neg, &flat, &pos], 90);
+        assert_eq!(perf.observations, [60, 60, 60, 60]);
+        assert!(perf.sharpe[0] > 1.0);
+        assert!(perf.sharpe[1] < -1.0);
+        assert_eq!(perf.sharpe[2], 0.0);
+        assert!(perf.sharpe[3] > 1.0);
+    }
+
+    #[test]
+    fn test_v22_carry_leg_exit_hysteresis_bypasses_winner_lock() {
+        let a = test_asset(1, 20_000_000.0);
+        let cfg = AllocatorConfig::default();
+        let held = HashMap::from([(
+            1,
+            HeldPositionContext {
+                current_weight: 0.14,
+                unrealized_pnl_pct: 0.02, // winning leg would normally be locked by winner hysteresis
+                is_carry_pair: true,
+                carry_entry_spread_bps: 3.0,
+                ..Default::default()
+            },
+        )]);
+        // Sleeve 4 stopped emitting the leg (w_s3 = 0.0) -> must immediately emit ACTION_CLOSE
+        let s3_flat = HashMap::from([(
+            1,
+            EventReversionMetrics {
+                asset_id: 1,
+                symbol: a.symbol.clone(),
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: 0.0,
+                w_s3_event_reversion: 0.0,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        )]);
+        let out = allocate_multi_sleeve_weights_with_context(
+            &[a],
+            &HashMap::new(),
+            &HashMap::new(),
+            &s3_flat,
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+        );
+        assert_eq!(out[0].target_weight, 0.0);
+        assert_eq!(out[0].rebalance_action, ACTION_CLOSE);
     }
 }

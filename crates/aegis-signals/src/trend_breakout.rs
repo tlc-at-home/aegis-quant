@@ -57,10 +57,20 @@ pub fn compute_rsi_and_range_position(bars: &[OhlcvBar], live_px: f64) -> (f64, 
 }
 
 /// Computes multi-speed trend alignment (`-1`, `0`, `+1`), volume surge ratio, and live breakout detection
-/// for a single asset.
+/// for a single asset with v2.2 continuous trend strength enabled.
 pub fn compute_asset_trend_breakout(
     asset: &ExchangeAsset,
     bars: &[OhlcvBar],
+) -> (i32, f64, f64, Option<String>) {
+    compute_asset_trend_breakout_with_continuous(asset, bars, true)
+}
+
+/// Computes multi-speed trend alignment (`-1`, `0`, `+1`), volume surge ratio, raw score, and
+/// breakout trigger with explicit control over `s2_continuous_scoring_enabled`.
+pub fn compute_asset_trend_breakout_with_continuous(
+    asset: &ExchangeAsset,
+    bars: &[OhlcvBar],
+    s2_continuous_scoring_enabled: bool,
 ) -> (i32, f64, f64, Option<String>) {
     let (alignment, surge, score, trigger, _) = compute_asset_trend_breakout_with_features(
         asset,
@@ -68,6 +78,7 @@ pub fn compute_asset_trend_breakout(
         None,
         ShortBottomGuardMode::default(),
         false,
+        s2_continuous_scoring_enabled,
     );
     (alignment, surge, score, trigger)
 }
@@ -78,6 +89,7 @@ pub(crate) fn compute_asset_trend_breakout_with_features(
     feat_opt: Option<&PrecomputedAssetFeatures>,
     short_guard_mode: ShortBottomGuardMode,
     is_bear_contraction: bool,
+    s2_continuous_scoring_enabled: bool,
 ) -> (i32, f64, f64, Option<String>, bool) {
     let bars_len = feat_opt.map(|f| f.bars_len).unwrap_or(bars.len());
     if bars_len >= 10 {
@@ -222,6 +234,14 @@ pub(crate) fn compute_asset_trend_breakout_with_features(
             compute_rsi_and_range_position(bars, live_px)
         };
 
+        let gap_denom = raw_atr_4h.max(live_px * 0.004).max(1e-8);
+        let gap_atr = (0.5 * ((f - m) + (m - s))) / gap_denom;
+        let cont_strength = if gap_atr.is_finite() {
+            (gap_atr * 0.5).tanh()
+        } else {
+            0.0
+        };
+
         if alignment < 0
             && short_guard_mode.blocks_short(
                 rsi_14,
@@ -239,6 +259,25 @@ pub(crate) fn compute_asset_trend_breakout_with_features(
         {
             return (0, surge_ratio, 0.0, None, false);
         }
+        if alignment == 0 && s2_continuous_scoring_enabled && cont_strength.abs() >= 0.25 {
+            if cont_strength < 0.0
+                && short_guard_mode.blocks_short(
+                    rsi_14,
+                    range_pos,
+                    bouncing_from_low,
+                    is_bear_contraction,
+                )
+            {
+                return (0, surge_ratio, 0.0, None, true);
+            }
+            if cont_strength > 0.0
+                && rsi_14 > 76.0
+                && range_pos > 0.90
+                && last_bar_open.is_some_and(|open| live_px < open)
+            {
+                return (0, surge_ratio, 0.0, None, false);
+            }
+        }
 
         let is_breakout_surge = (alignment == 1
             && (broke_high
@@ -253,7 +292,18 @@ pub(crate) fn compute_asset_trend_breakout_with_features(
         let trigger = is_breakout_surge.then(|| TRIGGER_LIVE_BREAKOUT_SURGE.to_string());
 
         let trend_strength = ((f - s) / s * 12.0).tanh();
-        let raw_score = if alignment != 0 {
+        let raw_score = if s2_continuous_scoring_enabled {
+            if alignment != 0 {
+                (alignment as f64)
+                    * (0.60 + 0.40 * trend_strength.abs())
+                    * cont_strength.abs().max(0.25)
+                    * surge_ratio.min(2.5)
+            } else if cont_strength.abs() >= 0.25 {
+                0.50 * cont_strength
+            } else {
+                0.0
+            }
+        } else if alignment != 0 {
             (alignment as f64) * (0.60 + 0.40 * trend_strength.abs()) * surge_ratio.min(2.5)
         } else {
             0.0
@@ -293,6 +343,7 @@ pub(crate) fn evaluate_sleeve_s2_with_features<B: AsRef<[OhlcvBar]>>(
     top_k: usize,
     short_guard_mode: ShortBottomGuardMode,
     range_bottom_vetoed: Option<&mut HashSet<i64>>,
+    s2_continuous_scoring_enabled: bool,
 ) -> HashMap<i64, TrendBreakoutMetrics> {
     evaluate_sleeve_s2_inner(
         assets,
@@ -304,6 +355,7 @@ pub(crate) fn evaluate_sleeve_s2_with_features<B: AsRef<[OhlcvBar]>>(
         top_k,
         short_guard_mode,
         range_bottom_vetoed,
+        s2_continuous_scoring_enabled,
     )
 }
 
@@ -313,6 +365,17 @@ pub fn evaluate_sleeve_s2<B: AsRef<[OhlcvBar]>>(
     bars_by_asset: &HashMap<i64, B>,
     market_breadth_bull: f64,
     s2_budget: f64,
+) -> HashMap<i64, TrendBreakoutMetrics> {
+    evaluate_sleeve_s2_with_continuous(assets, bars_by_asset, market_breadth_bull, s2_budget, true)
+}
+
+/// Evaluates Sleeve 2 standalone with explicit `s2_continuous_scoring_enabled` control.
+pub fn evaluate_sleeve_s2_with_continuous<B: AsRef<[OhlcvBar]>>(
+    assets: &[ExchangeAsset],
+    bars_by_asset: &HashMap<i64, B>,
+    market_breadth_bull: f64,
+    s2_budget: f64,
+    s2_continuous_scoring_enabled: bool,
 ) -> HashMap<i64, TrendBreakoutMetrics> {
     evaluate_sleeve_s2_inner(
         assets,
@@ -324,6 +387,7 @@ pub fn evaluate_sleeve_s2<B: AsRef<[OhlcvBar]>>(
         8,
         ShortBottomGuardMode::default(),
         None,
+        s2_continuous_scoring_enabled,
     )
 }
 
@@ -338,6 +402,7 @@ fn evaluate_sleeve_s2_inner<B: AsRef<[OhlcvBar]>>(
     top_k: usize,
     short_guard_mode: ShortBottomGuardMode,
     mut range_bottom_vetoed: Option<&mut HashSet<i64>>,
+    s2_continuous_scoring_enabled: bool,
 ) -> HashMap<i64, TrendBreakoutMetrics> {
     struct RawS2Item {
         asset_id: i64,
@@ -383,6 +448,7 @@ fn evaluate_sleeve_s2_inner<B: AsRef<[OhlcvBar]>>(
                 feat_opt,
                 short_guard_mode,
                 is_bear_contraction,
+                s2_continuous_scoring_enabled,
             );
         if s2_short_vetoed
             && quality.passes_quality
@@ -396,10 +462,19 @@ fn evaluate_sleeve_s2_inner<B: AsRef<[OhlcvBar]>>(
 
         let eligible = quality.passes_quality
             && (asset.is_core_eligible || (asset.is_event_eligible && trigger.is_some()));
-        let blocked_dir = (alignment > 0 && regime_gate.block_new_longs)
-            || (alignment < 0 && regime_gate.block_new_shorts);
-        let confirmed_score = if eligible && alignment != 0 {
-            let b_mult = if alignment > 0 {
+        let eff_dir = if alignment != 0 {
+            alignment
+        } else if raw_score > 1e-9 {
+            1
+        } else if raw_score < -1e-9 {
+            -1
+        } else {
+            0
+        };
+        let blocked_dir = (eff_dir > 0 && regime_gate.block_new_longs)
+            || (eff_dir < 0 && regime_gate.block_new_shorts);
+        let confirmed_score = if eligible && eff_dir != 0 && !blocked_dir {
+            let b_mult = if eff_dir > 0 {
                 bull_breadth_mult
             } else {
                 bear_breadth_mult
@@ -774,5 +849,107 @@ mod tests {
         assert_eq!(a_full, 1);
         assert!(s_full >= 1.85);
         assert_eq!(t_full.as_deref(), Some(TRIGGER_LIVE_BREAKOUT_SURGE));
+    }
+
+    #[test]
+    fn test_v22_s2_continuous_trend_strength_aligned_and_unaligned() {
+        let base_ts = 1_700_000_000_000_i64;
+        let step = 14_400_000_i64;
+        let mk_bars = |id: i64, closes: &[f64]| -> Vec<OhlcvBar> {
+            closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    let open = if i == 0 { c } else { closes[i - 1] };
+                    OhlcvBar {
+                        id: (i + 1) as i64,
+                        asset_id: id,
+                        timeframe: "4h".to_string(),
+                        timestamp_ms: base_ts + (i as i64) * step,
+                        open,
+                        high: open.max(c) * 1.003,
+                        low: open.min(c) * 0.997,
+                        close: c,
+                        volume: 20_000.0,
+                        funding_rate: 0.0,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Aligned trend: weak separation vs strong separation scales smoothly by cont_strength.abs().max(0.25)
+        let weak_closes: Vec<f64> = (0..30).map(|i| 100.0 * 1.001_f64.powi(i)).collect();
+        let strong_closes: Vec<f64> = (0..30).map(|i| 100.0 * 1.012_f64.powi(i)).collect();
+        let weak_bars = mk_bars(31, &weak_closes);
+        let strong_bars = mk_bars(32, &strong_closes);
+        let a_weak = test_asset(31, *weak_closes.last().unwrap());
+        let a_strong = test_asset(32, *strong_closes.last().unwrap());
+
+        let (aw, _, sw_cont, _) =
+            compute_asset_trend_breakout_with_continuous(&a_weak, &weak_bars, true);
+        let (aw_leg, _, sw_leg, _) =
+            compute_asset_trend_breakout_with_continuous(&a_weak, &weak_bars, false);
+        let (as_, _, ss_cont, _) =
+            compute_asset_trend_breakout_with_continuous(&a_strong, &strong_bars, true);
+        assert_eq!(aw, 1);
+        assert_eq!(aw_leg, 1);
+        assert_eq!(as_, 1);
+        assert!(
+            sw_cont > 0.0 && sw_cont < sw_leg,
+            "Weak aligned trend must be smoothly scaled down by cont_strength ({sw_cont} vs legacy {sw_leg})"
+        );
+        assert!(
+            ss_cont > sw_cont * 1.5,
+            "Strong aligned trend ({ss_cont}) must outscore weak aligned trend ({sw_cont})"
+        );
+
+        // 2. Unaligned transition (alignment == 0): established uptrend followed by a brief pullback
+        //    dips EMA8 just below EMA21 while both stay well above EMA55 (m > f > s -> alignment == 0,
+        //    cont_strength >= 0.25) so continuous scoring smoothly damps instead of cliff-zeroing.
+        let mut trans_closes = vec![100.0; 30];
+        let mut p = 100.0;
+        for _ in 0..20 {
+            p *= 1.008;
+            trans_closes.push(p);
+        }
+        for _ in 0..4 {
+            p *= 0.962;
+            trans_closes.push(p);
+        }
+        let trans_bars = mk_bars(33, &trans_closes);
+        let a_trans = test_asset(33, *trans_closes.last().unwrap());
+        let (align_cont, _, score_cont, trig_cont) =
+            compute_asset_trend_breakout_with_continuous(&a_trans, &trans_bars, true);
+        let (align_leg, _, score_leg, _) =
+            compute_asset_trend_breakout_with_continuous(&a_trans, &trans_bars, false);
+        assert_eq!(
+            align_cont, 0,
+            "Discrete s2_trend_alignment must remain 0 during transition"
+        );
+        assert_eq!(align_leg, 0);
+        assert_eq!(trig_cont, None);
+        assert_eq!(score_leg, 0.0);
+        assert!(
+            score_cont > 0.12 && score_cont <= 0.50,
+            "Damped continuous transition score must be in (0.12, 0.50], got {score_cont}"
+        );
+
+        // 3. Sleeve evaluation allocates positive weight to continuous alignment==0 signal when enabled,
+        //    zero when disabled, while preserving s2_trend_alignment == 0.
+        let mut map = HashMap::new();
+        map.insert(33, trans_bars);
+        let s2_on = evaluate_sleeve_s2_with_continuous(
+            std::slice::from_ref(&a_trans),
+            &map,
+            0.60,
+            0.35,
+            true,
+        );
+        let s2_off = evaluate_sleeve_s2_with_continuous(&[a_trans], &map, 0.60, 0.35, false);
+        assert_eq!(s2_on[&33].s2_trend_alignment, 0);
+        assert!(s2_on[&33].w_s2_trend_breakout > 0.0);
+        assert_eq!(s2_off[&33].w_s2_trend_breakout, 0.0);
     }
 }

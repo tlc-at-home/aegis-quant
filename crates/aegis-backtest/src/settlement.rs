@@ -1,21 +1,22 @@
 //! Walk-Forward Simulation State, Fill/Stop/Funding Settlement & Live-Gate Parity (`aegis-backtest::settlement`).
 
-use crate::config::BacktestConfig;
+use crate::config::{BacktestConfig, SleeveAttributionBreakdown};
 use aegis_core::indicators::{compute_atr as core_compute_atr, timeframe_to_ms};
 use aegis_core::{
     round_dp, CooldownAssetView, ExchangeAsset, OhlcvBar, OrderSide, PortfolioSnapshot,
     PositionRecord, PositionStatus, Result,
 };
 use aegis_risk::{
-    compute_atr_from_bars, round_to_lot, round_to_tick, CapitalLedgerState, RiskEngine,
-    StopEvaluationInput,
+    compute_atr_from_bars, compute_covariance_matrix_30d, evaluate_graduated_drawdown,
+    round_to_lot, round_to_tick, CapitalLedgerState, DrawdownTier, RiskEngine, StopEvaluationInput,
 };
 use aegis_signals::{
     effective_early_loser_threshold, SignalCycleOutput, SleeveSignalInput, ACTION_CLOSE,
     ACTION_COOLDOWN_BLOCKED, ACTION_FLIP, ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT,
     ACTION_OVEREXTENDED_BLOCKED, ACTION_RANGE_BOTTOM_BLOCKED, ACTION_REDUCE, ACTION_REGIME_BLOCKED,
+    TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Mutable walk-forward simulation state carried across bars.
 #[derive(Debug, Clone)]
@@ -26,6 +27,8 @@ pub struct SimulationState {
     pub initial_limit_price_by_pid: HashMap<i64, f64>,
     pub maker_only_pids: HashSet<i64>,
     pub chop_position_pids: HashSet<i64>,
+    pub carry_position_pids: HashSet<i64>,
+    pub partial_tp_taken_pids: HashSet<i64>,
     pub entry_regime_by_pid: HashMap<i64, String>,
     pub closed_positions: Vec<PositionRecord>,
     pub cooldown_until_ms: HashMap<i64, (i64, String, String)>,
@@ -35,6 +38,8 @@ pub struct SimulationState {
     pub prev_total_equity: f64,
     pub peak_equity: f64,
     pub max_drawdown_pct: f64,
+    pub drawdown_tier: DrawdownTier,
+    pub drawdown_high_watermark_usdc: f64,
     pub next_pos_id: i64,
     pub last_entry_ts_ms: Option<i64>,
     pub stop_out_count: usize,
@@ -49,11 +54,22 @@ pub struct SimulationState {
     pub entry_interval_blocks: usize,
     pub max_entries_per_bar_blocks: usize,
     pub funding_defer_blocks: usize,
+    pub funding_hold_cost_blocks: usize,
+    pub funding_exit_defer_blocks: usize,
+    pub covariance_heat_blocks: usize,
+    pub partial_tp_1r_count: usize,
+    pub partial_fill_count: usize,
+    pub walk_cost_bps_sum: f64,
+    pub walk_cost_bps_samples: usize,
+    pub order_depth_ratio_sum: f64,
+    pub order_depth_ratio_samples: usize,
     pub total_fees_usdc: f64,
     pub total_funding_usdc: f64,
     pub s1_attribution_usdc: f64,
     pub s2_attribution_usdc: f64,
     pub s3_attribution_usdc: f64,
+    pub s4_attribution_usdc: f64,
+    pub sleeve_breakdown: BTreeMap<String, SleeveAttributionBreakdown>,
     pub bar_hours_sum: f64,
     pub bar_hours_samples: usize,
     pub first_evaluated_ts_ms: Option<i64>,
@@ -69,6 +85,8 @@ impl SimulationState {
             initial_limit_price_by_pid: HashMap::new(),
             maker_only_pids: HashSet::new(),
             chop_position_pids: HashSet::new(),
+            carry_position_pids: HashSet::new(),
+            partial_tp_taken_pids: HashSet::new(),
             entry_regime_by_pid: HashMap::new(),
             closed_positions: Vec::new(),
             cooldown_until_ms: HashMap::new(),
@@ -78,6 +96,8 @@ impl SimulationState {
             prev_total_equity: initial_equity_usdc,
             peak_equity: initial_equity_usdc,
             max_drawdown_pct: 0.0,
+            drawdown_tier: DrawdownTier::Normal,
+            drawdown_high_watermark_usdc: initial_equity_usdc,
             next_pos_id: 1,
             last_entry_ts_ms: None,
             stop_out_count: 0,
@@ -92,11 +112,22 @@ impl SimulationState {
             entry_interval_blocks: 0,
             max_entries_per_bar_blocks: 0,
             funding_defer_blocks: 0,
+            funding_hold_cost_blocks: 0,
+            funding_exit_defer_blocks: 0,
+            covariance_heat_blocks: 0,
+            partial_tp_1r_count: 0,
+            partial_fill_count: 0,
+            walk_cost_bps_sum: 0.0,
+            walk_cost_bps_samples: 0,
+            order_depth_ratio_sum: 0.0,
+            order_depth_ratio_samples: 0,
             total_fees_usdc: 0.0,
             total_funding_usdc: 0.0,
             s1_attribution_usdc: 0.0,
             s2_attribution_usdc: 0.0,
             s3_attribution_usdc: 0.0,
+            s4_attribution_usdc: 0.0,
+            sleeve_breakdown: BTreeMap::new(),
             bar_hours_sum: 0.0,
             bar_hours_samples: 0,
             first_evaluated_ts_ms: None,
@@ -108,6 +139,22 @@ impl SimulationState {
         let mut out: Vec<PositionRecord> = self.active_positions.values().cloned().collect();
         out.extend(self.pending_increases.values().cloned());
         out
+    }
+
+    pub fn avg_walk_cost_bps(&self) -> f64 {
+        if self.walk_cost_bps_samples > 0 {
+            self.walk_cost_bps_sum / (self.walk_cost_bps_samples as f64)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn avg_order_depth_ratio(&self) -> f64 {
+        if self.order_depth_ratio_samples > 0 {
+            self.order_depth_ratio_sum / (self.order_depth_ratio_samples as f64)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -179,6 +226,275 @@ pub(crate) fn resolve_bar_atr(
     ) * scale
 }
 
+/// Estimates 15-bps order-book depth in USDC from 24h volume and open interest (`v2.2`).
+#[inline]
+pub fn estimate_depth_15bps_usdc(asset: &ExchangeAsset) -> f64 {
+    let vol_depth = if asset.day_volume_usdc.is_finite() {
+        asset.day_volume_usdc.max(0.0) * 0.002
+    } else {
+        0.0
+    };
+    let oi_depth = if asset.open_interest_usdc.is_finite() {
+        asset.open_interest_usdc.max(0.0) * 0.005
+    } else {
+        0.0
+    };
+    vol_depth.max(oi_depth).max(5_000.0)
+}
+
+/// Computes depth-based square-root market-impact walk cost in basis points (`v2.2`).
+///
+/// Preserves exact `0.0` slippage whenever `config.slippage_bps <= 0.0`.
+pub fn compute_walk_cost_bps(
+    asset: &ExchangeAsset,
+    notional_usdc: f64,
+    config: &BacktestConfig,
+    is_ioc_entry: bool,
+) -> f64 {
+    if !config.slippage_bps.is_finite() || config.slippage_bps <= 0.0 {
+        return 0.0;
+    }
+    let depth = estimate_depth_15bps_usdc(asset);
+    let notional = if notional_usdc.is_finite() {
+        notional_usdc.max(0.0)
+    } else {
+        0.0
+    };
+    let half_spread = if config.half_spread_bps.is_finite() {
+        config.half_spread_bps.max(0.0)
+    } else {
+        1.5
+    };
+    let impact = if config.impact_coeff_bps.is_finite() {
+        config.impact_coeff_bps.max(0.0)
+    } else {
+        8.0
+    };
+    let stress = if config.cost_stress_mult.is_finite() {
+        config.cost_stress_mult.max(0.0)
+    } else {
+        1.0
+    };
+    let raw_bps = (half_spread + impact * (notional / depth).sqrt()) * stress;
+    let capped = if is_ioc_entry
+        && config.entry_ioc_max_slippage_bps.is_finite()
+        && config.entry_ioc_max_slippage_bps > 0.0
+    {
+        raw_bps.min(config.entry_ioc_max_slippage_bps)
+    } else {
+        raw_bps
+    };
+    if capped.is_finite() {
+        capped.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Estimates per-second fractional price volatility from recent OHLCV bars (`v2.2`).
+pub fn estimate_per_sec_vol(bars: &[OhlcvBar], bar_duration_ms: i64) -> f64 {
+    let bar_sec = ((bar_duration_ms.max(60_000)) as f64) / 1000.0;
+    let sqrt_bar_sec = bar_sec.sqrt();
+    let tail_start = bars.len().saturating_sub(25);
+    let mut rets = Vec::with_capacity(24);
+    for w in bars[tail_start..].windows(2) {
+        if w[1].timestamp_ms > w[0].timestamp_ms
+            && w[0].close.is_finite()
+            && w[0].close > 0.0
+            && w[1].close.is_finite()
+            && w[1].close > 0.0
+        {
+            let r = (w[1].close / w[0].close).ln();
+            if r.is_finite() {
+                rets.push(r);
+            }
+        }
+    }
+    let bar_vol = if rets.len() >= 2 {
+        let n = rets.len() as f64;
+        let mean = rets.iter().sum::<f64>() / n;
+        let var = rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        var.max(0.0).sqrt()
+    } else if let Some(last) = bars.last() {
+        if last.close.is_finite()
+            && last.close > 0.0
+            && last.high.is_finite()
+            && last.low.is_finite()
+            && last.high > last.low
+        {
+            ((last.high - last.low) / last.close) * 0.5
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let per_sec = if bar_vol.is_finite() && bar_vol > 1e-9 {
+        bar_vol / sqrt_bar_sec
+    } else {
+        // Fallback: 65% annualized vol -> per-second vol
+        0.65 / (365.0 * 86_400.0_f64).sqrt()
+    };
+    per_sec.clamp(1e-6, 0.01)
+}
+
+/// Computes adverse order-submission latency drift fraction on taker fills (`v2.2`).
+#[inline]
+pub fn compute_latency_drift_frac(
+    bars: &[OhlcvBar],
+    bar_duration_ms: i64,
+    config: &BacktestConfig,
+) -> f64 {
+    if config.simulated_latency_ms <= 0
+        || !config.slippage_bps.is_finite()
+        || config.slippage_bps <= 0.0
+    {
+        return 0.0;
+    }
+    let per_sec_vol = estimate_per_sec_vol(bars, bar_duration_ms);
+    let drift = ((config.simulated_latency_ms as f64) / 1000.0).sqrt() * per_sec_vol * 0.25;
+    if drift.is_finite() {
+        drift.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Computes total adverse taker slippage fraction `(walk_cost + latency_drift)` and the
+/// depth-based `walk_cost_bps` component (`v2.2`).
+pub fn compute_taker_slippage_frac(
+    asset: &ExchangeAsset,
+    bars: &[OhlcvBar],
+    notional_usdc: f64,
+    bar_duration_ms: i64,
+    config: &BacktestConfig,
+    is_ioc_entry: bool,
+) -> (f64, f64) {
+    if !config.slippage_bps.is_finite() || config.slippage_bps <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let walk_bps = compute_walk_cost_bps(asset, notional_usdc, config, is_ioc_entry);
+    let latency_frac = compute_latency_drift_frac(bars, bar_duration_ms, config);
+    let mut total_frac = (walk_bps / 10_000.0) + latency_frac;
+    if is_ioc_entry
+        && config.entry_ioc_max_slippage_bps.is_finite()
+        && config.entry_ioc_max_slippage_bps > 0.0
+    {
+        total_frac = total_frac.min(config.entry_ioc_max_slippage_bps / 10_000.0);
+    }
+    (total_frac.max(0.0), walk_bps)
+}
+
+/// Records depth-based walk cost and order-to-depth ratio telemetry on `SimulationState`.
+#[inline]
+fn record_fill_microstructure(
+    state: &mut SimulationState,
+    asset: &ExchangeAsset,
+    notional_usdc: f64,
+    walk_cost_bps_opt: Option<f64>,
+) {
+    let notional = if notional_usdc.is_finite() {
+        notional_usdc.max(0.0)
+    } else {
+        0.0
+    };
+    if notional > 0.0 {
+        let depth = estimate_depth_15bps_usdc(asset);
+        let ratio = notional / depth;
+        if ratio.is_finite() {
+            state.order_depth_ratio_sum += ratio;
+            state.order_depth_ratio_samples += 1;
+        }
+    }
+    if let Some(walk_bps) = walk_cost_bps_opt.filter(|v| v.is_finite()) {
+        state.walk_cost_bps_sum += walk_bps.max(0.0);
+        state.walk_cost_bps_samples += 1;
+    }
+}
+
+/// Computes passive maker queue-position fill fraction in `[0.25, 1.0]` from bar penetration
+/// strictly past the resting limit price (`v2.2`).
+pub fn compute_maker_queue_fill_fraction(side: OrderSide, limit_price: f64, bar: &OhlcvBar) -> f64 {
+    let range = (bar.high - bar.low).max(0.0);
+    if !range.is_finite() || range <= 1e-12 || !limit_price.is_finite() {
+        return 0.25;
+    }
+    let penetration = match side {
+        OrderSide::Long => (limit_price - bar.low).max(0.0),
+        OrderSide::Short => (bar.high - limit_price).max(0.0),
+    };
+    let progress = (penetration / (0.5 * range)).clamp(0.0, 1.0);
+    (0.25 + 0.75 * progress).clamp(0.25, 1.0)
+}
+
+/// Returns `true` when expected directional funding hold cost clears the gross-edge gate (`v2.2`).
+#[inline]
+pub fn passes_funding_hold_cost_gate(
+    side: OrderSide,
+    funding_rate_hourly: f64,
+    stop_distance_pct: f64,
+    tp_distance_pct: f64,
+    expected_hold_hours: f64,
+) -> bool {
+    if !funding_rate_hourly.is_finite() {
+        return true;
+    }
+    let adverse_hourly = (side.sign() * funding_rate_hourly).max(0.0);
+    if adverse_hourly <= 0.0 {
+        return true;
+    }
+    let stop_frac = if stop_distance_pct.is_finite() {
+        (stop_distance_pct / 100.0).max(0.0)
+    } else {
+        0.04
+    };
+    let tp_frac = if tp_distance_pct.is_finite() {
+        (tp_distance_pct / 100.0).max(0.0)
+    } else {
+        0.055
+    };
+    let expected_gross_edge_pct = (tp_frac * 0.44 - stop_frac * 0.56).max(0.0018);
+    let hold_hours = if expected_hold_hours.is_finite() {
+        expected_hold_hours.clamp(1.0, 168.0)
+    } else {
+        8.0
+    };
+    adverse_hourly * hold_hours <= 0.5 * expected_gross_edge_pct
+}
+
+/// Computes aligned attribution shares `(s1, s2, s3)` for non-carry positions.
+fn compute_sleeve_shares(side: OrderSide, w_s1: f64, w_s2: f64, w_s3: f64) -> (f64, f64, f64) {
+    let sign = side.sign();
+    let s1_signed = w_s1 * sign;
+    let s2_signed = w_s2 * sign;
+    let s3_signed = w_s3 * sign;
+    let abs_sum = w_s1.abs() + w_s2.abs() + w_s3.abs();
+    let signed_sum = s1_signed + s2_signed + s3_signed;
+    if signed_sum.abs() >= 0.25 * abs_sum && signed_sum.abs() > 1e-6 {
+        return (
+            s1_signed / signed_sum,
+            s2_signed / signed_sum,
+            s3_signed / signed_sum,
+        );
+    }
+    let aligned_sum = s1_signed.max(0.0) + s2_signed.max(0.0) + s3_signed.max(0.0);
+    if aligned_sum > 1e-6 {
+        return (
+            s1_signed.max(0.0) / aligned_sum,
+            s2_signed.max(0.0) / aligned_sum,
+            s3_signed.max(0.0) / aligned_sum,
+        );
+    }
+    if abs_sum > 1e-6 {
+        return (
+            w_s1.abs() / abs_sum,
+            w_s2.abs() / abs_sum,
+            w_s3.abs() / abs_sum,
+        );
+    }
+    (0.0, 0.0, 0.0)
+}
+
 /// Attributes realized or open position net PnL across Sleeves S1/S2/S3 in proportion to aligned contributions.
 #[allow(clippy::too_many_arguments)]
 pub fn attribute_pnl_to_sleeves(
@@ -191,27 +507,72 @@ pub fn attribute_pnl_to_sleeves(
     s2_attr: &mut f64,
     s3_attr: &mut f64,
 ) {
-    let sign = side.sign();
-    let s1_signed = w_s1 * sign;
-    let s2_signed = w_s2 * sign;
-    let s3_signed = w_s3 * sign;
-    let abs_sum = w_s1.abs() + w_s2.abs() + w_s3.abs();
-    let signed_sum = s1_signed + s2_signed + s3_signed;
-    if signed_sum.abs() >= 0.25 * abs_sum && signed_sum.abs() > 1e-6 {
-        *s1_attr += net_pnl * (s1_signed / signed_sum);
-        *s2_attr += net_pnl * (s2_signed / signed_sum);
-        *s3_attr += net_pnl * (s3_signed / signed_sum);
+    let (sh1, sh2, sh3) = compute_sleeve_shares(side, w_s1, w_s2, w_s3);
+    *s1_attr += net_pnl * sh1;
+    *s2_attr += net_pnl * sh2;
+    *s3_attr += net_pnl * sh3;
+}
+
+/// Records net/gross PnL, fees, funding, and trade win counts into `s1..s4_attribution_usdc` and `sleeve_breakdown`.
+#[allow(clippy::too_many_arguments)]
+fn record_sleeve_attribution(
+    state: &mut SimulationState,
+    is_carry: bool,
+    net_pnl: f64,
+    gross_pnl: f64,
+    fees: f64,
+    funding: f64,
+    side: OrderSide,
+    w_s1: f64,
+    w_s2: f64,
+    w_s3: f64,
+    count_trade: bool,
+) {
+    if is_carry {
+        state.s4_attribution_usdc += net_pnl;
+        let entry = state.sleeve_breakdown.entry("S4".to_string()).or_default();
+        entry.net_pnl_usdc += net_pnl;
+        entry.gross_pnl_usdc += gross_pnl;
+        entry.fees_usdc += fees;
+        entry.funding_usdc += funding;
+        if count_trade {
+            entry.trade_count += 1;
+            if net_pnl > 0.0 {
+                entry.winning_trades += 1;
+            }
+        }
         return;
     }
-    let aligned_sum = s1_signed.max(0.0) + s2_signed.max(0.0) + s3_signed.max(0.0);
-    if aligned_sum > 1e-6 {
-        *s1_attr += net_pnl * (s1_signed.max(0.0) / aligned_sum);
-        *s2_attr += net_pnl * (s2_signed.max(0.0) / aligned_sum);
-        *s3_attr += net_pnl * (s3_signed.max(0.0) / aligned_sum);
-    } else if abs_sum > 1e-6 {
-        *s1_attr += net_pnl * (w_s1.abs() / abs_sum);
-        *s2_attr += net_pnl * (w_s2.abs() / abs_sum);
-        *s3_attr += net_pnl * (w_s3.abs() / abs_sum);
+    let (sh1, sh2, sh3) = compute_sleeve_shares(side, w_s1, w_s2, w_s3);
+    state.s1_attribution_usdc += net_pnl * sh1;
+    state.s2_attribution_usdc += net_pnl * sh2;
+    state.s3_attribution_usdc += net_pnl * sh3;
+
+    let shares = [("S1", sh1), ("S2", sh2), ("S3", sh3)];
+    for (label, share) in shares {
+        if share.abs() > 1e-9 {
+            let entry = state.sleeve_breakdown.entry(label.to_string()).or_default();
+            entry.net_pnl_usdc += net_pnl * share;
+            entry.gross_pnl_usdc += gross_pnl * share;
+            entry.fees_usdc += fees * share;
+            entry.funding_usdc += funding * share;
+        }
+    }
+    if count_trade {
+        let dominant = shares
+            .iter()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .filter(|(_, s)| s.abs() > 1e-9)
+            .map(|(lbl, _)| *lbl)
+            .unwrap_or("S1");
+        let entry = state
+            .sleeve_breakdown
+            .entry(dominant.to_string())
+            .or_default();
+        entry.trade_count += 1;
+        if net_pnl > 0.0 {
+            entry.winning_trades += 1;
+        }
     }
 }
 
@@ -227,6 +588,7 @@ pub fn settle_full_close(
     state: &mut SimulationState,
 ) -> Result<PositionRecord> {
     let side = OrderSide::parse(&pos.side)?;
+    let is_carry = state.carry_position_pids.contains(&pos.id);
     let gross_pnl = round_dp(
         (exit_px - pos.entry_price) * pos.filled_quantity * side.sign(),
         4,
@@ -239,19 +601,23 @@ pub fn settle_full_close(
     state.realized_cash_equity += gross_pnl - exit_fee;
     state.total_fees_usdc += exit_fee;
 
+    let total_fees = round_dp(pos.fees_paid_usdc + exit_fee, 4);
     let total_pos_net = round_dp(
         gross_pnl - exit_fee - pos.fees_paid_usdc + pos.funding_accrued_usdc,
         4,
     );
-    attribute_pnl_to_sleeves(
+    record_sleeve_attribution(
+        state,
+        is_carry,
         total_pos_net,
+        gross_pnl,
+        total_fees,
+        pos.funding_accrued_usdc,
         side,
         pos.s1_weight_contrib,
         pos.s2_weight_contrib,
         pos.s3_weight_contrib,
-        &mut state.s1_attribution_usdc,
-        &mut state.s2_attribution_usdc,
-        &mut state.s3_attribution_usdc,
+        true,
     );
 
     pos.status = "CLOSED".to_string();
@@ -261,7 +627,7 @@ pub fn settle_full_close(
     pos.committed_notional_usdc = 0.0;
     pos.realized_pnl_usdc = total_pos_net;
     pos.unrealized_pnl_usdc = 0.0;
-    pos.fees_paid_usdc = round_dp(pos.fees_paid_usdc + exit_fee, 4);
+    pos.fees_paid_usdc = total_fees;
     pos.slippage_paid_usdc = round_dp(pos.slippage_paid_usdc + exit_slip, 4);
     pos.closed_at_ms = Some(bar_close_ts_ms);
     pos.updated_at_ms = bar_close_ts_ms;
@@ -282,28 +648,61 @@ pub fn settle_partial_reduce(
     total_equity_usdc: f64,
     state: &mut SimulationState,
 ) {
+    settle_partial_reduce_with_reason(
+        pos,
+        asset,
+        trim_qty,
+        side,
+        slip,
+        taker_fee_bps,
+        bar_close_ts_ms,
+        total_equity_usdc,
+        ACTION_REDUCE,
+        state,
+    );
+}
+
+/// Settles a partial reduction with an explicit `exit_reason` (e.g. `ACTION_REDUCE` or `PARTIAL_TP_1R`).
+#[allow(clippy::too_many_arguments)]
+pub fn settle_partial_reduce_with_reason(
+    pos: &mut PositionRecord,
+    asset: &ExchangeAsset,
+    trim_qty: f64,
+    side: OrderSide,
+    slip: f64,
+    fee_bps: f64,
+    bar_close_ts_ms: i64,
+    total_equity_usdc: f64,
+    exit_reason: &str,
+    state: &mut SimulationState,
+) {
     let tick_floor = asset.tick_size.max(1e-8);
+    let is_carry = state.carry_position_pids.contains(&pos.id);
     let frac = (trim_qty / pos.filled_quantity.max(1e-12)).clamp(0.0, 1.0);
     let alloc_entry_fee = round_dp(pos.fees_paid_usdc * frac, 4);
     let alloc_funding = round_dp(pos.funding_accrued_usdc * frac, 4);
     let raw_px = asset.mark_price;
     let exit_px = round_dp((raw_px * (1.0 - side.sign() * slip)).max(tick_floor), 8);
     let gross_pnl = round_dp((exit_px - pos.entry_price) * trim_qty * side.sign(), 4);
-    let exit_fee = round_dp(exit_px * trim_qty * (taker_fee_bps / 10_000.0), 4);
+    let exit_fee = round_dp(exit_px * trim_qty * (fee_bps / 10_000.0), 4);
     let exit_slip = round_dp((raw_px - exit_px).abs() * trim_qty, 4);
     state.realized_cash_equity += gross_pnl - exit_fee;
     state.total_fees_usdc += exit_fee;
 
+    let partial_fees = round_dp(alloc_entry_fee + exit_fee, 4);
     let partial_net = round_dp(gross_pnl - exit_fee - alloc_entry_fee + alloc_funding, 4);
-    attribute_pnl_to_sleeves(
+    record_sleeve_attribution(
+        state,
+        is_carry,
         partial_net,
+        gross_pnl,
+        partial_fees,
+        alloc_funding,
         side,
         pos.s1_weight_contrib,
         pos.s2_weight_contrib,
         pos.s3_weight_contrib,
-        &mut state.s1_attribution_usdc,
-        &mut state.s2_attribution_usdc,
-        &mut state.s3_attribution_usdc,
+        true,
     );
 
     let mut partial_closed = pos.clone();
@@ -322,12 +721,12 @@ pub fn settle_partial_reduce(
     partial_closed.committed_notional_usdc = 0.0;
     partial_closed.realized_pnl_usdc = partial_net;
     partial_closed.unrealized_pnl_usdc = 0.0;
-    partial_closed.fees_paid_usdc = round_dp(alloc_entry_fee + exit_fee, 4);
+    partial_closed.fees_paid_usdc = partial_fees;
     partial_closed.funding_accrued_usdc = alloc_funding;
     partial_closed.slippage_paid_usdc = exit_slip;
     partial_closed.closed_at_ms = Some(bar_close_ts_ms);
     partial_closed.updated_at_ms = bar_close_ts_ms;
-    partial_closed.exit_reason = Some(ACTION_REDUCE.to_string());
+    partial_closed.exit_reason = Some(exit_reason.to_string());
     state.closed_positions.push(partial_closed);
 
     pos.filled_quantity = round_dp(pos.filled_quantity - trim_qty, 8);
@@ -390,6 +789,8 @@ pub fn fill_working_orders_with_config(
     let pre_ledger = risk_engine.evaluate_ledger(state.realized_cash_equity, &active_list);
     let chop_risk = (!state.chop_position_pids.is_empty())
         .then(|| RiskEngine::new(risk_engine.limits.for_chop_carry_rv()));
+    let carry_risk = (!state.carry_position_pids.is_empty())
+        .then(|| RiskEngine::new(risk_engine.limits.for_carry_pair()));
     let mut just_opened_assets = HashSet::new();
 
     for asset in point_assets {
@@ -403,6 +804,32 @@ pub fn fill_working_orders_with_config(
             {
                 let side = OrderSide::parse(&pos.side)?;
                 let is_chop = state.chop_position_pids.contains(&pos.id);
+                let is_carry = state.carry_position_pids.contains(&pos.id);
+                let is_maker_only = state.maker_only_pids.contains(&pos.id);
+
+                // Queue-position partial fills on passive maker_only orders (`v2.2`)
+                let orig_qty = pos.requested_quantity;
+                let mut eff_qty = orig_qty;
+                let mut was_partial_fill = false;
+                if config.enable_queue_partial_fills && is_maker_only && orig_qty > 0.0 {
+                    let fill_frac =
+                        compute_maker_queue_fill_fraction(side, pos.entry_price, cur_bar);
+                    if fill_frac < 1.0 - 1e-9 {
+                        let rounded = round_to_lot(orig_qty * fill_frac, asset.lot_step_size);
+                        let min_lot = asset.lot_step_size.max(1e-8).min(orig_qty);
+                        eff_qty = rounded.max(min_lot).min(orig_qty);
+                        if eff_qty < orig_qty - 1e-12 {
+                            let scale = (eff_qty / orig_qty).clamp(0.0, 1.0);
+                            pos.requested_quantity = eff_qty;
+                            pos.portfolio_weight = round_dp(pos.portfolio_weight * scale, 4);
+                            pos.s1_weight_contrib = round_dp(pos.s1_weight_contrib * scale, 4);
+                            pos.s2_weight_contrib = round_dp(pos.s2_weight_contrib * scale, 4);
+                            pos.s3_weight_contrib = round_dp(pos.s3_weight_contrib * scale, 4);
+                            was_partial_fill = true;
+                        }
+                    }
+                }
+
                 let commit = if is_chop {
                     let eff_chop_risk = chop_risk
                         .as_ref()
@@ -410,11 +837,33 @@ pub fn fill_working_orders_with_config(
                     eff_chop_risk.confirm_order_fill_to_open(
                         side,
                         pos.entry_price,
-                        pos.requested_quantity,
+                        eff_qty,
                         pos.reserved_margin_usdc,
                         true,
                         asset.tick_size,
                         None,
+                        &pre_ledger,
+                    )
+                } else if is_carry {
+                    let eff_carry_risk = carry_risk
+                        .as_ref()
+                        .expect("carry_risk built when carry_position_pids is non-empty");
+                    let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
+                    let atr = resolve_bar_atr(
+                        bars,
+                        asset.mark_price,
+                        eff_carry_risk.limits.protective_stop_default_pct,
+                        config,
+                        bar_duration_ms,
+                    );
+                    eff_carry_risk.confirm_order_fill_to_open(
+                        side,
+                        pos.entry_price,
+                        eff_qty,
+                        pos.reserved_margin_usdc,
+                        true,
+                        asset.tick_size,
+                        Some(atr),
                         &pre_ledger,
                     )
                 } else {
@@ -429,7 +878,7 @@ pub fn fill_working_orders_with_config(
                     risk_engine.confirm_order_fill_to_open(
                         side,
                         pos.entry_price,
-                        pos.requested_quantity,
+                        eff_qty,
                         pos.reserved_margin_usdc,
                         true,
                         asset.tick_size,
@@ -438,6 +887,8 @@ pub fn fill_working_orders_with_config(
                     )
                 };
                 let fill_ts = bar_open_ts_ms.max(pos.created_at_ms);
+                let filled_notional = commit.committed_notional_usdc;
+                let filled_pid = pos.id;
                 pos.status = "OPEN".to_string();
                 pos.fsm_state = "FILLED_OPEN".to_string();
                 pos.filled_quantity = commit.filled_quantity;
@@ -453,10 +904,14 @@ pub fn fill_working_orders_with_config(
                 pos.fees_paid_usdc += commit.fees_paid_usdc;
                 pos.opened_at_ms = Some(fill_ts);
                 pos.updated_at_ms = fill_ts;
-                state.initial_limit_price_by_pid.remove(&pos.id);
-                state.maker_only_pids.remove(&pos.id);
+                state.initial_limit_price_by_pid.remove(&filled_pid);
+                state.maker_only_pids.remove(&filled_pid);
                 state.realized_cash_equity -= commit.fees_paid_usdc;
                 state.total_fees_usdc += commit.fees_paid_usdc;
+                if was_partial_fill {
+                    state.partial_fill_count += 1;
+                }
+                record_fill_microstructure(state, asset, filled_notional, None);
                 just_opened_assets.insert(asset.id);
             }
         }
@@ -467,16 +922,39 @@ pub fn fill_working_orders_with_config(
             .is_some_and(|inc| inc.entry_price >= cur_bar.low && inc.entry_price <= cur_bar.high);
         if inc_fills {
             if let Some(inc) = state.pending_increases.remove(&asset.id) {
+                let inc_was_maker_only = state.maker_only_pids.remove(&inc.id);
                 state.initial_limit_price_by_pid.remove(&inc.id);
-                state.maker_only_pids.remove(&inc.id);
                 let inc_is_chop = state.chop_position_pids.remove(&inc.id);
+                let inc_is_carry = state.carry_position_pids.remove(&inc.id);
+                let inc_side = OrderSide::parse(&inc.side).ok();
+                let mut add_qty = inc.requested_quantity.max(0.0);
+                let mut inc_partial_scale = 1.0;
+                if config.enable_queue_partial_fills && inc_was_maker_only && add_qty > 0.0 {
+                    if let Some(side) = inc_side {
+                        let fill_frac =
+                            compute_maker_queue_fill_fraction(side, inc.entry_price, cur_bar);
+                        if fill_frac < 1.0 - 1e-9 {
+                            let rounded = round_to_lot(add_qty * fill_frac, asset.lot_step_size);
+                            let min_lot = asset.lot_step_size.max(1e-8).min(add_qty);
+                            let eff = rounded.max(min_lot).min(add_qty);
+                            if eff < add_qty - 1e-12 {
+                                inc_partial_scale = (eff / add_qty).clamp(0.0, 1.0);
+                                add_qty = eff;
+                                state.partial_fill_count += 1;
+                            }
+                        }
+                    }
+                }
+                let mut merged_notional_opt = None;
                 if let Some(pos) = state.active_positions.get_mut(&asset.id) {
                     if PositionStatus::parse(&pos.status) == PositionStatus::Open {
                         if inc_is_chop {
                             state.chop_position_pids.insert(pos.id);
                         }
+                        if inc_is_carry {
+                            state.carry_position_pids.insert(pos.id);
+                        }
                         let old_qty = pos.filled_quantity.max(0.0);
-                        let add_qty = inc.requested_quantity.max(0.0);
                         let new_qty = round_dp(old_qty + add_qty, 8);
                         if new_qty > 0.0 {
                             let old_notional = pos.entry_price * old_qty;
@@ -493,29 +971,35 @@ pub fn fill_working_orders_with_config(
                             pos.fees_paid_usdc = round_dp(pos.fees_paid_usdc + add_fee, 4);
                             pos.s1_weight_contrib = round_dp(
                                 (pos.s1_weight_contrib * old_notional
-                                    + inc.s1_weight_contrib * add_notional)
+                                    + inc.s1_weight_contrib * inc_partial_scale * add_notional)
                                     / tot_notional,
                                 4,
                             );
                             pos.s2_weight_contrib = round_dp(
                                 (pos.s2_weight_contrib * old_notional
-                                    + inc.s2_weight_contrib * add_notional)
+                                    + inc.s2_weight_contrib * inc_partial_scale * add_notional)
                                     / tot_notional,
                                 4,
                             );
                             pos.s3_weight_contrib = round_dp(
                                 (pos.s3_weight_contrib * old_notional
-                                    + inc.s3_weight_contrib * add_notional)
+                                    + inc.s3_weight_contrib * inc_partial_scale * add_notional)
                                     / tot_notional,
                                 4,
                             );
-                            pos.portfolio_weight =
-                                round_dp(pos.portfolio_weight + inc.portfolio_weight, 4);
+                            pos.portfolio_weight = round_dp(
+                                pos.portfolio_weight + inc.portfolio_weight * inc_partial_scale,
+                                4,
+                            );
                             pos.updated_at_ms = bar_open_ts_ms.max(inc.created_at_ms);
                             state.realized_cash_equity -= add_fee;
                             state.total_fees_usdc += add_fee;
+                            merged_notional_opt = Some(add_notional);
                         }
                     }
+                }
+                if let Some(add_notional) = merged_notional_opt {
+                    record_fill_microstructure(state, asset, add_notional, None);
                 }
             }
         }
@@ -540,10 +1024,25 @@ pub fn process_intrabar_stops_and_funding(
     risk_engine: &RiskEngine,
     state: &mut SimulationState,
 ) -> Result<()> {
-    let slip = (config.slippage_bps.max(0.0)) / 10_000.0;
     let chop_risk = (!state.chop_position_pids.is_empty())
         .then(|| RiskEngine::new(risk_engine.limits.for_chop_carry_rv()));
-    let mut stopped_assets: Vec<(i64, String, f64, f64, String, i64)> = Vec::new();
+    let carry_risk = (!state.carry_position_pids.is_empty())
+        .then(|| RiskEngine::new(risk_engine.limits.for_carry_pair()));
+    let asset_by_id: HashMap<i64, &ExchangeAsset> =
+        point_assets.iter().map(|a| (a.id, a)).collect();
+    struct StoppedAssetClose {
+        asset_id: i64,
+        symbol: String,
+        raw_px: f64,
+        fill_px: f64,
+        reason: String,
+        cooldown_ms: i64,
+        walk_cost_bps: f64,
+        exit_notional: f64,
+    }
+    let mut stopped_assets: Vec<StoppedAssetClose> = Vec::new();
+    // (asset_id, side, fraction)
+    let mut partial_tp_assets: Vec<(i64, OrderSide, f64)> = Vec::new();
 
     for asset in point_assets {
         let Some(pos) = state.active_positions.get_mut(&asset.id) else {
@@ -557,6 +1056,8 @@ pub fn process_intrabar_stops_and_funding(
         };
         let side = OrderSide::parse(&pos.side)?;
         let is_chop = state.chop_position_pids.contains(&pos.id);
+        let is_carry = state.carry_position_pids.contains(&pos.id);
+        let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
         let (eval_risk, atr_opt) = if is_chop {
             (
                 chop_risk
@@ -564,8 +1065,19 @@ pub fn process_intrabar_stops_and_funding(
                     .expect("chop_risk built when chop_position_pids is non-empty"),
                 None,
             )
+        } else if is_carry {
+            let eff_carry_risk = carry_risk
+                .as_ref()
+                .expect("carry_risk built when carry_position_pids is non-empty");
+            let atr = resolve_bar_atr(
+                bars,
+                asset.mark_price,
+                eff_carry_risk.limits.protective_stop_default_pct,
+                config,
+                bar_duration_ms,
+            );
+            (eff_carry_risk, Some(atr))
         } else {
-            let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
             let atr = resolve_bar_atr(
                 bars,
                 asset.mark_price,
@@ -597,12 +1109,23 @@ pub fn process_intrabar_stops_and_funding(
                     } else {
                         pos.protective_stop_px
                     };
+                    let exit_notional = (raw_px * pos.filled_quantity).abs();
+                    let (slip, walk_bps) = compute_taker_slippage_frac(
+                        asset,
+                        bars,
+                        exit_notional,
+                        bar_duration_ms,
+                        config,
+                        false,
+                    );
                     let fill_px = round_dp((raw_px * (1.0 - slip)).max(tick_floor), 8);
                     Some((
                         raw_px,
                         fill_px,
                         "PROTECTIVE_STOP_LONG".to_string(),
                         risk_engine.limits.stop_out_cooldown_sec * 1000,
+                        walk_bps,
+                        exit_notional,
                     ))
                 } else if pos.take_profit_px > 0.0 && cur_bar.high >= pos.take_profit_px {
                     let raw_px = if cur_bar.open > pos.take_profit_px {
@@ -610,8 +1133,24 @@ pub fn process_intrabar_stops_and_funding(
                     } else {
                         pos.take_profit_px
                     };
+                    let exit_notional = (raw_px * pos.filled_quantity).abs();
+                    let (slip, walk_bps) = compute_taker_slippage_frac(
+                        asset,
+                        bars,
+                        exit_notional,
+                        bar_duration_ms,
+                        config,
+                        false,
+                    );
                     let fill_px = round_dp((raw_px * (1.0 - slip)).max(tick_floor), 8);
-                    Some((raw_px, fill_px, "TAKE_PROFIT_LONG".to_string(), 0))
+                    Some((
+                        raw_px,
+                        fill_px,
+                        "TAKE_PROFIT_LONG".to_string(),
+                        0,
+                        walk_bps,
+                        exit_notional,
+                    ))
                 } else {
                     None
                 }
@@ -623,12 +1162,23 @@ pub fn process_intrabar_stops_and_funding(
                     } else {
                         pos.protective_stop_px
                     };
+                    let exit_notional = (raw_px * pos.filled_quantity).abs();
+                    let (slip, walk_bps) = compute_taker_slippage_frac(
+                        asset,
+                        bars,
+                        exit_notional,
+                        bar_duration_ms,
+                        config,
+                        false,
+                    );
                     let fill_px = round_dp((raw_px * (1.0 + slip)).max(tick_floor), 8);
                     Some((
                         raw_px,
                         fill_px,
                         "PROTECTIVE_STOP_SHORT".to_string(),
                         risk_engine.limits.stop_out_cooldown_sec * 1000,
+                        walk_bps,
+                        exit_notional,
                     ))
                 } else if pos.take_profit_px > 0.0 && cur_bar.low <= pos.take_profit_px {
                     let raw_px = if cur_bar.open < pos.take_profit_px {
@@ -636,15 +1186,31 @@ pub fn process_intrabar_stops_and_funding(
                     } else {
                         pos.take_profit_px
                     };
+                    let exit_notional = (raw_px * pos.filled_quantity).abs();
+                    let (slip, walk_bps) = compute_taker_slippage_frac(
+                        asset,
+                        bars,
+                        exit_notional,
+                        bar_duration_ms,
+                        config,
+                        false,
+                    );
                     let fill_px = round_dp((raw_px * (1.0 + slip)).max(tick_floor), 8);
-                    Some((raw_px, fill_px, "TAKE_PROFIT_SHORT".to_string(), 0))
+                    Some((
+                        raw_px,
+                        fill_px,
+                        "TAKE_PROFIT_SHORT".to_string(),
+                        0,
+                        walk_bps,
+                        exit_notional,
+                    ))
                 } else {
                     None
                 }
             }
         };
 
-        if let Some((raw_px, fill_px, reason, cd_ms)) = intrabar_hit {
+        if let Some((raw_px, fill_px, reason, cd_ms, walk_bps, exit_notional)) = intrabar_hit {
             pos.current_price = cur_bar.close;
             pos.highest_price_seen = pos.highest_price_seen.max(cur_bar.high);
             pos.lowest_price_seen = if pos.lowest_price_seen > 0.0 {
@@ -653,14 +1219,16 @@ pub fn process_intrabar_stops_and_funding(
                 cur_bar.low
             };
             pos.updated_at_ms = bar_close_ts_ms;
-            stopped_assets.push((
-                asset.id,
-                asset.symbol.clone(),
+            stopped_assets.push(StoppedAssetClose {
+                asset_id: asset.id,
+                symbol: asset.symbol.clone(),
                 raw_px,
                 fill_px,
                 reason,
-                cd_ms,
-            ));
+                cooldown_ms: cd_ms,
+                walk_cost_bps: walk_bps,
+                exit_notional,
+            });
             continue;
         }
 
@@ -676,7 +1244,7 @@ pub fn process_intrabar_stops_and_funding(
                 asset.funding_rate_hourly,
                 eval_risk.limits.chop_carry_hold_min_rate_hourly,
             );
-        let held_duration_ms = if carry_earning {
+        let held_duration_ms = if carry_earning || is_carry {
             None
         } else {
             pos.opened_at_ms
@@ -706,26 +1274,30 @@ pub fn process_intrabar_stops_and_funding(
             entry_r0,
         });
 
-        // ME-2 Step 2: Check whether bar close breached the newly ratcheted stop (or stagnation/close TP).
-        let stop_eval = eval_risk.evaluate_1s_position_lifecycle(&StopEvaluationInput {
-            side,
-            entry_price: pos.entry_price,
-            mark_price: asset.mark_price,
-            quantity: pos.filled_quantity,
-            current_stop_px: step1_eval.new_protective_stop_px,
-            current_tp_px: step1_eval.take_profit_px,
-            highest_price_seen: bar_high.max(step1_eval.highest_price_seen),
-            lowest_price_seen: if bar_low > 0.0 {
-                bar_low.min(step1_eval.lowest_price_seen)
-            } else {
-                step1_eval.lowest_price_seen
+        // ME-2 Step 2: Check whether bar close breached the newly ratcheted stop (or stagnation/close TP/1R partial TP).
+        let already_partial = is_chop || is_carry || state.partial_tp_taken_pids.contains(&pos.id);
+        let stop_eval = eval_risk.evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side,
+                entry_price: pos.entry_price,
+                mark_price: asset.mark_price,
+                quantity: pos.filled_quantity,
+                current_stop_px: step1_eval.new_protective_stop_px,
+                current_tp_px: step1_eval.take_profit_px,
+                highest_price_seen: bar_high.max(step1_eval.highest_price_seen),
+                lowest_price_seen: if bar_low > 0.0 {
+                    bar_low.min(step1_eval.lowest_price_seen)
+                } else {
+                    step1_eval.lowest_price_seen
+                },
+                atr_opt,
+                tick_size: asset.tick_size,
+                check_tp: true,
+                held_duration_ms,
+                entry_r0,
             },
-            atr_opt,
-            tick_size: asset.tick_size,
-            check_tp: true,
-            held_duration_ms,
-            entry_r0,
-        });
+            already_partial,
+        );
 
         pos.current_price = asset.mark_price;
         pos.highest_price_seen = stop_eval.highest_price_seen;
@@ -744,25 +1316,97 @@ pub fn process_intrabar_stops_and_funding(
             } else {
                 asset.mark_price
             };
+            let exit_notional = (raw_px * pos.filled_quantity).abs();
+            let (slip, walk_bps) = compute_taker_slippage_frac(
+                asset,
+                bars,
+                exit_notional,
+                bar_duration_ms,
+                config,
+                false,
+            );
             let fill_px = round_dp((raw_px * (1.0 - side.sign() * slip)).max(tick_floor), 8);
-            stopped_assets.push((
-                asset.id,
-                asset.symbol.clone(),
+            stopped_assets.push(StoppedAssetClose {
+                asset_id: asset.id,
+                symbol: asset.symbol.clone(),
                 raw_px,
                 fill_px,
                 reason,
-                stop_eval.cooldown_duration_ms,
-            ));
+                cooldown_ms: stop_eval.cooldown_duration_ms,
+                walk_cost_bps: walk_bps,
+                exit_notional,
+            });
+        } else if !is_chop && !is_carry && stop_eval.partial_tp_1r_triggered {
+            partial_tp_assets.push((asset.id, side, eval_risk.limits.partial_tp_1r_fraction));
         }
     }
 
-    for (aid, sym, raw_px, exit_px, reason, eval_cd_ms) in stopped_assets {
+    // Execute 1R partial profit-taking trims on qualifying surviving directional OPEN holdings
+    if !partial_tp_assets.is_empty() {
+        let cur_ledger = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        for (aid, side, frac) in partial_tp_assets {
+            let Some(&asset) = asset_by_id.get(&aid) else {
+                continue;
+            };
+            let Some(mut pos) = state.active_positions.remove(&aid) else {
+                continue;
+            };
+            let pos_notional = (asset.mark_price * pos.filled_quantity).abs();
+            let min_notional = risk_engine.limits.min_order_notional_usdc;
+            if pos_notional >= 2.0 * min_notional {
+                let trim_qty = round_to_lot(
+                    pos.filled_quantity * frac.clamp(0.10, 0.75),
+                    asset.lot_step_size,
+                );
+                let rem_qty = (pos.filled_quantity - trim_qty).max(0.0);
+                if trim_qty > 0.0
+                    && rem_qty > asset.lot_step_size * 0.5
+                    && trim_qty * asset.mark_price >= min_notional
+                    && rem_qty * asset.mark_price >= min_notional
+                {
+                    let trim_notional = (asset.mark_price * trim_qty).abs();
+                    state.partial_tp_taken_pids.insert(pos.id);
+                    state.partial_tp_1r_count += 1;
+                    // Passive reduce-only partial TP at 1R (maker fee, zero taker walk slippage)
+                    settle_partial_reduce_with_reason(
+                        &mut pos,
+                        asset,
+                        trim_qty,
+                        side,
+                        0.0,
+                        config.maker_fee_bps,
+                        bar_close_ts_ms,
+                        cur_ledger.total_equity_usdc,
+                        "PARTIAL_TP_1R",
+                        state,
+                    );
+                    record_fill_microstructure(state, asset, trim_notional, None);
+                }
+            }
+            state.active_positions.insert(aid, pos);
+        }
+    }
+
+    for StoppedAssetClose {
+        asset_id: aid,
+        symbol: sym,
+        raw_px,
+        fill_px: exit_px,
+        reason,
+        cooldown_ms: eval_cd_ms,
+        walk_cost_bps: walk_bps,
+        exit_notional,
+    } in stopped_assets
+    {
         if let Some(inc) = state.pending_increases.remove(&aid) {
             clear_pid_tracking(state, inc.id);
         }
         if let Some(pos) = state.active_positions.remove(&aid) {
-            let is_chop_closed = state.chop_position_pids.contains(&pos.id);
-            clear_pid_tracking(state, pos.id);
+            let pid = pos.id;
+            let is_chop_closed = state.chop_position_pids.contains(&pid);
             let closed = settle_full_close(
                 pos,
                 raw_px,
@@ -772,6 +1416,10 @@ pub fn process_intrabar_stops_and_funding(
                 reason.clone(),
                 state,
             )?;
+            clear_pid_tracking(state, pid);
+            if let Some(&asset) = asset_by_id.get(&aid) {
+                record_fill_microstructure(state, asset, exit_notional, Some(walk_bps));
+            }
             state.closed_positions.push(closed);
             let chop_cd_ms = if is_chop_closed && risk_engine.limits.chop_exit_cooldown_sec > 0 {
                 risk_engine.limits.chop_exit_cooldown_sec.max(0) * 1000
@@ -873,12 +1521,14 @@ pub fn execute_rebalance_actions(
     )
 }
 
-/// Clears per-order working/chop tracking identifiers when a position closes, cancels, or aborts.
+/// Clears per-order working/chop/carry/partial-TP tracking identifiers when a position closes, cancels, or aborts.
 #[inline]
 fn clear_pid_tracking(state: &mut SimulationState, pid: i64) {
     state.initial_limit_price_by_pid.remove(&pid);
     state.maker_only_pids.remove(&pid);
     state.chop_position_pids.remove(&pid);
+    state.carry_position_pids.remove(&pid);
+    state.partial_tp_taken_pids.remove(&pid);
 }
 
 /// Computes aggregate signed notional across all active and pending `CHOP_CARRY_RV_PAIR` legs.
@@ -900,6 +1550,44 @@ fn compute_active_chop_net_notional(state: &SimulationState, lev_mult: f64) -> f
             Some(notional * side.sign())
         })
         .sum()
+}
+
+/// Computes aggregate signed notional across all active and pending Sleeve 4 `CARRY_PAIR` legs.
+fn compute_active_carry_net_notional(state: &SimulationState, lev_mult: f64) -> f64 {
+    if state.carry_position_pids.is_empty() {
+        return 0.0;
+    }
+    state
+        .active_positions
+        .values()
+        .chain(state.pending_increases.values())
+        .filter(|p| state.carry_position_pids.contains(&p.id))
+        .filter_map(|p| {
+            let side = OrderSide::parse(&p.side).ok()?;
+            let notional = p
+                .committed_notional_usdc
+                .max(p.entry_price * p.filled_quantity)
+                .max(p.reserved_margin_usdc * lev_mult);
+            Some(notional * side.sign())
+        })
+        .sum()
+}
+
+/// Returns the dominant sleeve label (`"S1"`, `"S2"`, `"S3"`, `"S4"`) for a candidate signal.
+fn signal_dominant_sleeve(sig: &SleeveSignalInput) -> &'static str {
+    if sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR) {
+        return "S4";
+    }
+    let w1 = sig.w_s1_carry_mom.abs();
+    let w2 = sig.w_s2_trend_breakout.abs();
+    let w3 = sig.w_s3_event_reversion.abs();
+    if w2 >= w1 && w2 >= w3 && w2 > 1e-9 {
+        "S2"
+    } else if w3 >= w1 && w3 >= w2 && w3 > 1e-9 {
+        "S3"
+    } else {
+        "S1"
+    }
 }
 
 /// Computes the R-scaled fractional loss hurdle for early-loser hold bypass in walk-forward settlement.
@@ -930,7 +1618,6 @@ pub fn execute_rebalance_actions_with_duration(
     risk_engine: &RiskEngine,
     state: &mut SimulationState,
 ) -> Result<()> {
-    let slip = (config.slippage_bps.max(0.0)) / 10_000.0;
     let lev_mult = config.allocator.effective_leverage_multiplier();
     let base_min_delta = config.allocator.min_rebalance_delta_weight.max(1e-4);
     let eff_min_delta = (base_min_delta * lev_mult)
@@ -943,11 +1630,13 @@ pub fn execute_rebalance_actions_with_duration(
     let eff_bar_duration_ms = bar_duration_ms.max(60_000);
     let bar_open_ts_ms = bar_close_ts_ms - eff_bar_duration_ms;
     let chop_risk = RiskEngine::new(risk_engine.limits.for_chop_carry_rv());
+    let carry_risk = RiskEngine::new(risk_engine.limits.for_carry_pair());
 
     let asset_by_id: HashMap<i64, &ExchangeAsset> =
         point_assets.iter().map(|a| (a.id, a)).collect();
 
-    // Rolling 24h peak-to-trough drawdown check (`max_daily_drawdown_pct`) + Ruin Halt (`min_equity_halt_usdc`)
+    // Rolling 24h peak-to-trough drawdown check (`max_daily_drawdown_pct`) + Graduated Drawdown Tiers
+    // + Ruin Halt (`min_equity_halt_usdc`)
     let dd_window_start = bar_close_ts_ms - 86_400_000;
     while state
         .rolling_24h_equity
@@ -966,7 +1655,42 @@ pub fn execute_rebalance_actions_with_duration(
     } else {
         0.0
     };
-    let drawdown_halted = peak_24h > 0.0 && dd_frac >= config.max_daily_drawdown_pct;
+    let eff_t1 = risk_engine
+        .limits
+        .drawdown_tier1_pct
+        .min(config.max_daily_drawdown_pct);
+    let eff_t2 = risk_engine
+        .limits
+        .drawdown_tier2_pct
+        .min(config.max_daily_drawdown_pct);
+    let (next_dd_tier, next_dd_wm) = evaluate_graduated_drawdown(
+        mid_ledger.total_equity_usdc,
+        state.drawdown_high_watermark_usdc,
+        state.drawdown_tier,
+        eff_t1,
+        eff_t2,
+        config.max_daily_drawdown_pct,
+    );
+    state.drawdown_tier = next_dd_tier;
+    state.drawdown_high_watermark_usdc = next_dd_wm;
+    let dd_gross_mult = next_dd_tier.gross_multiplier();
+    let frozen_weakest_sleeve: Option<&'static str> = if next_dd_tier.freeze_weakest_sleeve() {
+        [
+            ("S1", state.s1_attribution_usdc),
+            ("S2", state.s2_attribution_usdc),
+            ("S3", state.s3_attribution_usdc),
+            ("S4", state.s4_attribution_usdc),
+        ]
+        .into_iter()
+        .filter(|(_, pnl)| pnl.is_finite() && *pnl < 0.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(lbl, _)| lbl)
+    } else {
+        None
+    };
+
+    let drawdown_halted = (peak_24h > 0.0 && dd_frac >= config.max_daily_drawdown_pct)
+        || next_dd_tier.halts_new_entries();
     if drawdown_halted {
         state.drawdown_halt_bars += 1;
     }
@@ -976,7 +1700,82 @@ pub fn execute_rebalance_actions_with_duration(
     }
     let entries_halted = drawdown_halted || ruin_halted;
 
+    // Auto-close unhedged Sleeve 4 CARRY_PAIR legs older than `carry_unhedged_max_hold_hours` (`v2.2`)
+    let carry_unhedged_max_h = config.allocator.carry_sleeve.unhedged_max_hold_hours;
+    if carry_unhedged_max_h.is_finite()
+        && carry_unhedged_max_h > 0.0
+        && !state.carry_position_pids.is_empty()
+    {
+        let mut carry_longs = 0usize;
+        let mut carry_shorts = 0usize;
+        for pos in state.active_positions.values() {
+            if state.carry_position_pids.contains(&pos.id) {
+                if let Ok(side) = OrderSide::parse(&pos.side) {
+                    if side == OrderSide::Long {
+                        carry_longs += 1;
+                    } else {
+                        carry_shorts += 1;
+                    }
+                }
+            }
+        }
+        if (carry_longs == 0) ^ (carry_shorts == 0) {
+            let max_unhedged_ms = (carry_unhedged_max_h * 3_600_000.0).round() as i64;
+            let unhedged_ids: Vec<i64> = state
+                .active_positions
+                .iter()
+                .filter_map(|(&aid, pos)| {
+                    if !state.carry_position_pids.contains(&pos.id)
+                        || PositionStatus::parse(&pos.status) != PositionStatus::Open
+                    {
+                        return None;
+                    }
+                    let opened_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
+                    (bar_close_ts_ms.saturating_sub(opened_ts) >= max_unhedged_ms).then_some(aid)
+                })
+                .collect();
+            for aid in unhedged_ids {
+                if let Some(&asset) = asset_by_id.get(&aid) {
+                    if let Some(pos) = state.active_positions.remove(&aid) {
+                        let pid = pos.id;
+                        let side = OrderSide::parse(&pos.side)?;
+                        let bars = point_bars.get(&aid).copied().unwrap_or(&[]);
+                        let tick_floor = asset.tick_size.max(1e-8);
+                        let raw_px = asset.mark_price;
+                        let exit_notional = (raw_px * pos.filled_quantity).abs();
+                        let (slip, walk_bps) = compute_taker_slippage_frac(
+                            asset,
+                            bars,
+                            exit_notional,
+                            eff_bar_duration_ms,
+                            config,
+                            false,
+                        );
+                        let exit_px =
+                            round_dp((raw_px * (1.0 - side.sign() * slip)).max(tick_floor), 8);
+                        let closed = settle_full_close(
+                            pos,
+                            raw_px,
+                            exit_px,
+                            config.taker_fee_bps,
+                            bar_close_ts_ms,
+                            "CARRY_UNHEDGED_TIMEOUT".to_string(),
+                            state,
+                        )?;
+                        clear_pid_tracking(state, pid);
+                        record_fill_microstructure(state, asset, exit_notional, Some(walk_bps));
+                        state.closed_positions.push(closed);
+                    }
+                }
+            }
+        }
+    }
+
     // ── Phase 1: Exits (CLOSE / FLIP / REDUCE), stale pending_increases cleanup & WORKING updates ──
+    let ms_to_hour = 3_600_000 - bar_close_ts_ms.rem_euclid(3_600_000);
+    let exit_defer_window_ms = config.funding_exit_defer_window_sec.clamp(0, 3_600) * 1000;
+    let min_favorable_funding = config.funding_entry_defer_min_rate_hourly.max(1e-6);
+
     let mut flipped_assets: HashSet<i64> = HashSet::new();
     for sig in &cycle_out.signals {
         if sig.rebalance_action == ACTION_COOLDOWN_BLOCKED {
@@ -995,6 +1794,7 @@ pub fn execute_rebalance_actions_with_duration(
         let Some(&asset) = asset_by_id.get(&sig.asset_id) else {
             continue;
         };
+        let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
         let tick_floor = asset.tick_size.max(1e-8);
 
         if sig.rebalance_action != ACTION_INCREASE || !config.enable_scale_in_out_rebalance {
@@ -1032,13 +1832,30 @@ pub fn execute_rebalance_actions_with_duration(
                         early_loser_max_loss_pct,
                     );
                     let bypass_hold = !state.chop_position_pids.contains(&pos.id)
+                        && !state.carry_position_pids.contains(&pos.id)
                         && early_loser_enabled
                         && upnl_frac <= loser_thresh
                         && held_ms >= 120_000;
+                    let favorable_funding = -side.sign() * asset.funding_rate_hourly;
+                    let adverse_funding = side.sign() * asset.funding_rate_hourly;
+                    let defer_for_favorable_funding = config.funding_exit_timing_enabled
+                        && sig.rebalance_action == ACTION_CLOSE
+                        && !bypass_hold
+                        && exit_defer_window_ms > 0
+                        && ms_to_hour <= exit_defer_window_ms
+                        && favorable_funding >= min_favorable_funding;
+                    let accelerate_adverse_exit = config.funding_exit_timing_enabled
+                        && ms_to_hour <= 300_000
+                        && adverse_funding >= 0.0003;
+
                     if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_hold {
+                        false
+                    } else if defer_for_favorable_funding {
+                        state.funding_exit_defer_blocks += 1;
                         false
                     } else if config.profit_gate_signal_exits
                         && sig.rebalance_action == ACTION_CLOSE
+                        && !accelerate_adverse_exit
                     {
                         let gross_unrealized = (asset.mark_price - pos.entry_price)
                             * pos.filled_quantity
@@ -1067,11 +1884,20 @@ pub fn execute_rebalance_actions_with_duration(
 
             if can_exit {
                 if let Some(pos) = state.active_positions.remove(&sig.asset_id) {
-                    let is_chop_closed = state.chop_position_pids.contains(&pos.id);
-                    clear_pid_tracking(state, pos.id);
+                    let pid = pos.id;
+                    let is_chop_closed = state.chop_position_pids.contains(&pid);
                     if PositionStatus::parse(&pos.status) == PositionStatus::Open {
                         let side = OrderSide::parse(&pos.side)?;
                         let raw_px = asset.mark_price;
+                        let exit_notional = (raw_px * pos.filled_quantity).abs();
+                        let (slip, walk_bps) = compute_taker_slippage_frac(
+                            asset,
+                            bars,
+                            exit_notional,
+                            eff_bar_duration_ms,
+                            config,
+                            false,
+                        );
                         let exit_px =
                             round_dp((raw_px * (1.0 - side.sign() * slip)).max(tick_floor), 8);
                         let closed = settle_full_close(
@@ -1083,6 +1909,8 @@ pub fn execute_rebalance_actions_with_duration(
                             sig.rebalance_action.clone(),
                             state,
                         )?;
+                        clear_pid_tracking(state, pid);
+                        record_fill_microstructure(state, asset, exit_notional, Some(walk_bps));
                         state.closed_positions.push(closed);
                         if sig.rebalance_action == ACTION_FLIP {
                             flipped_assets.insert(sig.asset_id);
@@ -1105,8 +1933,11 @@ pub fn execute_rebalance_actions_with_duration(
                                 ),
                             );
                         }
-                    } else if sig.rebalance_action == ACTION_FLIP {
-                        flipped_assets.insert(sig.asset_id);
+                    } else {
+                        clear_pid_tracking(state, pid);
+                        if sig.rebalance_action == ACTION_FLIP {
+                            flipped_assets.insert(sig.asset_id);
+                        }
                     }
                 }
             }
@@ -1140,10 +1971,19 @@ pub fn execute_rebalance_actions_with_duration(
                         early_loser_max_loss_pct,
                     );
                     let bypass_hold = !state.chop_position_pids.contains(&pos.id)
+                        && !state.carry_position_pids.contains(&pos.id)
                         && early_loser_enabled
                         && upnl_frac <= loser_thresh
                         && held_ms >= 120_000;
-                    if !(min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_hold) {
+                    let favorable_funding = -side.sign() * asset.funding_rate_hourly;
+                    let defer_reduce = config.funding_exit_timing_enabled
+                        && !bypass_hold
+                        && exit_defer_window_ms > 0
+                        && ms_to_hour <= exit_defer_window_ms
+                        && favorable_funding >= min_favorable_funding;
+                    if defer_reduce {
+                        state.funding_exit_defer_blocks += 1;
+                    } else if !(min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_hold) {
                         let target_qty = if mid_ledger.total_equity_usdc > 1e-6 {
                             round_to_lot(
                                 (mid_ledger.total_equity_usdc * sig.target_weight.abs())
@@ -1165,6 +2005,15 @@ pub fn execute_rebalance_actions_with_duration(
                             && trim_qty * asset.mark_price
                                 >= risk_engine.limits.min_order_notional_usdc
                         {
+                            let trim_notional = (asset.mark_price * trim_qty).abs();
+                            let (slip, walk_bps) = compute_taker_slippage_frac(
+                                asset,
+                                bars,
+                                trim_notional,
+                                eff_bar_duration_ms,
+                                config,
+                                false,
+                            );
                             settle_partial_reduce(
                                 &mut pos,
                                 asset,
@@ -1176,11 +2025,21 @@ pub fn execute_rebalance_actions_with_duration(
                                 mid_ledger.total_equity_usdc,
                                 state,
                             );
+                            record_fill_microstructure(state, asset, trim_notional, Some(walk_bps));
                         }
                     }
                     if full_close {
-                        clear_pid_tracking(state, pos.id);
+                        let pid = pos.id;
                         let raw_px = asset.mark_price;
+                        let exit_notional = (raw_px * pos.filled_quantity).abs();
+                        let (slip, walk_bps) = compute_taker_slippage_frac(
+                            asset,
+                            bars,
+                            exit_notional,
+                            eff_bar_duration_ms,
+                            config,
+                            false,
+                        );
                         let exit_px =
                             round_dp((raw_px * (1.0 - side.sign() * slip)).max(tick_floor), 8);
                         let closed = settle_full_close(
@@ -1192,6 +2051,8 @@ pub fn execute_rebalance_actions_with_duration(
                             ACTION_REDUCE.to_string(),
                             state,
                         )?;
+                        clear_pid_tracking(state, pid);
+                        record_fill_microstructure(state, asset, exit_notional, Some(walk_bps));
                         state.closed_positions.push(closed);
                     } else {
                         state.active_positions.insert(sig.asset_id, pos);
@@ -1273,16 +2134,31 @@ pub fn execute_rebalance_actions_with_duration(
             }
         } else if escalate_ioc {
             if let Some(w_side) = working_side_opt {
-                let is_chop_working = state
+                let (is_chop_working, is_carry_working, req_qty) = state
                     .active_positions
                     .get(&sig.asset_id)
-                    .is_some_and(|p| state.chop_position_pids.contains(&p.id));
+                    .map(|p| {
+                        (
+                            state.chop_position_pids.contains(&p.id),
+                            state.carry_position_pids.contains(&p.id),
+                            p.requested_quantity,
+                        )
+                    })
+                    .unwrap_or((false, false, 0.0));
                 let cur_vec = state.active_positions_snapshot();
                 let cur_ledger = risk_engine.evaluate_ledger(state.realized_cash_equity, &cur_vec);
                 let (eff_risk, atr_opt) = if is_chop_working {
                     (&chop_risk, None)
+                } else if is_carry_working {
+                    let atr = resolve_bar_atr(
+                        bars,
+                        asset.mark_price,
+                        carry_risk.limits.protective_stop_default_pct,
+                        config,
+                        eff_bar_duration_ms,
+                    );
+                    (&carry_risk, Some(atr))
                 } else {
-                    let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
                     let atr = resolve_bar_atr(
                         bars,
                         asset.mark_price,
@@ -1292,15 +2168,20 @@ pub fn execute_rebalance_actions_with_duration(
                     );
                     (risk_engine, Some(atr))
                 };
-                let ioc_slip_frac = config
-                    .slippage_bps
-                    .max(0.0)
-                    .min(config.entry_ioc_max_slippage_bps)
-                    / 10_000.0;
+                let est_notional = (asset.mark_price * req_qty).abs();
+                let (ioc_slip_frac, walk_bps) = compute_taker_slippage_frac(
+                    asset,
+                    bars,
+                    est_notional,
+                    eff_bar_duration_ms,
+                    config,
+                    true,
+                );
                 let ioc_fill_px = round_dp(
                     (asset.mark_price * (1.0 + w_side.sign() * ioc_slip_frac)).max(tick_floor),
                     8,
                 );
+                let mut ioc_notional_opt = None;
                 if let Some(pos) = state.active_positions.get_mut(&sig.asset_id) {
                     let commit = eff_risk.confirm_order_fill_to_open(
                         w_side,
@@ -1316,6 +2197,7 @@ pub fn execute_rebalance_actions_with_duration(
                         (ioc_fill_px - asset.mark_price).abs() * commit.filled_quantity,
                         4,
                     );
+                    let filled_pid = pos.id;
                     pos.status = "OPEN".to_string();
                     pos.fsm_state = "FILLED_OPEN".to_string();
                     pos.entry_price = ioc_fill_px;
@@ -1340,11 +2222,15 @@ pub fn execute_rebalance_actions_with_duration(
                     pos.slippage_paid_usdc += entry_slip;
                     pos.opened_at_ms = Some(bar_close_ts_ms);
                     pos.updated_at_ms = bar_close_ts_ms;
-                    state.initial_limit_price_by_pid.remove(&pos.id);
-                    state.maker_only_pids.remove(&pos.id);
+                    state.initial_limit_price_by_pid.remove(&filled_pid);
+                    state.maker_only_pids.remove(&filled_pid);
                     state.realized_cash_equity -= commit.fees_paid_usdc;
                     state.total_fees_usdc += commit.fees_paid_usdc;
                     state.ioc_escalations += 1;
+                    ioc_notional_opt = Some(commit.committed_notional_usdc);
+                }
+                if let Some(ioc_notional) = ioc_notional_opt {
+                    record_fill_microstructure(state, asset, ioc_notional, Some(walk_bps));
                 }
             }
         }
@@ -1372,8 +2258,16 @@ pub fn execute_rebalance_actions_with_duration(
             .collect();
 
         let mut active_chop_net_notional = compute_active_chop_net_notional(state, lev_mult);
+        let mut active_carry_net_notional = compute_active_carry_net_notional(state, lev_mult);
         let is_chop_hedge_for_net = |sig: &SleeveSignalInput, net_notional: f64| -> bool {
-            if sig.event_trigger.as_deref() != Some(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR) {
+            if sig.event_trigger.as_deref() != Some(TRIGGER_CHOP_CARRY_RV_PAIR) {
+                return false;
+            }
+            let sig_dir = if sig.target_weight >= 0.0 { 1.0 } else { -1.0 };
+            net_notional * sig_dir <= -0.5 * risk_engine.limits.min_order_notional_usdc
+        };
+        let is_carry_hedge_for_net = |sig: &SleeveSignalInput, net_notional: f64| -> bool {
+            if sig.event_trigger.as_deref() != Some(TRIGGER_CARRY_PAIR) {
                 return false;
             }
             let sig_dir = if sig.target_weight >= 0.0 { 1.0 } else { -1.0 };
@@ -1382,6 +2276,7 @@ pub fn execute_rebalance_actions_with_duration(
         let cand_prio = |s: &SleeveSignalInput| -> i32 {
             ((s.rebalance_action == ACTION_FLIP && flipped_assets.contains(&s.asset_id)) as i32) * 2
                 + ((is_chop_hedge_for_net(s, active_chop_net_notional) as i32) * 2)
+                + ((is_carry_hedge_for_net(s, active_carry_net_notional) as i32) * 2)
                 + ((s.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")) as i32)
         };
         candidates.sort_by(|a, b| {
@@ -1391,6 +2286,35 @@ pub fn execute_rebalance_actions_with_duration(
                 .then_with(|| b.day_volume_usdc.total_cmp(&a.day_volume_usdc))
                 .then_with(|| a.asset_id.cmp(&b.asset_id))
         });
+
+        // Precompute empirical 30d covariance matrix once across active + candidate assets when multi-bar return history exists
+        let mut cov_asset_ids: Vec<i64> = state
+            .active_positions
+            .keys()
+            .copied()
+            .chain(candidates.iter().map(|c| c.asset_id))
+            .collect();
+        cov_asset_ids.sort_unstable();
+        cov_asset_ids.dedup();
+        let has_empirical_cov = cov_asset_ids.iter().any(|aid| {
+            point_bars
+                .get(aid)
+                .is_some_and(|b| b.windows(2).any(|w| w[1].timestamp_ms > w[0].timestamp_ms))
+        });
+        let cov_matrix: Vec<Vec<f64>> = if has_empirical_cov && !cov_asset_ids.is_empty() {
+            compute_covariance_matrix_30d(
+                point_bars,
+                &cov_asset_ids,
+                risk_engine.limits.portfolio_risk_correlation,
+            )
+        } else {
+            Vec::new()
+        };
+        let cov_idx_by_asset: HashMap<i64, usize> = cov_asset_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &aid)| (aid, i))
+            .collect();
 
         let eff_lev_cap = lev_mult.min(risk_engine.limits.max_gross_leverage_x);
         let max_per_pos_weight = if config.enforce_slot_spread_weight_cap {
@@ -1408,9 +2332,21 @@ pub fn execute_rebalance_actions_with_duration(
             };
             let is_flipped_entry =
                 sig.rebalance_action == ACTION_FLIP && flipped_assets.contains(&sig.asset_id);
-            let is_chop_sig =
-                sig.event_trigger.as_deref() == Some(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR);
+            let is_chop_sig = sig.event_trigger.as_deref() == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
+            let is_carry_sig = sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR);
             let is_chop_hedge_leg = is_chop_hedge_for_net(sig, active_chop_net_notional);
+            let is_carry_hedge_leg = is_carry_hedge_for_net(sig, active_carry_net_notional);
+            let is_increase = sig.rebalance_action == ACTION_INCREASE;
+
+            if let Some(weak_sleeve) = frozen_weakest_sleeve {
+                if !is_flipped_entry
+                    && !is_chop_hedge_leg
+                    && !is_carry_hedge_leg
+                    && signal_dominant_sleeve(sig) == weak_sleeve
+                {
+                    continue;
+                }
+            }
 
             if !is_flipped_entry
                 && state
@@ -1421,9 +2357,14 @@ pub fn execute_rebalance_actions_with_duration(
                 continue;
             }
 
-            if state.active_positions.len() + state.pending_increases.len()
-                >= config.max_open_positions.max(1)
-            {
+            let active_slots = state.active_positions.len() + state.pending_increases.len();
+            let max_slots = config.max_open_positions.max(1);
+            if is_carry_sig && !is_carry_hedge_leg && !is_increase {
+                if active_slots + 2 > max_slots {
+                    state.max_positions_blocks += 1;
+                    continue;
+                }
+            } else if active_slots >= max_slots {
                 state.max_positions_blocks += 1;
                 continue;
             }
@@ -1436,7 +2377,11 @@ pub fn execute_rebalance_actions_with_duration(
             // Leak L2: Track intra-bar entry cursor within [bar_open_ts_ms, bar_close_ts_ms].
             // When bar_duration_ms < interval_ms (e.g. 1m bars with 150s cooldown), consecutive
             // bars remain blocked; when bar_duration_ms >= interval_ms (e.g. 4h), spaced entries fit.
-            let sim_entry_ts = if is_flipped_entry || is_chop_hedge_leg || interval_ms <= 0 {
+            let sim_entry_ts = if is_flipped_entry
+                || is_chop_hedge_leg
+                || is_carry_hedge_leg
+                || interval_ms <= 0
+            {
                 state
                     .last_entry_ts_ms
                     .map(|last| last.max(bar_open_ts_ms))
@@ -1453,13 +2398,29 @@ pub fn execute_rebalance_actions_with_duration(
                 candidate_ts
             };
 
-            let capped_target_weight = sig
+            let raw_capped_weight = sig
                 .target_weight
                 .clamp(-max_per_pos_weight, max_per_pos_weight);
+            let capped_target_weight =
+                if dd_gross_mult < 1.0 && !is_chop_hedge_leg && !is_carry_hedge_leg {
+                    raw_capped_weight * dd_gross_mult
+                } else {
+                    raw_capped_weight
+                };
             let cur_vec = state.active_positions_snapshot();
             let cur_ledger = risk_engine.evaluate_ledger(state.realized_cash_equity, &cur_vec);
             let (eff_risk, atr_opt) = if is_chop_sig {
                 (&chop_risk, None)
+            } else if is_carry_sig {
+                let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
+                let atr = resolve_bar_atr(
+                    bars,
+                    asset.mark_price,
+                    carry_risk.limits.protective_stop_default_pct,
+                    config,
+                    eff_bar_duration_ms,
+                );
+                (&carry_risk, Some(atr))
             } else {
                 let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
                 let atr = resolve_bar_atr(
@@ -1472,7 +2433,6 @@ pub fn execute_rebalance_actions_with_duration(
                 (risk_engine, Some(atr))
             };
 
-            let is_increase = sig.rebalance_action == ACTION_INCREASE;
             let (effective_current_w, existing_side_opt) = if is_increase {
                 let Some(pos) = state.active_positions.get(&sig.asset_id) else {
                     continue;
@@ -1495,7 +2455,7 @@ pub fn execute_rebalance_actions_with_duration(
                 (0.0, None)
             };
 
-            let plan = eff_risk.size_working_order_from_weights(
+            let mut plan = eff_risk.size_working_order_from_weights(
                 asset,
                 capped_target_weight,
                 effective_current_w,
@@ -1514,11 +2474,123 @@ pub fn execute_rebalance_actions_with_duration(
                 }
             }
 
+            // Hold-cost vs gross-edge gate (`v2.2`) on fresh directional S1/S2 entries
+            if config.enable_funding_hold_cost_gate
+                && !is_chop_sig
+                && !is_carry_sig
+                && !is_flipped_entry
+                && !is_increase
+                && sig.event_trigger.as_deref() != Some("CAPITULATION_FLUSH")
+                && !passes_funding_hold_cost_gate(
+                    plan.side,
+                    asset.funding_rate_hourly,
+                    plan.stop_distance_pct,
+                    plan.tp_distance_pct,
+                    config.expected_directional_hold_hours,
+                )
+            {
+                state.funding_hold_cost_blocks += 1;
+                continue;
+            }
+
+            // Empirical 30d covariance portfolio sigma ceiling (`v2.2`)
+            if !is_chop_sig && !is_carry_sig && has_empirical_cov && !cov_matrix.is_empty() {
+                let mut base_exposures = vec![0.0_f64; cov_asset_ids.len()];
+                for pos in state
+                    .active_positions
+                    .values()
+                    .chain(state.pending_increases.values())
+                {
+                    if let (Some(&idx), Ok(p_side)) = (
+                        cov_idx_by_asset.get(&pos.asset_id),
+                        OrderSide::parse(&pos.side),
+                    ) {
+                        let p_notional = pos
+                            .committed_notional_usdc
+                            .max(pos.entry_price * pos.filled_quantity)
+                            .max(pos.reserved_margin_usdc * lev_mult);
+                        if p_notional.is_finite() && p_notional > 0.0 {
+                            base_exposures[idx] += p_notional * p_side.sign();
+                        }
+                    }
+                }
+                if let Some(&cand_idx) = cov_idx_by_asset.get(&asset.id) {
+                    let cur_sigma = risk_engine.compute_portfolio_sigma(
+                        cur_ledger.total_equity_usdc,
+                        &base_exposures,
+                        &cov_matrix,
+                    );
+                    let mut cand_exposures = base_exposures.clone();
+                    cand_exposures[cand_idx] += plan.target_notional_usdc * plan.side.sign();
+                    let new_sigma = risk_engine.compute_portfolio_sigma(
+                        cur_ledger.total_equity_usdc,
+                        &cand_exposures,
+                        &cov_matrix,
+                    );
+                    if new_sigma > cur_sigma + 1e-9
+                        && risk_engine
+                            .check_portfolio_covariance_sigma(
+                                cur_ledger.total_equity_usdc,
+                                &cand_exposures,
+                                &cov_matrix,
+                            )
+                            .is_err()
+                    {
+                        let max_sigma = risk_engine.limits.max_portfolio_sigma_pct.max(0.05);
+                        let alpha = if cur_sigma >= max_sigma - 1e-9 {
+                            0.0
+                        } else if cur_sigma <= 1e-12 {
+                            risk_engine.covariance_scale_factor(new_sigma)
+                        } else {
+                            ((max_sigma - cur_sigma) / (new_sigma - cur_sigma)).clamp(0.0, 1.0)
+                        };
+                        if alpha <= 1e-6 {
+                            state.covariance_heat_blocks += 1;
+                            continue;
+                        }
+                        let scaled_target_w = effective_current_w
+                            + (capped_target_weight - effective_current_w) * alpha;
+                        let resized = eff_risk.size_working_order_from_weights(
+                            asset,
+                            scaled_target_w,
+                            effective_current_w,
+                            sig.w_s1_carry_mom,
+                            sig.w_s2_trend_breakout,
+                            sig.w_s3_event_reversion,
+                            &cur_ledger,
+                            atr_opt,
+                        );
+                        if !resized.approved {
+                            state.covariance_heat_blocks += 1;
+                            continue;
+                        }
+                        let mut verify_exposures = base_exposures;
+                        verify_exposures[cand_idx] +=
+                            resized.target_notional_usdc * resized.side.sign();
+                        if risk_engine
+                            .check_portfolio_covariance_sigma(
+                                cur_ledger.total_equity_usdc,
+                                &verify_exposures,
+                                &cov_matrix,
+                            )
+                            .is_err()
+                        {
+                            state.covariance_heat_blocks += 1;
+                            continue;
+                        }
+                        plan = resized;
+                    }
+                }
+            }
+
             // Lever N6: Defer adverse-funding non-flip/non-hedge entries right before UTC hourly settlement.
-            if config.funding_entry_timing_enabled && !is_flipped_entry && !is_chop_hedge_leg {
+            if config.funding_entry_timing_enabled
+                && !is_flipped_entry
+                && !is_chop_hedge_leg
+                && !is_carry_hedge_leg
+            {
                 let adverse_funding = plan.side.sign() * asset.funding_rate_hourly;
                 let defer_window_ms = config.funding_entry_defer_window_sec.clamp(0, 3_600) * 1000;
-                let ms_to_hour = 3_600_000 - bar_close_ts_ms.rem_euclid(3_600_000);
                 if adverse_funding >= config.funding_entry_defer_min_rate_hourly
                     && ms_to_hour <= defer_window_ms
                 {
@@ -1538,8 +2610,12 @@ pub fn execute_rebalance_actions_with_duration(
             if is_chop_sig {
                 state.chop_position_pids.insert(pid);
             }
+            if is_carry_sig {
+                state.carry_position_pids.insert(pid);
+            }
             let is_high_urgency = is_flipped_entry
                 || is_chop_hedge_leg
+                || is_carry_hedge_leg
                 || matches!(
                     sig.event_trigger.as_deref(),
                     Some("CAPITULATION_FLUSH" | "LIVE_BREAKOUT_SURGE")
@@ -1575,6 +2651,9 @@ pub fn execute_rebalance_actions_with_duration(
             }
             if is_chop_sig {
                 active_chop_net_notional = compute_active_chop_net_notional(state, lev_mult);
+            }
+            if is_carry_sig {
+                active_carry_net_notional = compute_active_carry_net_notional(state, lev_mult);
             }
         }
     }
@@ -1695,18 +2774,23 @@ pub fn record_bar_snapshot(
     });
 }
 
-/// Attributes remaining end-of-run `OPEN` positions' net unrealized PnL across S1/S2/S3.
+/// Attributes remaining end-of-run `OPEN` positions' net unrealized PnL across S1/S2/S3/S4.
 pub fn finalize_open_attribution(state: &mut SimulationState) -> Result<()> {
     let mut attributions = Vec::new();
     for pos in state.active_positions.values() {
         if PositionStatus::parse(&pos.status) == PositionStatus::Open {
             let side = OrderSide::parse(&pos.side)?;
+            let is_carry = state.carry_position_pids.contains(&pos.id);
             let open_net_pnl = round_dp(
                 pos.unrealized_pnl_usdc - pos.fees_paid_usdc + pos.funding_accrued_usdc,
                 4,
             );
             attributions.push((
+                is_carry,
                 open_net_pnl,
+                pos.unrealized_pnl_usdc,
+                pos.fees_paid_usdc,
+                pos.funding_accrued_usdc,
                 side,
                 pos.s1_weight_contrib,
                 pos.s2_weight_contrib,
@@ -1714,16 +2798,19 @@ pub fn finalize_open_attribution(state: &mut SimulationState) -> Result<()> {
             ));
         }
     }
-    for (open_net_pnl, side, w1, w2, w3) in attributions {
-        attribute_pnl_to_sleeves(
+    for (is_carry, open_net_pnl, gross, fees, funding, side, w1, w2, w3) in attributions {
+        record_sleeve_attribution(
+            state,
+            is_carry,
             open_net_pnl,
+            gross,
+            fees,
+            funding,
             side,
             w1,
             w2,
             w3,
-            &mut state.s1_attribution_usdc,
-            &mut state.s2_attribution_usdc,
-            &mut state.s3_attribution_usdc,
+            false,
         );
     }
     Ok(())

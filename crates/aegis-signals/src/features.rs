@@ -20,29 +20,162 @@ use aegis_core::indicators::{
 };
 use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
-/// Causal EWMA of hourly funding over the available bar history (span ~24 bars).
-/// Falls back to the venue's spot rate when no finite bar funding is available.
-fn compute_funding_ewma(bars: &[OhlcvBar], spot: f64) -> f64 {
-    let mut ewma = spot;
-    let mut have = false;
+/// Absolute funding-rate magnitude below which a bar's `funding_rate` is treated as unpopulated.
+pub const FUNDING_POPULATED_EPS: f64 = 1e-12;
+
+/// Causal EWMA of hourly funding over the available bar history (span ~24 bars, `alpha = 2 / 25`).
+///
+/// Live candles are upserted with `funding_rate = 0.0` until the funding backfill populates them,
+/// so a bar whose `|funding_rate| <= 1e-12` is treated as unpopulated:
+/// - When NO bar carries a finite non-zero funding print, returns `spot` (or `0.0` if `spot` is
+///   non-finite) so unpopulated live candles never collapse the EWMA to zero.
+/// - Otherwise the EWMA seeds on the first non-zero print (skipping leading `0.0` bars) and
+///   steps causally across subsequent populated bars.
+pub fn compute_funding_ewma(bars: &[OhlcvBar], spot: f64) -> f64 {
+    let spot_safe = if spot.is_finite() { spot } else { 0.0 };
     let alpha = 2.0 / 25.0;
+    let mut ewma = spot_safe;
+    let mut have = false;
     for b in bars {
-        if !b.funding_rate.is_finite() {
+        let fr = b.funding_rate;
+        if !fr.is_finite() || fr.abs() <= FUNDING_POPULATED_EPS {
             continue;
         }
         if !have {
-            ewma = b.funding_rate;
+            ewma = fr;
             have = true;
         } else {
-            ewma += alpha * (b.funding_rate - ewma);
+            ewma += alpha * (fr - ewma);
         }
     }
-    if ewma.is_finite() {
+    if have && ewma.is_finite() {
         ewma
     } else {
-        spot
+        spot_safe
+    }
+}
+
+/// Blends spot and EWMA funding into the expected hourly funding rate (`0.25 * spot + 0.75 * ewma`).
+#[inline]
+pub fn compute_funding_expected_hourly(spot: f64, ewma: f64) -> f64 {
+    let spot_safe = if spot.is_finite() { spot } else { 0.0 };
+    let ewma_safe = if ewma.is_finite() { ewma } else { spot_safe };
+    0.25 * spot_safe + 0.75 * ewma_safe
+}
+
+/// Maximum retained open-interest history window (24 hours).
+pub const OI_HISTORY_MAX_AGE_MS: i64 = 24 * 3_600_000;
+/// Minimum spacing between retained OI samples (60 seconds) to bound memory under 3s ticks.
+pub const OI_HISTORY_MIN_SPACING_MS: i64 = 60_000;
+/// Standard 1h OI change lookback.
+pub const OI_CHANGE_LOOKBACK_1H_MS: i64 = 3_600_000;
+
+/// Shared OI change computation: compares `latest` against the newest sample at or before
+/// `latest_ts - lookback_ms` (iterated newest-first), rejecting references older than `2 * lookback_ms`.
+fn oi_change_from_rev_iter<'a, I>(
+    latest: (i64, f64),
+    rev_samples: I,
+    lookback_ms: i64,
+) -> Option<f64>
+where
+    I: Iterator<Item = &'a (i64, f64)>,
+{
+    let (now_ts, now_oi) = latest;
+    if lookback_ms <= 0 || now_ts <= 0 || !now_oi.is_finite() || now_oi <= 0.0 {
+        return None;
+    }
+    let cutoff = now_ts.saturating_sub(lookback_ms);
+    let max_age = lookback_ms.saturating_mul(2);
+    for &(ts, oi) in rev_samples {
+        if ts > cutoff {
+            continue;
+        }
+        if now_ts.saturating_sub(ts) > max_age || !oi.is_finite() || oi <= 0.0 {
+            return None;
+        }
+        let chg = (now_oi - oi) / oi;
+        return chg.is_finite().then_some(chg);
+    }
+    None
+}
+
+/// Computes the fractional 1h OI change `(oi_now - oi_1h_ago) / oi_1h_ago` from a chronologically
+/// ordered `(ts_ms, oi_usdc)` series, using its final element as "now".
+/// Returns `None` when less than 1h of history exists or the reference sample is stale (`> 2h`).
+pub fn compute_oi_change_1h_pct(samples: &[(i64, f64)]) -> Option<f64> {
+    let latest = *samples.last()?;
+    oi_change_from_rev_iter(latest, samples.iter().rev(), OI_CHANGE_LOOKBACK_1H_MS)
+}
+
+/// Per-asset rolling open-interest ring buffer of `(ts_ms, oi_usdc)` samples covering up to 24h.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AssetOiHistory {
+    samples: VecDeque<(i64, f64)>,
+    latest: Option<(i64, f64)>,
+}
+
+impl AssetOiHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records an OI observation. Non-finite / non-positive values and out-of-order timestamps are
+    /// ignored; samples closer than [`OI_HISTORY_MIN_SPACING_MS`] only refresh the latest reading.
+    pub fn push(&mut self, ts_ms: i64, oi_usdc: f64) {
+        if ts_ms <= 0 || !oi_usdc.is_finite() || oi_usdc <= 0.0 {
+            return;
+        }
+        if let Some((latest_ts, _)) = self.latest {
+            if ts_ms < latest_ts {
+                return;
+            }
+        }
+        self.latest = Some((ts_ms, oi_usdc));
+        let append = match self.samples.back() {
+            None => true,
+            Some(&(back_ts, _)) => ts_ms.saturating_sub(back_ts) >= OI_HISTORY_MIN_SPACING_MS,
+        };
+        if append {
+            self.samples.push_back((ts_ms, oi_usdc));
+        }
+        while let Some(&(front_ts, _)) = self.samples.front() {
+            if ts_ms.saturating_sub(front_ts) > OI_HISTORY_MAX_AGE_MS {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty() && self.latest.is_none()
+    }
+
+    /// Most recent `(ts_ms, oi_usdc)` observation.
+    pub fn latest(&self) -> Option<(i64, f64)> {
+        self.latest
+    }
+
+    /// Oldest retained `(ts_ms, oi_usdc)` sample.
+    pub fn oldest(&self) -> Option<(i64, f64)> {
+        self.samples.front().copied()
+    }
+
+    /// Fractional OI change against the newest sample at least `lookback_ms` older than the latest reading.
+    pub fn oi_change_fraction(&self, lookback_ms: i64) -> Option<f64> {
+        let latest = self.latest?;
+        oi_change_from_rev_iter(latest, self.samples.iter().rev(), lookback_ms)
+    }
+
+    /// Fractional 1h OI change (`-0.10` = OI fell 10% over the past hour).
+    pub fn oi_change_1h_pct(&self) -> Option<f64> {
+        self.oi_change_fraction(OI_CHANGE_LOOKBACK_1H_MS)
     }
 }
 
@@ -423,6 +556,32 @@ pub struct BarCloseCache {
     pub in_rotational_chop: bool,
     #[serde(default)]
     pub regime_confirm: RegimeConfirmState,
+    /// Rolling per-asset open-interest history (in-memory only; rebuilt after restart).
+    #[serde(skip)]
+    pub(crate) oi_history: HashMap<i64, AssetOiHistory>,
+    /// In-memory Sleeve 4 carry leg state (entry spread, adverse-spread clock) keyed by asset id.
+    #[serde(default)]
+    pub carry_pair_state: HashMap<i64, CarryLegState>,
+}
+
+/// Per-leg Sleeve 4 carry state tracked across cycles so held legs can be recognised and exited
+/// on spread compression or a sustained funding flip even when the caller supplies only weights.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarryLegState {
+    /// `+1.0` for a long carry leg, `-1.0` for a short carry leg.
+    pub side: f64,
+    /// Opposite leg asset id when hedged (`0` when unknown or unhedged).
+    pub partner_asset_id: i64,
+    /// Net hourly spread (bps) observed when the leg was first emitted.
+    pub entry_spread_bps: f64,
+    /// Most recent net hourly spread (bps).
+    pub last_spread_bps: f64,
+    /// Accumulated hours during which the spread has been non-positive (funding flip clock).
+    pub flip_hours: f64,
+    /// Epoch ms of the cycle that first emitted this leg.
+    pub first_seen_ms: i64,
+    /// Epoch ms of the most recent state update.
+    pub last_update_ms: i64,
 }
 
 impl BarCloseCache {
@@ -437,6 +596,28 @@ impl BarCloseCache {
         self.exit_confirm_by_asset.clear();
         self.in_rotational_chop = false;
         self.regime_confirm = RegimeConfirmState::default();
+        self.oi_history.clear();
+        self.carry_pair_state.clear();
+    }
+
+    /// Records an open-interest observation for `asset_id` into its rolling 24h history.
+    pub fn record_open_interest(&mut self, asset_id: i64, ts_ms: i64, oi_usdc: f64) {
+        self.oi_history
+            .entry(asset_id)
+            .or_default()
+            .push(ts_ms, oi_usdc);
+    }
+
+    /// Returns the rolling OI history for `asset_id`, if any observation has been recorded.
+    pub fn oi_history(&self, asset_id: i64) -> Option<&AssetOiHistory> {
+        self.oi_history.get(&asset_id)
+    }
+
+    /// Fractional 1h OI change for `asset_id` (`None` until at least 1h of history exists).
+    pub fn oi_change_1h_pct(&self, asset_id: i64) -> Option<f64> {
+        self.oi_history
+            .get(&asset_id)
+            .and_then(AssetOiHistory::oi_change_1h_pct)
     }
 
     pub fn len(&self) -> usize {
@@ -794,6 +975,10 @@ pub struct PrecomputedAssetFeatures {
     pub er_12h: Option<f64>,
     pub er_24h: Option<f64>,
     pub funding_ewma_hourly: f64,
+    /// Expected hourly funding `0.25 * spot + 0.75 * funding_ewma_hourly`.
+    pub funding_expected_hourly: f64,
+    /// Trailing 1h fractional open-interest change (`None` until 1h of OI history exists).
+    pub oi_change_1h_pct: Option<f64>,
 }
 
 /// Alias matching the v2 Mainnet-Hardened live per-asset feature bundle naming.
@@ -999,6 +1184,16 @@ impl CycleFeatureCache {
             }
 
             let funding_ewma_hourly = compute_funding_ewma(bars, asset.funding_rate_hourly);
+            let funding_expected_hourly =
+                compute_funding_expected_hourly(asset.funding_rate_hourly, funding_ewma_hourly);
+            if asset.updated_at_ms > 0 {
+                bar_cache.record_open_interest(
+                    asset.id,
+                    asset.updated_at_ms,
+                    asset.open_interest_usdc,
+                );
+            }
+            let oi_change_1h_pct = bar_cache.oi_change_1h_pct(asset.id);
 
             per_asset.insert(
                 asset.id,
@@ -1037,6 +1232,8 @@ impl CycleFeatureCache {
                     er_12h,
                     er_24h,
                     funding_ewma_hourly,
+                    funding_expected_hourly,
+                    oi_change_1h_pct,
                 },
             );
         }
@@ -1257,5 +1454,153 @@ mod tests {
         let roundtrip: BarCloseCache =
             serde_json::from_str(&serde_json::to_string(&cache2).unwrap()).unwrap();
         assert!(roundtrip.in_rotational_chop);
+    }
+
+    fn with_funding(mut bars: Vec<OhlcvBar>, funding: &[f64]) -> Vec<OhlcvBar> {
+        for (b, &f) in bars.iter_mut().zip(funding.iter()) {
+            b.funding_rate = f;
+        }
+        bars
+    }
+
+    #[test]
+    fn test_v22_funding_ewma_unpopulated_live_candles_fall_back_to_spot() {
+        let closes = [100.0; 6];
+        // 1. All unpopulated 0.0 candles -> spot (never collapses to 0.0)
+        let zeros = mk_series(1, "1h", 3_600_000, &closes);
+        assert!((compute_funding_ewma(&zeros, 0.00004) - 0.00004).abs() < 1e-15);
+        // Non-finite spot with no populated bars -> 0.0
+        assert_eq!(compute_funding_ewma(&zeros, f64::NAN), 0.0);
+        // Empty bar history -> spot
+        assert!((compute_funding_ewma(&[], -0.00002) - (-0.00002)).abs() < 1e-15);
+
+        // 2. Leading 0.0 bars skipped: seed on first non-zero print then step causally
+        let bars = with_funding(
+            mk_series(1, "1h", 3_600_000, &closes),
+            &[0.0, 0.0, 0.00010, 0.00020, f64::NAN, 0.00020],
+        );
+        let alpha = 2.0 / 25.0;
+        let mut expected = 0.00010;
+        expected += alpha * (0.00020 - expected);
+        expected += alpha * (0.00020 - expected);
+        assert!((compute_funding_ewma(&bars, 0.0) - expected).abs() < 1e-15);
+
+        // 3. Trailing unpopulated live candle does not drag the EWMA toward 0.0
+        let trailing = with_funding(
+            mk_series(1, "1h", 3_600_000, &closes),
+            &[0.00010, 0.00010, 0.00010, 0.00010, 0.00010, 0.0],
+        );
+        assert!((compute_funding_ewma(&trailing, 0.0) - 0.00010).abs() < 1e-15);
+
+        // 4. Expected funding blend = 0.25 * spot + 0.75 * ewma
+        assert!(
+            (compute_funding_expected_hourly(0.00020, 0.00004) - (0.25 * 0.00020 + 0.75 * 0.00004))
+                .abs()
+                < 1e-15
+        );
+        assert!((compute_funding_expected_hourly(f64::NAN, 0.0001) - 0.000075).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_v22_asset_oi_history_ring_buffer_and_1h_change() {
+        let t0 = 1_700_000_000_000_i64;
+        let mut h = AssetOiHistory::new();
+        assert!(h.is_empty());
+        assert_eq!(h.oi_change_1h_pct(), None);
+
+        // Invalid inputs ignored
+        h.push(t0, f64::NAN);
+        h.push(t0, -5.0);
+        h.push(0, 1_000.0);
+        assert!(h.is_empty());
+
+        // 3s ticks within 60s spacing only refresh latest (bounded memory)
+        h.push(t0, 10_000_000.0);
+        h.push(t0 + 3_000, 10_100_000.0);
+        h.push(t0 + 6_000, 10_200_000.0);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.latest(), Some((t0 + 6_000, 10_200_000.0)));
+        // Out-of-order sample ignored
+        h.push(t0 + 1_000, 1.0);
+        assert_eq!(h.latest(), Some((t0 + 6_000, 10_200_000.0)));
+
+        // < 1h of history -> None
+        h.push(t0 + 30 * 60_000, 9_500_000.0);
+        assert_eq!(h.oi_change_1h_pct(), None);
+
+        // Exactly 1h after first sample -> compares against t0 sample (10.0M)
+        h.push(t0 + 3_600_000, 8_500_000.0);
+        let chg = h.oi_change_1h_pct().unwrap();
+        assert!((chg - (8_500_000.0 - 10_000_000.0) / 10_000_000.0).abs() < 1e-12);
+
+        // 24h eviction keeps the window bounded
+        for i in 0..30_i64 {
+            h.push(t0 + 3_600_000 + i * 3_600_000, 9_000_000.0 + i as f64);
+        }
+        let (oldest_ts, _) = h.oldest().unwrap();
+        let (latest_ts, _) = h.latest().unwrap();
+        assert!(latest_ts - oldest_ts <= OI_HISTORY_MAX_AGE_MS);
+
+        // Stale reference (> 2h gap) -> None
+        let mut gap = AssetOiHistory::new();
+        gap.push(t0, 10_000_000.0);
+        gap.push(t0 + 5 * 3_600_000, 9_000_000.0);
+        assert_eq!(gap.oi_change_1h_pct(), None);
+
+        // Slice helper parity
+        let series = vec![
+            (t0, 20_000_000.0),
+            (t0 + 1_800_000, 19_000_000.0),
+            (t0 + 3_600_000, 16_000_000.0),
+        ];
+        assert!((compute_oi_change_1h_pct(&series).unwrap() - (-0.20)).abs() < 1e-12);
+        assert_eq!(compute_oi_change_1h_pct(&series[..2]), None);
+        assert_eq!(compute_oi_change_1h_pct(&[]), None);
+    }
+
+    #[test]
+    fn test_v22_cycle_features_expose_expected_funding_and_oi_change() {
+        let closes: Vec<f64> = (0..12).map(|i| 100.0 + i as f64 * 0.1).collect();
+        let bars = with_funding(mk_series(7, "1h", 3_600_000, &closes), &[0.0; 12]);
+        let mut map = HashMap::new();
+        map.insert(7, bars);
+
+        let mut a = mk_asset(7, "OIX", 101.1, 20_000_000.0, 20.0);
+        a.funding_rate_hourly = 0.00008;
+        let t0 = 1_700_000_000_000_i64;
+        a.updated_at_ms = t0;
+        let mut cache = BarCloseCache::new();
+        let f0 = CycleFeatureCache::build(std::slice::from_ref(&a), &map, &mut cache);
+        let feat0 = &f0.per_asset[&7];
+        // Unpopulated bars -> EWMA falls back to spot; expected = spot
+        assert!((feat0.funding_ewma_hourly - 0.00008).abs() < 1e-15);
+        assert!((feat0.funding_expected_hourly - 0.00008).abs() < 1e-15);
+        assert_eq!(feat0.oi_change_1h_pct, None);
+
+        // One hour later OI dropped 15% -> oi_change_1h_pct = -0.15
+        a.updated_at_ms = t0 + 3_600_000;
+        a.open_interest_usdc = 17_000_000.0;
+        let f1 = CycleFeatureCache::build(std::slice::from_ref(&a), &map, &mut cache);
+        let chg = f1.per_asset[&7].oi_change_1h_pct.unwrap();
+        assert!((chg - (-0.15)).abs() < 1e-12);
+        assert!((cache.oi_change_1h_pct(7).unwrap() - (-0.15)).abs() < 1e-12);
+        assert_eq!(cache.oi_history(7).map(AssetOiHistory::len), Some(2));
+
+        // OI history is in-memory only; carry state persists through serde; clear() resets both
+        cache.carry_pair_state.insert(
+            7,
+            CarryLegState {
+                side: 1.0,
+                entry_spread_bps: 2.0,
+                ..Default::default()
+            },
+        );
+        let rt: BarCloseCache =
+            serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap();
+        assert!(rt.oi_history(7).is_none());
+        assert_eq!(rt.carry_pair_state.get(&7).map(|s| s.side), Some(1.0));
+        cache.clear();
+        assert!(cache.oi_history(7).is_none());
+        assert!(cache.carry_pair_state.is_empty());
     }
 }

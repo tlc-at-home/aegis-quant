@@ -6,7 +6,8 @@
 use crate::allocator::ShortBottomGuardMode;
 use crate::breadth::{MarketRegime, RegimeGateState};
 use crate::features::{
-    compute_market_beta_from_map, fallback_annualized_vol, fallback_beta, CycleFeatureCache,
+    compute_funding_ewma, compute_funding_expected_hourly, compute_market_beta_from_map,
+    fallback_annualized_vol, fallback_beta, CycleFeatureCache,
 };
 use crate::liquidity::{default_passes_quality, evaluate_asset_liquidity_quality};
 use crate::trend_breakout::compute_rsi_and_range_position;
@@ -14,6 +15,52 @@ use aegis_core::indicators::{compute_annualized_vol_from_bars, infer_bar_hours, 
 use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Sleeve 1 scoring parameters (`s1_residual_momentum_enabled`, `s1_momentum_weight`, `s1_carry_weight`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct S1ScoringConfig {
+    /// Score momentum on BTC-residual returns `r_asset - beta.clamp(0, 3) * r_btc` when BTC bars exist.
+    pub residual_momentum_enabled: bool,
+    /// Composite weight on the (residual) momentum score.
+    pub momentum_weight: f64,
+    /// Composite weight on the orthogonal funding carry score.
+    pub carry_weight: f64,
+}
+
+impl Default for S1ScoringConfig {
+    fn default() -> Self {
+        Self {
+            residual_momentum_enabled: true,
+            momentum_weight: 0.55,
+            carry_weight: 0.45,
+        }
+    }
+}
+
+impl S1ScoringConfig {
+    /// Sanitized `(momentum_weight, carry_weight)` clamped to `[0.0, 1.0]` (defaults on non-finite input).
+    #[inline]
+    pub fn weights(&self) -> (f64, f64) {
+        let m = if self.momentum_weight.is_finite() {
+            self.momentum_weight.clamp(0.0, 1.0)
+        } else {
+            0.55
+        };
+        let c = if self.carry_weight.is_finite() {
+            self.carry_weight.clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
+        (m, c)
+    }
+
+    /// Combines momentum and carry scores with the configured explicit weights.
+    #[inline]
+    pub fn composite(&self, mom_score: f64, carry_score: f64) -> f64 {
+        let (m, c) = self.weights();
+        m * mom_score + c * carry_score
+    }
+}
 
 /// Computed Sleeve 1 metrics for a single Hyperliquid perpetual asset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,11 +119,71 @@ pub fn compute_s1_momentum_score(
         None,
         ShortBottomGuardMode::default(),
         false,
+        None,
+    )
+    .0
+}
+
+/// Computes BTC-residual multi-horizon momentum score in `[-1.0, +1.0]`, where each horizon's
+/// return is `r_asset - beta.clamp(0.0, 3.0) * r_btc` (timestamp-aligned on `btc_close_by_ts`).
+/// Falls back to raw momentum for BTC itself or when BTC closes are unavailable.
+pub fn compute_s1_residual_momentum_score(
+    bars: &[OhlcvBar],
+    asset: &ExchangeAsset,
+    annualized_vol: f64,
+    btc_close_by_ts: &HashMap<i64, f64>,
+    market_beta: f64,
+) -> f64 {
+    compute_s1_momentum_score_with_rsi(
+        bars,
+        asset,
+        annualized_vol,
+        None,
+        None,
+        ShortBottomGuardMode::default(),
+        false,
+        Some((btc_close_by_ts, market_beta)),
     )
     .0
 }
 
 #[inline]
+fn is_btc_asset(asset: &ExchangeAsset) -> bool {
+    asset.coin.eq_ignore_ascii_case("BTC") || asset.symbol.eq_ignore_ascii_case("BTC-USDC")
+}
+
+/// Subtracts the beta-scaled BTC log return between `ref_ts` and `last_ts` from `r_asset`.
+/// Returns `r_asset` unchanged when either BTC close is missing.
+#[inline]
+fn residualize_return(
+    r_asset: f64,
+    last_ts: i64,
+    ref_ts: i64,
+    residual: Option<(&HashMap<i64, f64>, f64)>,
+) -> f64 {
+    let Some((btc_map, beta)) = residual else {
+        return r_asset;
+    };
+    let b = if beta.is_finite() {
+        beta.clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
+    match (btc_map.get(&last_ts), btc_map.get(&ref_ts)) {
+        (Some(&c_last), Some(&c_ref)) if c_last > 0.0 && c_ref > 0.0 => {
+            let r_btc = (c_last / c_ref).ln();
+            if r_btc.is_finite() {
+                r_asset - b * r_btc
+            } else {
+                r_asset
+            }
+        }
+        _ => r_asset,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn compute_s1_momentum_score_with_rsi(
     bars: &[OhlcvBar],
     asset: &ExchangeAsset,
@@ -85,8 +192,10 @@ fn compute_s1_momentum_score_with_rsi(
     norm_mult_opt: Option<f64>,
     short_guard_mode: ShortBottomGuardMode,
     is_bear_contraction: bool,
+    residual: Option<(&HashMap<i64, f64>, f64)>,
 ) -> (f64, f64) {
     let vol_norm = annualized_vol.max(0.20);
+    let residual = residual.filter(|(map, _)| !map.is_empty() && !is_btc_asset(asset));
     if bars.len() >= 8 {
         let n = bars.len();
         let last_px = if asset.mark_price.is_finite() && asset.mark_price > 0.0 {
@@ -102,9 +211,25 @@ fn compute_s1_momentum_score_with_rsi(
         let mid_idx = n.saturating_sub(mid_lookback);
         let slow_idx = n.saturating_sub(slow_lookback);
 
-        let r_fast = (last_px / bars[fast_idx].close.max(1e-12)).ln();
-        let r_mid = (last_px / bars[mid_idx].close.max(1e-12)).ln();
-        let r_slow = (last_px / bars[slow_idx].close.max(1e-12)).ln();
+        let last_ts = bars[n - 1].timestamp_ms;
+        let r_fast = residualize_return(
+            (last_px / bars[fast_idx].close.max(1e-12)).ln(),
+            last_ts,
+            bars[fast_idx].timestamp_ms,
+            residual,
+        );
+        let r_mid = residualize_return(
+            (last_px / bars[mid_idx].close.max(1e-12)).ln(),
+            last_ts,
+            bars[mid_idx].timestamp_ms,
+            residual,
+        );
+        let r_slow = residualize_return(
+            (last_px / bars[slow_idx].close.max(1e-12)).ln(),
+            last_ts,
+            bars[slow_idx].timestamp_ms,
+            residual,
+        );
 
         let composite_ret = 0.45 * r_fast + 0.35 * r_mid + 0.20 * r_slow;
         let score = (composite_ret / (vol_norm * 0.18)).tanh().clamp(-1.0, 1.0);
@@ -147,17 +272,19 @@ pub fn compute_s1_carry_score(funding_rate_hourly: f64, mom_score: f64) -> f64 {
     compute_s1_carry_score_with_expected(funding_rate_hourly, mom_score)
 }
 
-/// Computes funding carry score from an expected (forecast) funding rate.
+/// Computes a pure (momentum-orthogonal) funding carry score from an expected (forecast)
+/// funding rate: `(-(expected_funding_hourly - 0.0000125) / 0.00015).tanh()`.
 ///
-/// The caller may blend the spot rate with a causal EWMA of realised funding so a
-/// multi-hour hold is not sized off a single noisy hourly print.
-pub fn compute_s1_carry_score_with_expected(expected_funding_hourly: f64, mom_score: f64) -> f64 {
+/// `_mom_score` is retained for signature compatibility only; v2.2 no longer blends momentum
+/// into carry (S1 combines the two explicitly via [`S1ScoringConfig`]).
+pub fn compute_s1_carry_score_with_expected(expected_funding_hourly: f64, _mom_score: f64) -> f64 {
+    if !expected_funding_hourly.is_finite() {
+        return 0.0;
+    }
     let baseline = 0.0000125;
     let excess_funding = expected_funding_hourly - baseline;
-    let carry_raw = (-excess_funding / 0.00015).tanh();
-    let blended =
-        (0.70 * carry_raw + 0.30 * mom_score * (1.0 - carry_raw.abs() * 0.5)).clamp(-1.0, 1.0);
-    round_dp(blended, 4)
+    let carry_raw = (-excess_funding / 0.00015).tanh().clamp(-1.0, 1.0);
+    round_dp(carry_raw, 4)
 }
 
 /// Evaluates Sleeve 1 using precomputed [`CycleFeatureCache`] and macro [`RegimeGateState`].
@@ -171,6 +298,8 @@ pub(crate) fn evaluate_sleeve_s1_with_features<B: AsRef<[OhlcvBar]>>(
     top_k: usize,
     short_guard_mode: ShortBottomGuardMode,
     range_bottom_vetoed: Option<&mut HashSet<i64>>,
+    scoring: &S1ScoringConfig,
+    expected_funding_override: Option<&HashMap<i64, f64>>,
 ) -> HashMap<i64, CarryMomentumMetrics> {
     evaluate_sleeve_s1_inner(
         assets,
@@ -182,6 +311,8 @@ pub(crate) fn evaluate_sleeve_s1_with_features<B: AsRef<[OhlcvBar]>>(
         top_k,
         short_guard_mode,
         range_bottom_vetoed,
+        scoring,
+        expected_funding_override,
     )
 }
 
@@ -192,6 +323,24 @@ pub fn evaluate_sleeve_s1<B: AsRef<[OhlcvBar]>>(
     btc_bars: &[OhlcvBar],
     s1_budget: f64,
 ) -> HashMap<i64, CarryMomentumMetrics> {
+    evaluate_sleeve_s1_with_config(
+        assets,
+        bars_by_asset,
+        btc_bars,
+        s1_budget,
+        &S1ScoringConfig::default(),
+    )
+}
+
+/// Evaluates Sleeve 1 standalone with explicit [`S1ScoringConfig`] (residual momentum toggle and
+/// explicit momentum / carry composite weights).
+pub fn evaluate_sleeve_s1_with_config<B: AsRef<[OhlcvBar]>>(
+    assets: &[ExchangeAsset],
+    bars_by_asset: &HashMap<i64, B>,
+    btc_bars: &[OhlcvBar],
+    s1_budget: f64,
+    scoring: &S1ScoringConfig,
+) -> HashMap<i64, CarryMomentumMetrics> {
     evaluate_sleeve_s1_inner(
         assets,
         bars_by_asset,
@@ -201,6 +350,8 @@ pub fn evaluate_sleeve_s1<B: AsRef<[OhlcvBar]>>(
         s1_budget,
         8,
         ShortBottomGuardMode::default(),
+        None,
+        scoring,
         None,
     )
 }
@@ -216,6 +367,8 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
     top_k: usize,
     short_guard_mode: ShortBottomGuardMode,
     mut range_bottom_vetoed: Option<&mut HashSet<i64>>,
+    scoring: &S1ScoringConfig,
+    expected_funding_override: Option<&HashMap<i64, f64>>,
 ) -> HashMap<i64, CarryMomentumMetrics> {
     struct RawS1Metric {
         asset_id: i64,
@@ -246,6 +399,10 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
     } else {
         None
     };
+    let btc_map_for_residual: Option<&HashMap<i64, f64>> = features_opt
+        .map(|f| &f.btc_close_by_ts)
+        .or(fallback_btc_map.as_ref())
+        .filter(|m| !m.is_empty());
 
     for asset in assets {
         let bars = bars_by_asset
@@ -272,6 +429,11 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
         let is_bear_contraction = regime_gate.regime == MarketRegime::BearContraction;
         let rsi_range_opt = feat_opt.map(|f| (f.rsi_14, f.range_pos, f.bouncing_from_low));
         let norm_mult_opt = feat_opt.map(|f| f.norm_mult);
+        let residual = if scoring.residual_momentum_enabled {
+            btc_map_for_residual.map(|m| (m, market_beta))
+        } else {
+            None
+        };
         let (s1_mom_score, raw_s1_mom_score) = compute_s1_momentum_score_with_rsi(
             bars,
             asset,
@@ -280,12 +442,20 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             norm_mult_opt,
             short_guard_mode,
             is_bear_contraction,
+            residual,
         );
-        let expected_funding = feat_opt
-            .map(|f| f.funding_ewma_hourly)
+        let blended_funding = expected_funding_override
+            .and_then(|m| m.get(&asset.id).copied())
             .filter(|v| v.is_finite())
-            .unwrap_or(asset.funding_rate_hourly);
-        let blended_funding = 0.25 * asset.funding_rate_hourly + 0.75 * expected_funding;
+            .or_else(|| {
+                feat_opt
+                    .map(|f| f.funding_expected_hourly)
+                    .filter(|v| v.is_finite())
+            })
+            .unwrap_or_else(|| {
+                let ewma = compute_funding_ewma(bars, asset.funding_rate_hourly);
+                compute_funding_expected_hourly(asset.funding_rate_hourly, ewma)
+            });
         let s1_carry_score = compute_s1_carry_score_with_expected(blended_funding, s1_mom_score);
 
         let last_px = feat_opt.map(|f| f.live_px).unwrap_or_else(|| {
@@ -308,7 +478,7 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
         } else {
             s1_carry_score
         };
-        let mut composite_alpha = 0.65 * s1_mom_score + 0.35 * eff_carry_score;
+        let mut composite_alpha = scoring.composite(s1_mom_score, eff_carry_score);
         if at_range_bottom && composite_alpha < 0.0 {
             composite_alpha = 0.0;
         }
@@ -329,7 +499,7 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             && inv_vol_score.abs() <= 1e-6
         {
             let raw_carry = compute_s1_carry_score_with_expected(blended_funding, raw_s1_mom_score);
-            let raw_composite = 0.65 * raw_s1_mom_score + 0.35 * raw_carry;
+            let raw_composite = scoring.composite(raw_s1_mom_score, raw_carry);
             if raw_composite.is_finite() && raw_composite <= -0.05 {
                 if let Some(ref mut vetoed) = range_bottom_vetoed {
                     vetoed.insert(asset.id);
@@ -985,5 +1155,152 @@ mod tests {
             (mom_4h - mom_1h).abs() < 0.02,
             "1h ({mom_1h}) and 4h ({mom_4h}) wall-clock S1 momentum must match"
         );
+    }
+
+    #[test]
+    fn test_v22_s1_carry_score_is_pure_and_orthogonal_to_momentum() {
+        let rate = 0.0001625; // excess = +0.00015 -> tanh(-1.0)
+        let expected = round_dp((-1.0_f64).tanh(), 4);
+        let with_neg_mom = compute_s1_carry_score_with_expected(rate, -1.0);
+        let with_zero_mom = compute_s1_carry_score_with_expected(rate, 0.0);
+        let with_pos_mom = compute_s1_carry_score_with_expected(rate, 1.0);
+        assert_eq!(with_neg_mom, expected);
+        assert_eq!(with_zero_mom, expected);
+        assert_eq!(with_pos_mom, expected);
+        // Baseline 0.0000125 -> 0.0; non-finite -> 0.0
+        assert_eq!(compute_s1_carry_score_with_expected(0.0000125, 0.9), 0.0);
+        assert_eq!(compute_s1_carry_score_with_expected(f64::NAN, 0.5), 0.0);
+    }
+
+    #[test]
+    fn test_v22_s1_btc_residual_momentum_and_explicit_weights() {
+        let base_ts = 1_700_000_000_000_i64;
+        let step = 14_400_000_i64;
+        let mut btc_bars = Vec::with_capacity(45);
+        let mut alt_beta_only = Vec::with_capacity(45);
+        let mut alt_alpha = Vec::with_capacity(45);
+        let mut btc_px = 50_000.0;
+        let mut p_beta = 100.0;
+        let mut p_alpha = 100.0;
+
+        for i in 0..45_i64 {
+            // Alternating +2% / -0.5% BTC returns so beta estimation has non-zero variance
+            let r_btc: f64 = if i % 2 == 0 { 0.02 } else { -0.005 };
+            let ob = btc_px;
+            btc_px *= r_btc.exp();
+            btc_bars.push(OhlcvBar {
+                id: i + 1,
+                asset_id: 1,
+                timeframe: "4h".to_string(),
+                timestamp_ms: base_ts + i * step,
+                open: ob,
+                high: ob.max(btc_px) * 1.002,
+                low: ob.min(btc_px) * 0.998,
+                close: btc_px,
+                volume: 50_000.0,
+                funding_rate: 0.0000125,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+
+            // Alt 1 moves purely as 1.5x BTC -> residual return = 0
+            let o1 = p_beta;
+            p_beta *= (1.5 * r_btc).exp();
+            alt_beta_only.push(OhlcvBar {
+                id: i + 1,
+                asset_id: 2,
+                timeframe: "4h".to_string(),
+                timestamp_ms: base_ts + i * step,
+                open: o1,
+                high: o1.max(p_beta) * 1.002,
+                low: o1.min(p_beta) * 0.998,
+                close: p_beta,
+                volume: 50_000.0,
+                funding_rate: 0.0000125,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+
+            // Alt 2 moves as 1.5x BTC + 0.006/bar idiosyncratic alpha -> strong positive residual
+            let o2 = p_alpha;
+            p_alpha *= (1.5 * r_btc + 0.006).exp();
+            alt_alpha.push(OhlcvBar {
+                id: i + 1,
+                asset_id: 3,
+                timeframe: "4h".to_string(),
+                timestamp_ms: base_ts + i * step,
+                open: o2,
+                high: o2.max(p_alpha) * 1.002,
+                low: o2.min(p_alpha) * 0.998,
+                close: p_alpha,
+                volume: 50_000.0,
+                funding_rate: 0.0000125,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+        }
+
+        let btc = test_asset(1, "BTC", btc_px, 0.0000125);
+        let a_beta = test_asset(2, "SOL", p_beta, 0.0000125);
+        let a_alpha = test_asset(3, "HYPE", p_alpha, 0.0000125);
+
+        let btc_map: HashMap<i64, f64> =
+            btc_bars.iter().map(|b| (b.timestamp_ms, b.close)).collect();
+
+        // Direct residual helper: pure 1.5x BTC mover has ~0 residual momentum; alpha mover > 0; BTC un-zeroed
+        let raw_sol = compute_s1_momentum_score(&alt_beta_only, &a_beta, 0.60);
+        let resid_sol =
+            compute_s1_residual_momentum_score(&alt_beta_only, &a_beta, 0.60, &btc_map, 1.5);
+        let resid_hype =
+            compute_s1_residual_momentum_score(&alt_alpha, &a_alpha, 0.60, &btc_map, 1.5);
+        let resid_btc = compute_s1_residual_momentum_score(&btc_bars, &btc, 0.40, &btc_map, 1.0);
+        assert!(
+            raw_sol > 0.3,
+            "raw SOL momentum should be strong: {raw_sol}"
+        );
+        assert!(
+            resid_sol.abs() < 0.02,
+            "pure 1.5x BTC mover must have ~0 residual momentum, got {resid_sol}"
+        );
+        assert!(
+            resid_hype > 0.35,
+            "outperforming alt must retain positive residual momentum, got {resid_hype}"
+        );
+        assert!(
+            resid_btc > 0.3,
+            "BTC itself must not self-cancel under residual momentum, got {resid_btc}"
+        );
+
+        // Toggle off restores raw momentum in evaluate_sleeve_s1_with_config
+        let mut bars_map = HashMap::new();
+        bars_map.insert(1, btc_bars.clone());
+        bars_map.insert(2, alt_beta_only);
+        bars_map.insert(3, alt_alpha);
+
+        let assets = vec![btc, a_beta, a_alpha];
+        let res_on = evaluate_sleeve_s1(&assets, &bars_map, &btc_bars, 0.40);
+        let res_off = evaluate_sleeve_s1_with_config(
+            &assets,
+            &bars_map,
+            &btc_bars,
+            0.40,
+            &S1ScoringConfig {
+                residual_momentum_enabled: false,
+                ..S1ScoringConfig::default()
+            },
+        );
+        assert!(res_on[&2].s1_mom_score.abs() < 0.05);
+        assert!(res_off[&2].s1_mom_score > 0.30);
+        assert!(res_on[&3].w_s1_carry_mom > res_on[&2].w_s1_carry_mom);
+
+        // Explicit weights (0.55 mom / 0.45 carry vs carry-only 0.0 / 1.0)
+        let default_cfg = S1ScoringConfig::default();
+        assert!((default_cfg.composite(0.4, -0.2) - (0.55 * 0.4 + 0.45 * -0.2)).abs() < 1e-12);
+        let carry_only = S1ScoringConfig {
+            residual_momentum_enabled: true,
+            momentum_weight: 0.0,
+            carry_weight: 1.0,
+        };
+        assert!((carry_only.composite(0.8, -0.5) - (-0.5)).abs() < 1e-12);
     }
 }

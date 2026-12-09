@@ -1,9 +1,132 @@
 //! Walk-Forward Backtest Performance Metrics & Tear Sheet Computation (`aegis-backtest::metrics`).
 
-use crate::config::{BacktestConfig, BacktestReport, ExitReasonSummary, RegimeAttribution};
+use crate::config::{
+    BacktestConfig, BacktestReport, ExitReasonSummary, RegimeAttribution,
+    SleeveAttributionBreakdown,
+};
 use crate::settlement::SimulationState;
 use aegis_core::{round_dp, PortfolioSnapshot, PositionRecord};
 use std::collections::BTreeMap;
+
+/// Standard survivorship bias disclaimer attached to backtest reports (`v2.2`).
+pub const SURVIVORSHIP_BIAS_WARNING: &str =
+    "Universe reflects current live contracts without delisted history; long-horizon returns may be biased upward.";
+
+/// Abramowitz & Stegun 7.1.26 rational approximation to `erf(x)` (max error < 1.5e-7).
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-ax * ax).exp();
+    sign * y
+}
+
+/// Standard normal cumulative distribution function `Phi(z)`.
+fn norm_cdf(z: f64) -> f64 {
+    if !z.is_finite() {
+        return if z.is_sign_positive() { 1.0 } else { 0.0 };
+    }
+    (0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))).clamp(0.0, 1.0)
+}
+
+/// Inverse standard normal CDF `Phi^-1(p)` via Peter John Acklam's rational approximation.
+fn norm_inv_cdf(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+    ];
+    let p_clamped = p.clamp(1e-15, 1.0 - 1e-15);
+    let p_low = 0.02425;
+    let p_high = 1.0 - p_low;
+
+    if p_clamped < p_low {
+        let q = (-2.0 * p_clamped.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p_clamped <= p_high {
+        let q = p_clamped - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p_clamped).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+/// Computes the Deflated Sharpe Ratio (Bailey & Lopez de Prado 2014), returning the probability
+/// in `[0.0, 1.0]` that the observed per-period Sharpe ratio exceeds the expected maximum Sharpe
+/// across `num_trials` independent strategy trials after adjusting for non-normality (`skewness`,
+/// Pearson `kurtosis` where Gaussian = `3.0`).
+pub fn compute_deflated_sharpe_ratio(
+    sharpe: f64,
+    n_obs: usize,
+    skewness: f64,
+    kurtosis: f64,
+    num_trials: usize,
+) -> f64 {
+    if !sharpe.is_finite() || n_obs < 2 {
+        return 0.0;
+    }
+    let n = n_obs as f64;
+    let sqrt_n_minus_1 = (n - 1.0).sqrt();
+    let trials = num_trials.max(1);
+    let sr_0 = if trials <= 1 {
+        0.0
+    } else {
+        #[allow(clippy::approx_constant)]
+        const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+        let m = trials as f64;
+        let z1 = norm_inv_cdf(1.0 - 1.0 / m);
+        let z2 = norm_inv_cdf(1.0 - 1.0 / (m * std::f64::consts::E));
+        let expected_max_z = (1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2;
+        expected_max_z / sqrt_n_minus_1
+    };
+
+    let skew = if skewness.is_finite() {
+        skewness.clamp(-20.0, 20.0)
+    } else {
+        0.0
+    };
+    let kurt = if kurtosis.is_finite() {
+        kurtosis.clamp(1.0, 100.0)
+    } else {
+        3.0
+    };
+    let denom_var = (1.0 - skew * sharpe + ((kurt - 1.0) / 4.0) * sharpe * sharpe).max(1e-12);
+    let z_stat = ((sharpe - sr_0) * sqrt_n_minus_1) / denom_var.sqrt();
+    norm_cdf(z_stat)
+}
 
 fn resolve_trade_regime_label(
     pos: &PositionRecord,
@@ -91,8 +214,13 @@ pub fn compute_backtest_report(
     };
     let ann_factor = (365.0 * (24.0 / avg_bar_hours)).sqrt();
 
+    let per_bar_sharpe = if std_ret > 1e-9 {
+        mean_ret / std_ret
+    } else {
+        0.0
+    };
     let sharpe_ratio = if std_ret > 1e-9 {
-        round_dp((mean_ret / std_ret) * ann_factor, 2)
+        round_dp(per_bar_sharpe * ann_factor, 2)
     } else {
         0.0
     };
@@ -100,6 +228,39 @@ pub fn compute_backtest_report(
         round_dp((mean_ret / down_std) * ann_factor, 2)
     } else {
         sharpe_ratio
+    };
+
+    let (skewness, kurtosis) = if state.bar_returns.len() >= 3 && std_ret > 1e-9 {
+        let m = state.bar_returns.len() as f64;
+        let m3 = state
+            .bar_returns
+            .iter()
+            .map(|r| ((r - mean_ret) / std_ret).powi(3))
+            .sum::<f64>()
+            / m;
+        let m4 = state
+            .bar_returns
+            .iter()
+            .map(|r| ((r - mean_ret) / std_ret).powi(4))
+            .sum::<f64>()
+            / m;
+        (m3, m4.max(1.0))
+    } else {
+        (0.0, 3.0)
+    };
+    let deflated_sharpe_ratio = if state.bar_returns.len() >= 2 && std_ret > 1e-9 {
+        round_dp(
+            compute_deflated_sharpe_ratio(
+                per_bar_sharpe,
+                state.bar_returns.len(),
+                skewness,
+                kurtosis,
+                config.num_trials,
+            ),
+            4,
+        )
+    } else {
+        0.0
     };
 
     let total_trades = state.closed_positions.len();
@@ -246,6 +407,26 @@ pub fn compute_backtest_report(
         summary.net_pnl_usdc = round_dp(summary.net_pnl_usdc, 2);
     }
 
+    let avg_walk_cost_bps = round_dp(state.avg_walk_cost_bps(), 2);
+    let mut sleeve_breakdown: BTreeMap<String, SleeveAttributionBreakdown> = state.sleeve_breakdown;
+    for label in ["S1", "S2", "S3", "S4"] {
+        sleeve_breakdown.entry(label.to_string()).or_default();
+    }
+    for attr in sleeve_breakdown.values_mut() {
+        attr.win_rate_pct = if attr.trade_count > 0 {
+            round_dp(
+                (attr.winning_trades as f64 / attr.trade_count as f64) * 100.0,
+                2,
+            )
+        } else {
+            0.0
+        };
+        attr.net_pnl_usdc = round_dp(attr.net_pnl_usdc, 2);
+        attr.gross_pnl_usdc = round_dp(attr.gross_pnl_usdc, 2);
+        attr.fees_usdc = round_dp(attr.fees_usdc, 2);
+        attr.funding_usdc = round_dp(attr.funding_usdc, 2);
+    }
+
     BacktestReport {
         platform_version: aegis_core::PLATFORM_VERSION.to_string(),
         risk_tier: config.risk_tier.as_str().to_string(),
@@ -272,6 +453,17 @@ pub fn compute_backtest_report(
         s1_attribution_usdc: round_dp(state.s1_attribution_usdc, 2),
         s2_attribution_usdc: round_dp(state.s2_attribution_usdc, 2),
         s3_attribution_usdc: round_dp(state.s3_attribution_usdc, 2),
+        s4_attribution_usdc: round_dp(state.s4_attribution_usdc, 2),
+        sleeve_breakdown,
+        deflated_sharpe_ratio,
+        survivorship_bias_warning: Some(SURVIVORSHIP_BIAS_WARNING.to_string()),
+        partial_fill_count: state.partial_fill_count,
+        avg_walk_cost_bps,
+        beta_neutralization_mode: config
+            .allocator
+            .beta_neutralization_mode
+            .as_str()
+            .to_string(),
         total_fees_usdc: round_dp(state.total_fees_usdc, 2),
         total_funding_usdc: round_dp(state.total_funding_usdc, 2),
         bars_evaluated: state.equity_curve.len(),
@@ -290,5 +482,77 @@ pub fn compute_backtest_report(
         exit_reason_breakdown,
         equity_curve: state.equity_curve,
         closed_positions: state.closed_positions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_norm_cdf_and_inv_cdf_accuracy() {
+        assert!((norm_cdf(0.0) - 0.5).abs() < 1e-6);
+        assert!((norm_inv_cdf(0.5) - 0.0).abs() < 1e-9);
+        assert!((norm_inv_cdf(0.975) - 1.959_963_984).abs() < 1e-5);
+        for p in [0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 0.999] {
+            let z = norm_inv_cdf(p);
+            let back = norm_cdf(z);
+            assert!(
+                (back - p).abs() < 1e-5,
+                "norm_cdf(norm_inv_cdf({p})) = {back} (z={z})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compute_deflated_sharpe_ratio_properties_and_edge_cases() {
+        // Guard invalid / insufficient observations
+        assert_eq!(compute_deflated_sharpe_ratio(0.1, 0, 0.0, 3.0, 1), 0.0);
+        assert_eq!(compute_deflated_sharpe_ratio(0.1, 1, 0.0, 3.0, 1), 0.0);
+        assert_eq!(
+            compute_deflated_sharpe_ratio(f64::NAN, 100, 0.0, 3.0, 1),
+            0.0
+        );
+
+        // Single trial with 0.0 Sharpe => exact 0.50 null probability
+        let null_dsr = compute_deflated_sharpe_ratio(0.0, 250, 0.0, 3.0, 1);
+        assert!(
+            (null_dsr - 0.5).abs() < 1e-4,
+            "Expected DSR=0.5 for SR=0, N=1, got {null_dsr}"
+        );
+
+        // Strictly monotonic in observed Sharpe
+        let dsr_neg = compute_deflated_sharpe_ratio(-0.08, 250, 0.0, 3.0, 1);
+        let dsr_pos = compute_deflated_sharpe_ratio(0.08, 250, 0.0, 3.0, 1);
+        let dsr_hi = compute_deflated_sharpe_ratio(0.15, 250, 0.0, 3.0, 1);
+        assert!(dsr_neg < null_dsr && null_dsr < dsr_pos && dsr_pos < dsr_hi);
+
+        // Strictly monotonic in observation count for positive Sharpe
+        let dsr_short = compute_deflated_sharpe_ratio(0.10, 30, 0.0, 3.0, 1);
+        let dsr_med = compute_deflated_sharpe_ratio(0.10, 200, 0.0, 3.0, 1);
+        let dsr_long = compute_deflated_sharpe_ratio(0.10, 1000, 0.0, 3.0, 1);
+        assert!(dsr_short < dsr_med && dsr_med < dsr_long);
+
+        // Multiple-testing deflation: more trials => strictly lower DSR
+        let dsr_t1 = compute_deflated_sharpe_ratio(0.12, 300, 0.0, 3.0, 1);
+        let dsr_t10 = compute_deflated_sharpe_ratio(0.12, 300, 0.0, 3.0, 10);
+        let dsr_t100 = compute_deflated_sharpe_ratio(0.12, 300, 0.0, 3.0, 100);
+        let dsr_t1000 = compute_deflated_sharpe_ratio(0.12, 300, 0.0, 3.0, 1000);
+        assert!(dsr_t1 > dsr_t10 && dsr_t10 > dsr_t100 && dsr_t100 > dsr_t1000);
+
+        // Negative skew and excess kurtosis penalize positive Sharpe confidence
+        let dsr_gauss = compute_deflated_sharpe_ratio(0.15, 250, 0.0, 3.0, 1);
+        let dsr_neg_skew = compute_deflated_sharpe_ratio(0.15, 250, -2.0, 3.0, 1);
+        let dsr_fat_tail = compute_deflated_sharpe_ratio(0.15, 250, 0.0, 12.0, 1);
+        assert!(dsr_neg_skew < dsr_gauss);
+        assert!(dsr_fat_tail < dsr_gauss);
+
+        // Always bounded in [0.0, 1.0]
+        for sr in [-5.0, -0.2, 0.0, 0.2, 5.0] {
+            for trials in [0, 1, 5, 500] {
+                let v = compute_deflated_sharpe_ratio(sr, 200, -1.0, 6.0, trials);
+                assert!((0.0..=1.0).contains(&v), "DSR out of bounds: {v}");
+            }
+        }
     }
 }

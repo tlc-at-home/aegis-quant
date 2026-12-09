@@ -5,7 +5,7 @@
 //! `"<COIN>-USDC"`, updates `exchange_assets`, expires finished cooldowns in
 //! `asset_cooldowns`, and incrementally refreshes 1h/4h OHLCV bars (`R14-H4`, `P0-Liq`).
 
-use crate::http_client::{is_testnet_configured, HyperliquidHttpClient};
+use crate::http_client::{is_testnet_configured, HyperliquidHttpClient, RequestOptions};
 use crate::signing::infer_tick_size;
 use crate::ws_client::{
     build_ws_subscription_set_from_assets, WsActiveAssetCtx, WsStateCache, WsSubscriptionSet,
@@ -13,8 +13,8 @@ use crate::ws_client::{
 };
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
-    normalize_hyperliquid_symbol, now_ms, parse_hl_f64, parse_hl_f64_opt, round_dp, ConfigMap,
-    ExchangeAsset, Result,
+    normalize_hyperliquid_symbol, now_ms, parse_hl_f64, parse_hl_f64_opt, parse_hl_i64_opt,
+    round_dp, ConfigMap, ExchangeAsset, Result,
 };
 use aegis_db::{AssetUpsertInput, BarUpsertInput, DatabaseManager};
 use parking_lot::Mutex;
@@ -31,6 +31,148 @@ const CANDLE_INCREMENTAL_DB_MIN_BARS: usize = 48;
 const DEFAULT_CANDLE_REFRESH_MAX_ASSETS: usize = 30;
 const MAX_CANDLE_ASSETS_PER_3S_TICK: usize = 2;
 const META_UNIVERSE_DISCOVERY_INTERVAL_MS: i64 = 60_000;
+const FUNDING_HISTORY_TTL_MS: i64 = 900_000;
+const FUNDING_HISTORY_RETRY_MS: i64 = 60_000;
+const FUNDING_HISTORY_LOOKBACK_MS: i64 = 72 * 3_600_000;
+const MAX_FUNDING_HISTORY_ASSETS_PER_3S_TICK: usize = 2;
+const PREDICTED_FUNDINGS_TTL_MS: i64 = 60_000;
+
+/// Resolves the hourly funding rate to store on an ingested candle bar:
+/// - Preserves any explicit non-zero `f` reported by the candle payload.
+/// - Stamps `live_funding_rate_hourly` when `f` is absent/zero on the currently open bar
+///   (`bar_ts_ms <= now && now < bar_ts_ms + tf_ms`).
+/// - Leaves historical settled bars at `0.0` so `bars_repo::upsert_ohlcv_bars` preserves
+///   causally backfilled funding rates.
+pub fn stamp_candle_funding_rate(
+    raw_funding: f64,
+    bar_ts_ms: i64,
+    now: i64,
+    tf_ms: i64,
+    live_funding_rate_hourly: f64,
+) -> f64 {
+    if raw_funding.is_finite() && raw_funding.abs() > 1e-12 {
+        return raw_funding;
+    }
+    if bar_ts_ms > 0
+        && tf_ms > 0
+        && bar_ts_ms <= now
+        && now < bar_ts_ms.saturating_add(tf_ms)
+        && live_funding_rate_hourly.is_finite()
+    {
+        return live_funding_rate_hourly;
+    }
+    0.0
+}
+
+/// Parses Hyperliquid `fundingHistory` JSON events into sorted, deduplicated `(time_ms, funding_rate)` pairs.
+pub fn parse_funding_history_events(raw_events: &[Value]) -> Vec<(i64, f64)> {
+    let mut by_ts: HashMap<i64, f64> = HashMap::with_capacity(raw_events.len());
+    for ev in raw_events {
+        if let (Some(t), Some(fr)) = (
+            parse_hl_i64_opt(ev.get("time")),
+            parse_hl_f64_opt(ev.get("fundingRate")),
+        ) {
+            if t > 0 && fr.is_finite() {
+                by_ts.insert(t, fr);
+            }
+        }
+    }
+    let mut events: Vec<(i64, f64)> = by_ts.into_iter().collect();
+    events.sort_by_key(|&(t, _)| t);
+    events
+}
+
+/// Parses per-asset `premium` values from Hyperliquid `metaAndAssetCtxs`, keyed by normalized uppercase coin.
+pub fn parse_asset_premiums_from_meta(meta_ctxs: &Value) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    let Some(arr) = meta_ctxs.as_array() else {
+        return out;
+    };
+    if arr.len() < 2 {
+        return out;
+    }
+    let Some(universe) = arr[0].get("universe").and_then(Value::as_array) else {
+        return out;
+    };
+    let Some(ctxs) = arr[1].as_array() else {
+        return out;
+    };
+    for (u, c) in universe.iter().zip(ctxs.iter()) {
+        if u.get("isDelisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let raw_name = u.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if raw_name.is_empty() {
+            continue;
+        }
+        let Ok((_, coin)) = normalize_hyperliquid_symbol(raw_name) else {
+            continue;
+        };
+        if let Some(premium) = parse_hl_f64_opt(c.get("premium")).filter(|v| v.is_finite()) {
+            out.insert(coin.to_ascii_uppercase(), premium);
+        }
+    }
+    out
+}
+
+/// Selects up to `max_per_tick` due assets for throttled `fundingHistory` backfill:
+/// prioritizes active held assets first, then top eligible Tier-1 assets by 24h volume,
+/// respecting the per-asset `ttl_ms` cadence (`15 min` default).
+pub fn select_funding_backfill_due_assets(
+    assets: &[ExchangeAsset],
+    active_asset_ids: &HashSet<i64>,
+    last_backfill_ms: &HashMap<i64, i64>,
+    now: i64,
+    ttl_ms: i64,
+    max_pool_assets: usize,
+    max_per_tick: usize,
+) -> Vec<ExchangeAsset> {
+    if max_per_tick == 0 || assets.is_empty() {
+        return Vec::new();
+    }
+    let eff_ttl = ttl_ms.max(0);
+    let mut active_pool: Vec<ExchangeAsset> = Vec::new();
+    let mut tier1_pool: Vec<ExchangeAsset> = Vec::new();
+    for asset in assets {
+        if active_asset_ids.contains(&asset.id) {
+            active_pool.push(asset.clone());
+        } else if asset.is_core_eligible || asset.is_priority_watched {
+            tier1_pool.push(asset.clone());
+        }
+    }
+    tier1_pool.sort_by(|a, b| {
+        (!a.is_core_eligible)
+            .cmp(&!b.is_core_eligible)
+            .then_with(|| b.day_volume_usdc.total_cmp(&a.day_volume_usdc))
+    });
+    tier1_pool.truncate(max_pool_assets);
+
+    let mut due: Vec<(ExchangeAsset, bool, i64)> = Vec::new();
+    for asset in active_pool.into_iter().chain(tier1_pool) {
+        let last_ts = last_backfill_ms.get(&asset.id).copied();
+        let is_due = match last_ts {
+            None => true,
+            Some(prev) => now.saturating_sub(prev) >= eff_ttl,
+        };
+        if is_due {
+            let is_active = active_asset_ids.contains(&asset.id);
+            due.push((asset, is_active, last_ts.unwrap_or(0)));
+        }
+    }
+    due.sort_by(|(a, a_active, a_ts), (b, b_active, b_ts)| {
+        (!a_active)
+            .cmp(&!b_active)
+            .then_with(|| a_ts.cmp(b_ts))
+            .then_with(|| b.day_volume_usdc.total_cmp(&a.day_volume_usdc))
+    });
+    due.into_iter()
+        .take(max_per_tick)
+        .map(|(a, _, _)| a)
+        .collect()
+}
 
 struct RawParsedAsset {
     coin: String,
@@ -180,6 +322,9 @@ pub struct MarketWatcher {
     pub http: HyperliquidHttpClient,
     last_bar_sync_ms: Arc<Mutex<HashMap<(i64, String), i64>>>,
     last_meta_rest_poll_ms: Arc<Mutex<i64>>,
+    last_funding_backfill_ms: Arc<Mutex<HashMap<i64, i64>>>,
+    cached_predicted_fundings: Arc<Mutex<(i64, HashMap<String, f64>)>>,
+    cached_asset_premiums: Arc<Mutex<HashMap<String, f64>>>,
     ws_cache: Option<Arc<WsStateCache>>,
     ws_sub_tx: Option<Arc<tokio::sync::watch::Sender<WsSubscriptionSet>>>,
 }
@@ -191,8 +336,79 @@ impl MarketWatcher {
             http,
             last_bar_sync_ms: Arc::new(Mutex::new(HashMap::new())),
             last_meta_rest_poll_ms: Arc::new(Mutex::new(0)),
+            last_funding_backfill_ms: Arc::new(Mutex::new(HashMap::new())),
+            cached_predicted_fundings: Arc::new(Mutex::new((0, HashMap::new()))),
+            cached_asset_premiums: Arc::new(Mutex::new(HashMap::new())),
             ws_cache: None,
             ws_sub_tx: None,
+        }
+    }
+
+    /// Returns the latest cached `predictedFundings` map (`COIN_UPPER -> HlPerp hourly rate`).
+    pub fn cached_predicted_fundings(&self) -> HashMap<String, f64> {
+        self.cached_predicted_fundings.lock().1.clone()
+    }
+
+    /// Maps cached `predictedFundings` onto `asset_id` keys for live signal evaluation cycles.
+    pub fn cached_predicted_fundings_by_asset(
+        &self,
+        assets: &[ExchangeAsset],
+    ) -> HashMap<i64, f64> {
+        let guard = self.cached_predicted_fundings.lock();
+        if guard.1.is_empty() {
+            return HashMap::new();
+        }
+        let mut out = HashMap::with_capacity(assets.len().min(guard.1.len()));
+        for asset in assets {
+            if let Some(&rate) = guard.1.get(&asset.coin.to_ascii_uppercase()) {
+                if rate.is_finite() {
+                    out.insert(asset.id, rate);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the latest cached `metaAndAssetCtxs` `premium` values keyed by uppercase coin.
+    pub fn cached_asset_premiums(&self) -> HashMap<String, f64> {
+        self.cached_asset_premiums.lock().clone()
+    }
+
+    /// Best-effort throttled refresh of Hyperliquid `/info` `predictedFundings` (60s cadence).
+    pub fn refresh_predicted_fundings_if_due(
+        &self,
+        now: i64,
+        live_connected: bool,
+        cfg: &ConfigMap,
+    ) -> usize {
+        if !live_connected || !crate::engine::is_live_exchange_active(&self.db, cfg) {
+            return 0;
+        }
+        {
+            let guard = self.cached_predicted_fundings.lock();
+            if guard.0 > 0 && now.saturating_sub(guard.0) < PREDICTED_FUNDINGS_TTL_MS {
+                return 0;
+            }
+        }
+        match self.http.fetch_predicted_fundings(cfg) {
+            Ok(parsed) => {
+                let count = parsed.len();
+                let mut guard = self.cached_predicted_fundings.lock();
+                guard.0 = now;
+                if !parsed.is_empty() {
+                    guard.1 = parsed;
+                }
+                count
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Best-effort predictedFundings refresh failed; keeping cached rates"
+                );
+                let mut guard = self.cached_predicted_fundings.lock();
+                guard.0 = now;
+                0
+            }
         }
     }
 
@@ -378,6 +594,14 @@ impl MarketWatcher {
             )
             .unwrap_or(0);
 
+        let _ = self.backfill_funding_for_eligible_assets_at(
+            ts,
+            MAX_FUNDING_HISTORY_ASSETS_PER_3S_TICK,
+            live_connected,
+            &cfg,
+        );
+        self.refresh_predicted_fundings_if_due(ts, live_connected, &cfg);
+
         Ok(MarketScanReport {
             scanned_at_ms: ts,
             total_assets_upserted: total_upserted,
@@ -461,6 +685,11 @@ impl MarketWatcher {
             return None;
         };
         *self.last_meta_rest_poll_ms.lock() = now;
+
+        let premiums = parse_asset_premiums_from_meta(&meta_ctxs);
+        if !premiums.is_empty() {
+            *self.cached_asset_premiums.lock() = premiums;
+        }
 
         let has_ctx_mids = meta_ctxs
             .as_array()
@@ -822,7 +1051,13 @@ impl MarketWatcher {
                                             low: b.low,
                                             close: b.close,
                                             volume: b.volume,
-                                            funding_rate: b.funding_rate,
+                                            funding_rate: stamp_candle_funding_rate(
+                                                b.funding_rate,
+                                                b.timestamp_ms,
+                                                now,
+                                                tf_ms,
+                                                asset.funding_rate_hourly,
+                                            ),
                                         })
                                         .collect();
                                     if !inputs.is_empty()
@@ -891,6 +1126,116 @@ impl MarketWatcher {
         }
 
         Ok(ws_refreshed_asset_ids.union(&rest_refreshed_ids).count())
+    }
+
+    /// Backfills trailing 72h Hyperliquid `fundingHistory` into `ohlcv_bars` (`"1h"` and `"4h"`)
+    /// for up to `max_assets_per_tick` active held + top Tier-1 assets on a 15-minute per-asset cadence.
+    pub fn backfill_funding_for_eligible_assets(
+        &self,
+        max_assets_per_tick: usize,
+        live_connected: bool,
+        cfg: &ConfigMap,
+    ) -> Result<usize> {
+        self.backfill_funding_for_eligible_assets_at(
+            now_ms(),
+            max_assets_per_tick,
+            live_connected,
+            cfg,
+        )
+    }
+
+    /// Timestamp-parameterized variant of [`Self::backfill_funding_for_eligible_assets`].
+    pub fn backfill_funding_for_eligible_assets_at(
+        &self,
+        now: i64,
+        max_assets_per_tick: usize,
+        live_connected: bool,
+        cfg: &ConfigMap,
+    ) -> Result<usize> {
+        if !live_connected
+            || max_assets_per_tick == 0
+            || !crate::engine::is_live_exchange_active(&self.db, cfg)
+        {
+            return Ok(0);
+        }
+        let assets = self.db.list_exchange_assets()?;
+        if assets.is_empty() {
+            return Ok(0);
+        }
+        let active_asset_ids: HashSet<i64> = self
+            .db
+            .get_assets_held()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.asset_id)
+            .collect();
+        let max_pool = cfg
+            .get_usize(
+                "candle_refresh_max_assets",
+                DEFAULT_CANDLE_REFRESH_MAX_ASSETS,
+            )
+            .clamp(5, 150);
+        let due_assets = {
+            let guard = self.last_funding_backfill_ms.lock();
+            select_funding_backfill_due_assets(
+                &assets,
+                &active_asset_ids,
+                &guard,
+                now,
+                FUNDING_HISTORY_TTL_MS,
+                max_pool,
+                max_assets_per_tick,
+            )
+        };
+        if due_assets.is_empty() {
+            return Ok(0);
+        }
+
+        let is_testnet = is_testnet_configured(cfg);
+        let start_ms = now.saturating_sub(FUNDING_HISTORY_LOOKBACK_MS);
+        let opts =
+            RequestOptions::low_priority_sync().with_timeout_sec(self.http.timeout_sec.min(8));
+        let mut backfilled_assets = 0usize;
+
+        for asset in due_assets {
+            match self.http.fetch_funding_history_for_network(
+                &asset.coin,
+                start_ms,
+                Some(now),
+                cfg,
+                is_testnet,
+                opts,
+            ) {
+                Ok(raw_events) => {
+                    let events = parse_funding_history_events(&raw_events);
+                    if !events.is_empty() {
+                        let _ = self
+                            .db
+                            .backfill_ohlcv_funding_rates(asset.id, "1h", &events);
+                        let _ = self
+                            .db
+                            .backfill_ohlcv_funding_rates(asset.id, "4h", &events);
+                        backfilled_assets += 1;
+                    }
+                    self.last_funding_backfill_ms.lock().insert(asset.id, now);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        coin = %asset.coin,
+                        error = %err,
+                        "Throttled fundingHistory backfill failed; backing off 60s"
+                    );
+                    let retry_stamp = now
+                        .saturating_sub(FUNDING_HISTORY_TTL_MS)
+                        .saturating_add(FUNDING_HISTORY_RETRY_MS);
+                    self.last_funding_backfill_ms
+                        .lock()
+                        .insert(asset.id, retry_stamp);
+                }
+            }
+        }
+
+        Ok(backfilled_assets)
     }
 
     pub fn fetch_or_synthesize_bars(
@@ -962,7 +1307,9 @@ impl MarketWatcher {
                     let l = parse_hl_f64(item.get("l"));
                     let c = parse_hl_f64(item.get("c"));
                     let v = parse_hl_f64(item.get("v"));
-                    let f = parse_hl_f64(item.get("f"));
+                    let raw_f = parse_hl_f64(item.get("f"));
+                    let f =
+                        stamp_candle_funding_rate(raw_f, t, now, tf_ms, asset.funding_rate_hourly);
                     if t > 0 && c > 0.0 {
                         live_bars.push(BarUpsertInput {
                             asset_id: asset.id,
@@ -2176,5 +2523,138 @@ mod tests {
             .collect();
         assert!(!assets4["BNB-USDC"].is_core_eligible);
         assert!(!assets4["BNB-USDC"].is_event_eligible);
+    }
+
+    #[test]
+    fn test_v22_stamp_candle_funding_rate_open_vs_settled_and_explicit() {
+        let tf_ms = 3_600_000_i64;
+        let open_ts = 1_700_000_000_000_i64;
+        let now = open_ts + 1_200_000; // 20 min inside open bar
+        let settled_ts = open_ts - tf_ms;
+
+        // Open bar with zero/absent "f" gets live funding rate
+        assert!(
+            (stamp_candle_funding_rate(0.0, open_ts, now, tf_ms, 0.00015) - 0.00015).abs() < 1e-12
+        );
+        // Historical settled bar with zero "f" stays 0.0 so bars_repo preserves backfilled funding
+        assert_eq!(
+            stamp_candle_funding_rate(0.0, settled_ts, now, tf_ms, 0.00015),
+            0.0
+        );
+        // Explicit non-zero "f" on any bar is preserved untouched
+        assert!(
+            (stamp_candle_funding_rate(-0.00022, settled_ts, now, tf_ms, 0.00015) - (-0.00022))
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (stamp_candle_funding_rate(0.00031, open_ts, now, tf_ms, 0.00015) - 0.00031).abs()
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn test_v22_parse_funding_history_and_meta_premiums() {
+        let raw_events = vec![
+            json!({ "coin": "BTC", "fundingRate": "0.00003", "time": 1_700_007_200_000i64 }),
+            json!({ "coin": "BTC", "fundingRate": "0.00001", "time": 1_700_003_600_000i64 }),
+            json!({ "coin": "BTC", "fundingRate": "0.00002", "time": 1_700_003_600_000i64 }),
+            json!({ "coin": "BTC", "fundingRate": "NaN", "time": 1_700_010_800_000i64 }),
+        ];
+        let parsed = parse_funding_history_events(&raw_events);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, 1_700_003_600_000);
+        assert!((parsed[0].1 - 0.00002).abs() < 1e-12);
+        assert_eq!(parsed[1].0, 1_700_007_200_000);
+        assert!((parsed[1].1 - 0.00003).abs() < 1e-12);
+
+        let meta = json!([
+            {
+                "universe": [
+                    { "name": "btc", "szDecimals": 5, "maxLeverage": 40 },
+                    { "name": "ETH", "szDecimals": 4, "maxLeverage": 40 },
+                    { "name": "DEAD", "szDecimals": 2, "maxLeverage": 10, "isDelisted": true }
+                ]
+            },
+            [
+                { "markPx": "90000", "premium": "0.00045" },
+                { "markPx": "3000", "premium": "-0.00018" },
+                { "markPx": "1.0", "premium": "0.005" }
+            ]
+        ]);
+        let premiums = parse_asset_premiums_from_meta(&meta);
+        assert_eq!(premiums.len(), 2);
+        assert!((premiums["BTC"] - 0.00045).abs() < 1e-12);
+        assert!((premiums["ETH"] - (-0.00018)).abs() < 1e-12);
+        assert!(!premiums.contains_key("DEAD"));
+    }
+
+    #[test]
+    fn test_v22_select_funding_backfill_due_assets_throttling_and_priority() {
+        let mk_asset = |id: i64, coin: &str, vol: f64, is_core: bool| ExchangeAsset {
+            id,
+            symbol: format!("{coin}-USDC"),
+            coin: coin.to_string(),
+            asset_index: id as u32,
+            sz_decimals: 2,
+            tick_size: 0.01,
+            lot_step_size: 0.01,
+            max_leverage: 20.0,
+            mark_price: 100.0,
+            mid_price: 100.0,
+            oracle_price: 100.0,
+            funding_rate_hourly: 0.0001,
+            day_volume_usdc: vol,
+            open_interest_usdc: vol * 0.5,
+            prev_day_price: 100.0,
+            is_core_eligible: is_core,
+            is_event_eligible: is_core,
+            is_priority_watched: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let assets = vec![
+            mk_asset(1, "BTC", 500_000_000.0, true),
+            mk_asset(2, "ETH", 300_000_000.0, true),
+            mk_asset(3, "HELD", 5_000_000.0, false),
+            mk_asset(4, "SOL", 200_000_000.0, true),
+        ];
+        let active: HashSet<i64> = [3].into_iter().collect();
+        let now = 1_700_001_000_000_i64;
+        let mut last = HashMap::new();
+        // BTC synced 5m ago (not due under 15m TTL); HELD & ETH never synced
+        last.insert(1, now - 300_000);
+
+        let due = select_funding_backfill_due_assets(
+            &assets,
+            &active,
+            &last,
+            now,
+            FUNDING_HISTORY_TTL_MS,
+            30,
+            2,
+        );
+        assert_eq!(due.len(), 2, "must cap at 2 assets per 3s tick");
+        assert_eq!(due[0].id, 3, "active held asset must be prioritized first");
+        assert_eq!(
+            due[1].id, 2,
+            "highest-volume due Tier-1 asset (ETH) must come next while BTC is throttled"
+        );
+
+        // Once 15m elapses for BTC, it becomes due again
+        last.insert(3, now);
+        last.insert(2, now);
+        last.insert(4, now);
+        let due_later = select_funding_backfill_due_assets(
+            &assets,
+            &active,
+            &last,
+            now + 650_000,
+            FUNDING_HISTORY_TTL_MS,
+            30,
+            2,
+        );
+        assert_eq!(due_later.len(), 1);
+        assert_eq!(due_later[0].id, 1);
     }
 }

@@ -4,17 +4,22 @@
 //! Cross-Sectional Market Breadth (`breadth`), and Risk-Tier Portfolio Allocation (`allocator`).
 
 use crate::allocator::{
-    allocate_multi_sleeve_weights_full, AllocatorConfig, HeldPositionContext, RiskTierLeverageExt,
-    SleeveSignalInput,
+    allocate_multi_sleeve_weights_full_with_vol, compute_dynamic_sleeve_budgets, AllocatorConfig,
+    HeldPositionContext, RiskTierLeverageExt, SleeveRollingPerformance, SleeveSignalInput,
 };
 use crate::breadth::{compute_regime_gate_state_with_chop, MarketBreadthSnapshot, MarketRegime};
 use crate::carry_momentum::evaluate_sleeve_s1_with_features;
-use crate::carry_sleeve::{evaluate_carry_sleeve, TRIGGER_CARRY_PAIR};
+use crate::carry_sleeve::{
+    carry_round_trip_cost_bps, evaluate_carry_sleeve_legs_with_expected, TRIGGER_CARRY_PAIR,
+};
 use crate::chop_carry_rv::evaluate_chop_carry_rv_pairs;
 use crate::event_reversion::{
     evaluate_sleeve_s3_with_features, EventReversionMetrics, TRIGGER_CAPITULATION_FLUSH,
 };
-use crate::features::{BarCloseCache, CycleFeatureCache};
+use crate::features::{BarCloseCache, CarryLegState, CycleFeatureCache};
+use crate::funding_forecast::{
+    compute_premium_index, forecast_hourly_funding, FundingForecastInputs,
+};
 use crate::trend_breakout::evaluate_sleeve_s2_with_features;
 use aegis_core::{
     round_dp, ConfigMap, CooldownAssetView, ExchangeAsset, OhlcvBar, OrderSide, PositionRecord,
@@ -38,6 +43,19 @@ pub struct SignalCycleOutput {
     pub s4_gross_weight: f64,
     pub total_gross_weight: f64,
     pub total_net_weight: f64,
+}
+
+/// Optional portfolio-level context passed into [`SignalEngine::evaluate_cycle_with_portfolio_context`].
+#[derive(Debug, Clone, Default)]
+pub struct PortfolioCycleContext {
+    /// Realized annualized portfolio EWMA volatility (falls back to weighted single-asset vol when `None`).
+    pub realized_portfolio_vol: Option<f64>,
+    /// Rolling 90d sleeve Sharpe performance for dynamic sleeve budget allocation when enabled.
+    pub sleeve_performance: Option<SleeveRollingPerformance>,
+    /// Optional venue-reported next-hour predicted funding rates keyed by `asset_id`.
+    pub venue_predicted_funding_by_asset: HashMap<i64, f64>,
+    /// Optional explicit cycle timestamp (epoch ms); falls back to bar/asset timestamps when `None`.
+    pub now_ms: Option<i64>,
 }
 
 /// Primary Aegis Quant v2.0 Multi-Sleeve Signal Engine.
@@ -66,6 +84,48 @@ impl SignalEngine {
 
     pub fn from_config_map(cfg: &ConfigMap) -> Self {
         Self::new(AllocatorConfig::from_config_map(cfg))
+    }
+
+    /// Records an open-interest observation into the engine's in-memory [`BarCloseCache`].
+    pub fn record_open_interest(&self, asset_id: i64, ts_ms: i64, oi_usdc: f64) {
+        let mut guard = self
+            .bar_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record_open_interest(asset_id, ts_ms, oi_usdc);
+    }
+
+    /// Returns the trailing 1h fractional open-interest change tracked by the engine for `asset_id`.
+    pub fn oi_change_1h_pct(&self, asset_id: i64) -> Option<f64> {
+        let guard = self
+            .bar_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.oi_change_1h_pct(asset_id)
+    }
+
+    /// Evaluates the universe with portfolio-level context (realized portfolio EWMA volatility,
+    /// rolling sleeve Sharpe performance for dynamic sleeve budgets, and optional venue predicted funding).
+    pub fn evaluate_cycle_with_portfolio_context<B: AsRef<[OhlcvBar]>>(
+        &self,
+        assets: &[ExchangeAsset],
+        bars_by_asset: &HashMap<i64, B>,
+        held_contexts: &HashMap<i64, HeldPositionContext>,
+        active_cooldowns: &[CooldownAssetView],
+        portfolio_ctx: &PortfolioCycleContext,
+    ) -> SignalCycleOutput {
+        let mut guard = self
+            .bar_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.evaluate_universe_with_cache_and_portfolio_context(
+            assets,
+            bars_by_asset,
+            held_contexts,
+            active_cooldowns,
+            &mut guard,
+            Some(portfolio_ctx),
+        )
     }
 
     /// Evaluates all three sleeves (S1 Carry-Momentum, S2 Trend-Breakout, S3 Event-Reversion),
@@ -124,6 +184,27 @@ impl SignalEngine {
         active_cooldowns: &[CooldownAssetView],
         bar_cache: &mut BarCloseCache,
     ) -> SignalCycleOutput {
+        self.evaluate_universe_with_cache_and_portfolio_context(
+            assets,
+            bars_by_asset,
+            held_contexts,
+            active_cooldowns,
+            bar_cache,
+            None,
+        )
+    }
+
+    /// Full lock-free evaluation path accepting both an externally owned [`BarCloseCache`] and
+    /// optional [`PortfolioCycleContext`].
+    pub fn evaluate_universe_with_cache_and_portfolio_context<B: AsRef<[OhlcvBar]>>(
+        &self,
+        assets: &[ExchangeAsset],
+        bars_by_asset: &HashMap<i64, B>,
+        held_contexts: &HashMap<i64, HeldPositionContext>,
+        active_cooldowns: &[CooldownAssetView],
+        bar_cache: &mut BarCloseCache,
+        portfolio_ctx: Option<&PortfolioCycleContext>,
+    ) -> SignalCycleOutput {
         let features = CycleFeatureCache::build_with_options(
             assets,
             bars_by_asset,
@@ -135,12 +216,84 @@ impl SignalEngine {
             features.initial_regime_gate_with_chop(bar_cache.in_rotational_chop, &gate_cfg);
         let sleeve_top_k = self.config.max_open_positions.max(8);
 
+        let [eff_s1_budget, eff_s2_budget, eff_s3_budget, eff_s4_budget] =
+            if self.config.enable_dynamic_sleeve_allocation {
+                if let Some(perf) = portfolio_ctx.and_then(|p| p.sleeve_performance.as_ref()) {
+                    compute_dynamic_sleeve_budgets(
+                        self.config.sleeve_budget_priors(),
+                        perf,
+                        self.config.dynamic_sleeve_shrinkage,
+                    )
+                } else {
+                    self.config.sleeve_budget_priors()
+                }
+            } else {
+                self.config.sleeve_budget_priors()
+            };
+
+        let expected_funding_by_asset: HashMap<i64, f64> = assets
+            .iter()
+            .map(|asset| {
+                let feat = features.per_asset.get(&asset.id);
+                let expected = if self.config.enable_funding_forecast_model {
+                    let ewma_24h = feat
+                        .map(|f| f.funding_ewma_hourly)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(asset.funding_rate_hourly);
+                    let oi_chg = feat.and_then(|f| f.oi_change_1h_pct).unwrap_or(0.0);
+                    let venue_pred = portfolio_ctx
+                        .and_then(|p| p.venue_predicted_funding_by_asset.get(&asset.id).copied())
+                        .filter(|v| v.is_finite());
+                    forecast_hourly_funding(&FundingForecastInputs {
+                        spot_funding: asset.funding_rate_hourly,
+                        ewma_24h,
+                        premium_index: compute_premium_index(asset.mark_price, asset.oracle_price),
+                        oi_change_1h_pct: oi_chg,
+                        venue_predicted_funding: venue_pred,
+                    })
+                } else {
+                    feat.map(|f| f.funding_expected_hourly)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(asset.funding_rate_hourly)
+                };
+                (asset.id, expected)
+            })
+            .collect();
+
+        let cycle_now_ms = portfolio_ctx
+            .and_then(|p| p.now_ms)
+            .filter(|&ts| ts > 0)
+            .unwrap_or_else(|| {
+                let bar_now = features
+                    .per_asset
+                    .values()
+                    .filter(|f| f.last_bar_ts_ms > 0)
+                    .map(|f| {
+                        f.last_bar_ts_ms
+                            .saturating_add((f.bar_hours * 3_600_000.0).round() as i64)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let asset_now = assets
+                    .iter()
+                    .map(|a| a.updated_at_ms)
+                    .filter(|&ts| ts > 0)
+                    .max()
+                    .unwrap_or(0);
+                let best = bar_now.max(asset_now);
+                if best > 0 {
+                    best
+                } else {
+                    aegis_core::now_ms()
+                }
+            });
+
         let mut s3_map = evaluate_sleeve_s3_with_features(
             assets,
             bars_by_asset,
             &features,
             &initial_gate,
-            self.config.s3_event_reversion_budget,
+            eff_s3_budget,
             self.config.s3_strict_admission_enabled,
         );
 
@@ -187,7 +340,7 @@ impl SignalEngine {
                 bars_by_asset,
                 &features,
                 &regime_gate,
-                self.config.s3_event_reversion_budget,
+                eff_s3_budget,
                 self.config.s3_strict_admission_enabled,
             );
         }
@@ -200,10 +353,12 @@ impl SignalEngine {
             bars_by_asset,
             &features,
             &regime_gate,
-            self.config.s1_carry_mom_budget,
+            eff_s1_budget,
             sleeve_top_k,
             self.config.short_bottom_guard_mode,
             Some(&mut range_bottom_vetoed),
+            &self.config.s1_scoring(),
+            Some(&expected_funding_by_asset),
         );
         let mut s2_map = evaluate_sleeve_s2_with_features(
             assets,
@@ -211,10 +366,11 @@ impl SignalEngine {
             &features,
             &regime_gate,
             features.prelim_breadth_bull,
-            self.config.s2_trend_breakout_budget,
+            eff_s2_budget,
             sleeve_top_k,
             self.config.short_bottom_guard_mode,
             Some(&mut range_bottom_vetoed),
+            self.config.s2_continuous_scoring_enabled,
         );
 
         let lev_mult = self.config.effective_leverage_multiplier();
@@ -227,16 +383,6 @@ impl SignalEngine {
                 m.w_s2_trend_breakout = 0.0;
                 m.event_trigger = None;
             }
-            let cycle_now_ms = features
-                .per_asset
-                .values()
-                .filter(|f| f.last_bar_ts_ms > 0)
-                .map(|f| {
-                    f.last_bar_ts_ms
-                        .saturating_add((f.bar_hours * 3_600_000.0).round() as i64)
-                })
-                .max()
-                .unwrap_or_else(aegis_core::now_ms);
             let chop_map = evaluate_chop_carry_rv_pairs(
                 assets,
                 &features,
@@ -259,6 +405,50 @@ impl SignalEngine {
             }
         }
 
+        // Reconcile in-memory Sleeve 4 carry pair state with currently held positions so retained
+        // legs carry their entry spread, open clock, and flip clock across cycles.
+        bar_cache.carry_pair_state.retain(|aid, _| {
+            held_contexts
+                .get(aid)
+                .is_some_and(|c| c.current_weight.is_finite() && c.current_weight.abs() > 1e-4)
+        });
+        let mut effective_held_contexts = held_contexts.clone();
+        for (&aid, state) in &mut bar_cache.carry_pair_state {
+            if let Some(eff_ctx) = effective_held_contexts.get_mut(&aid) {
+                eff_ctx.is_carry_pair = true;
+                if eff_ctx.carry_entry_spread_bps <= 0.0 && state.entry_spread_bps > 0.0 {
+                    eff_ctx.carry_entry_spread_bps = state.entry_spread_bps;
+                }
+                if eff_ctx.opened_at_ms <= 0 && state.first_seen_ms > 0 {
+                    eff_ctx.opened_at_ms = state.first_seen_ms;
+                }
+                if state.partner_asset_id > 0
+                    && cycle_now_ms > state.last_update_ms
+                    && state.last_update_ms > 0
+                {
+                    if let (Some(&my_f), Some(&partner_f)) = (
+                        expected_funding_by_asset.get(&aid),
+                        expected_funding_by_asset.get(&state.partner_asset_id),
+                    ) {
+                        let dt_hours = (cycle_now_ms - state.last_update_ms) as f64 / 3_600_000.0;
+                        let cur_spread_bps = if state.side >= 0.0 {
+                            (partner_f - my_f) * 10_000.0
+                        } else {
+                            (my_f - partner_f) * 10_000.0
+                        };
+                        state.last_spread_bps = cur_spread_bps;
+                        if cur_spread_bps <= 0.0 {
+                            state.flip_hours += dt_hours;
+                        } else {
+                            state.flip_hours = 0.0;
+                        }
+                        state.last_update_ms = cycle_now_ms;
+                    }
+                }
+                eff_ctx.carry_flip_hours = eff_ctx.carry_flip_hours.max(state.flip_hours);
+            }
+        }
+
         // Sleeve 4: dedicated delta-neutral funding carry pairs. Weights are merged into the
         // existing S3 channel to avoid a schema migration; the CARRY_PAIR trigger preserves
         // attribution and lets the allocator bypass directional regime gates for these legs.
@@ -266,62 +456,95 @@ impl SignalEngine {
             .iter()
             .map(|(&aid, m)| (aid, m.market_beta))
             .collect();
-        let carry_pairs = evaluate_carry_sleeve(
-            assets,
-            held_contexts,
-            &self.config.carry_sleeve,
-            &beta_by_asset,
+        let mut eff_carry_cfg = self.config.carry_sleeve;
+        eff_carry_cfg.budget = eff_s4_budget;
+        let round_trip_cost_bps = carry_round_trip_cost_bps(
+            self.config.hysteresis.maker_fee_bps,
+            self.config.hysteresis.taker_fee_bps,
         );
-        for pair in carry_pairs {
-            let conflict = s3_map
-                .get(&pair.long_asset_id)
-                .or_else(|| s3_map.get(&pair.short_asset_id))
-                .is_some_and(|m| m.w_s3_event_reversion.abs() > 1e-9);
-            if conflict {
+        let carry_legs = evaluate_carry_sleeve_legs_with_expected(
+            assets,
+            &effective_held_contexts,
+            &eff_carry_cfg,
+            &beta_by_asset,
+            &expected_funding_by_asset,
+            cycle_now_ms,
+            round_trip_cost_bps,
+        );
+        let conflicted_carry_ids: HashSet<i64> = carry_legs
+            .iter()
+            .filter(|leg| {
+                let self_conflict = s3_map
+                    .get(&leg.asset_id)
+                    .is_some_and(|m| m.w_s3_event_reversion.abs() > 1e-9);
+                let partner_conflict = leg.partner_asset_id.is_some_and(|pid| {
+                    s3_map
+                        .get(&pid)
+                        .is_some_and(|m| m.w_s3_event_reversion.abs() > 1e-9)
+                });
+                self_conflict || partner_conflict
+            })
+            .map(|leg| leg.asset_id)
+            .collect();
+
+        for leg in carry_legs {
+            if conflicted_carry_ids.contains(&leg.asset_id) {
                 continue;
             }
-            let long_symbol = assets
+            let symbol = assets
                 .iter()
-                .find(|a| a.id == pair.long_asset_id)
+                .find(|a| a.id == leg.asset_id)
                 .map(|a| a.symbol.clone())
                 .unwrap_or_default();
-            let short_symbol = assets
-                .iter()
-                .find(|a| a.id == pair.short_asset_id)
-                .map(|a| a.symbol.clone())
-                .unwrap_or_default();
-            let long_m =
-                s3_map
-                    .entry(pair.long_asset_id)
-                    .or_insert_with(|| EventReversionMetrics {
-                        asset_id: pair.long_asset_id,
-                        symbol: long_symbol.clone(),
-                        s3_funding_zscore: 0.0,
-                        s3_flush_atr_mult: 0.0,
-                        w_s3_event_reversion: 0.0,
-                        event_trigger: None,
-                        passes_quality: true,
-                    });
-            long_m.w_s3_event_reversion =
-                round_dp(long_m.w_s3_event_reversion + pair.long_weight, 6);
-            long_m.event_trigger = Some(TRIGGER_CARRY_PAIR.to_string());
-            long_m.passes_quality = true;
-            let short_m =
-                s3_map
-                    .entry(pair.short_asset_id)
-                    .or_insert_with(|| EventReversionMetrics {
-                        asset_id: pair.short_asset_id,
-                        symbol: short_symbol.clone(),
-                        s3_funding_zscore: 0.0,
-                        s3_flush_atr_mult: 0.0,
-                        w_s3_event_reversion: 0.0,
-                        event_trigger: None,
-                        passes_quality: true,
-                    });
-            short_m.w_s3_event_reversion =
-                round_dp(short_m.w_s3_event_reversion + pair.short_weight, 6);
-            short_m.event_trigger = Some(TRIGGER_CARRY_PAIR.to_string());
-            short_m.passes_quality = true;
+            let entry_m = s3_map
+                .entry(leg.asset_id)
+                .or_insert_with(|| EventReversionMetrics {
+                    asset_id: leg.asset_id,
+                    symbol,
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                });
+            entry_m.w_s3_event_reversion =
+                round_dp(entry_m.w_s3_event_reversion + leg.leg_weight, 6);
+            entry_m.event_trigger = Some(TRIGGER_CARRY_PAIR.to_string());
+            entry_m.passes_quality = true;
+
+            bar_cache
+                .carry_pair_state
+                .entry(leg.asset_id)
+                .and_modify(|st| {
+                    st.side = leg.leg_weight.signum();
+                    st.partner_asset_id = leg.partner_asset_id.unwrap_or(0);
+                    st.last_spread_bps = leg.spread_bps;
+                    st.last_update_ms = cycle_now_ms;
+                })
+                .or_insert_with(|| {
+                    let caller_entry = effective_held_contexts
+                        .get(&leg.asset_id)
+                        .map(|c| c.carry_entry_spread_bps)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(leg.spread_bps);
+                    let caller_open = effective_held_contexts
+                        .get(&leg.asset_id)
+                        .map(|c| c.opened_at_ms)
+                        .filter(|&ts| ts > 0)
+                        .unwrap_or(cycle_now_ms);
+                    CarryLegState {
+                        side: leg.leg_weight.signum(),
+                        partner_asset_id: leg.partner_asset_id.unwrap_or(0),
+                        entry_spread_bps: caller_entry,
+                        last_spread_bps: leg.spread_bps,
+                        flip_hours: effective_held_contexts
+                            .get(&leg.asset_id)
+                            .map(|c| c.carry_flip_hours.max(0.0))
+                            .unwrap_or(0.0),
+                        first_seen_ms: caller_open,
+                        last_update_ms: cycle_now_ms,
+                    }
+                });
         }
 
         let bar_ts_by_asset: HashMap<i64, i64> = features
@@ -352,12 +575,12 @@ impl SignalEngine {
             .map(|(&aid, feat)| (aid, (feat.min_low_72, feat.max_high_72, feat.range_pos)))
             .collect();
 
-        let signals = allocate_multi_sleeve_weights_full(
+        let signals = allocate_multi_sleeve_weights_full_with_vol(
             assets,
             &s1_map,
             &s2_map,
             &s3_map,
-            held_contexts,
+            &effective_held_contexts,
             active_cooldowns,
             &regime_gate,
             &self.config,
@@ -367,6 +590,7 @@ impl SignalEngine {
             &range_bottom_vetoed,
             unconfirmed_regime_bias,
             &mut bar_cache.exit_confirm_by_asset,
+            portfolio_ctx.and_then(|p| p.realized_portfolio_vol),
         );
 
         let beta_by_asset: HashMap<i64, f64> = s1_map
@@ -545,6 +769,7 @@ impl SignalEngine {
                     entry_r0_pct,
                     opened_at_ms: opened_at_by_asset.get(&asset_id).copied().unwrap_or(0),
                     is_chop_pair: false,
+                    ..Default::default()
                 },
             );
         }
@@ -1772,13 +1997,13 @@ mod tests {
                 low,
                 close: c,
                 volume: 50_000.0,
-                funding_rate: -0.00010,
+                funding_rate: -0.00004,
                 created_at_ms: 0,
                 updated_at_ms: 0,
             });
         }
         let loser_close = *closes_5d.last().unwrap();
-        let loser_asset = sample_asset(21, "LOSER", loser_close, 100.0, -0.00010, 20_000_000.0);
+        let loser_asset = sample_asset(21, "LOSER", loser_close, 100.0, -0.00004, 20_000_000.0);
         let mut loser_map = HashMap::new();
         loser_map.insert(21, loser_bars);
         let mut held_5d = HashMap::new();
@@ -2166,6 +2391,7 @@ mod tests {
                 entry_r0_pct: 0.04,
                 opened_at_ms: base_ts,
                 is_chop_pair: false,
+                ..Default::default()
             },
         )]);
         let bear_disj_held = eval_mode(
@@ -2505,9 +2731,17 @@ mod tests {
         let mut neutral_btc = sample_asset(103, "BTC", 90_000.0, 90_000.0, 0.00001, 80_000_000.0);
         neutral_btc.open_interest_usdc = 60_000_000.0;
 
+        let mut sol_bars = build_trend_bars(101, 150.0, 0.0, 25, 1.0);
+        for b in &mut sol_bars {
+            b.funding_rate = -0.0012;
+        }
+        let mut avax_bars = build_trend_bars(102, 35.0, 0.0, 25, 1.0);
+        for b in &mut avax_bars {
+            b.funding_rate = 0.0014;
+        }
         let mut bars_by_asset = HashMap::new();
-        bars_by_asset.insert(101, build_trend_bars(101, 150.0, 0.0, 25, 1.0));
-        bars_by_asset.insert(102, build_trend_bars(102, 35.0, 0.0, 25, 1.0));
+        bars_by_asset.insert(101, sol_bars);
+        bars_by_asset.insert(102, avax_bars);
         bars_by_asset.insert(103, build_trend_bars(103, 90_000.0, 0.0, 25, 1.0));
 
         let cfg = AllocatorConfig {
@@ -2554,5 +2788,277 @@ mod tests {
             out.s3_gross_weight, 0.0,
             "Sleeve 4 CARRY_PAIR weights must not be double-counted into s3_gross_weight"
         );
+    }
+
+    #[test]
+    fn test_v22_engine_carry_pair_state_retention_and_compression_exit() {
+        let t0 = 1_700_000_000_000_i64;
+        let hour = 3_600_000_i64;
+        let mk_flat_bars = |id: i64, px: f64, fr: f64| -> Vec<OhlcvBar> {
+            let mut bars = build_trend_bars(id, px, 0.0, 25, 1.0);
+            for b in &mut bars {
+                b.funding_rate = fr;
+            }
+            bars
+        };
+
+        let mut long_a = sample_asset(101, "SOL", 150.0, 150.0, 0.00002, 30_000_000.0);
+        long_a.open_interest_usdc = 25_000_000.0;
+        long_a.updated_at_ms = t0;
+        let mut short_a = sample_asset(102, "AVAX", 35.0, 35.0, 0.00042, 28_000_000.0);
+        short_a.open_interest_usdc = 22_000_000.0;
+        short_a.updated_at_ms = t0;
+
+        let mut bars = HashMap::new();
+        bars.insert(101, mk_flat_bars(101, 150.0, 0.00002));
+        bars.insert(102, mk_flat_bars(102, 35.0, 0.00042));
+
+        let cfg = AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            enable_funding_forecast_model: false,
+            ..Default::default()
+        };
+        let engine = SignalEngine::new(cfg);
+
+        // Cycle 1 (flat): positive-vs-higher-positive spread (4.0 bps/h) opens CARRY_PAIR and records state
+        let ctx1 = PortfolioCycleContext {
+            now_ms: Some(t0),
+            ..Default::default()
+        };
+        let out1 = engine.evaluate_cycle_with_portfolio_context(
+            &[long_a.clone(), short_a.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &ctx1,
+        );
+        let s101 = out1.signals.iter().find(|s| s.asset_id == 101).unwrap();
+        let s102 = out1.signals.iter().find(|s| s.asset_id == 102).unwrap();
+        assert_eq!(s101.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert_eq!(s102.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert_eq!(s101.rebalance_action, ACTION_OPEN_LONG);
+        assert_eq!(s102.rebalance_action, ACTION_OPEN_SHORT);
+
+        // Cycle 2 (+4h): caller passes held weights ONLY (without is_carry_pair); spread narrows from
+        // 4.0 bps to 2.5 bps (>= 0.50 * 4.0 = 2.0 bps). In-memory carry_pair_state retains both legs!
+        short_a.funding_rate_hourly = 0.00027;
+        short_a.updated_at_ms = t0 + 4 * hour;
+        long_a.updated_at_ms = t0 + 4 * hour;
+        bars.insert(102, mk_flat_bars(102, 35.0, 0.00027));
+        let held = HashMap::from([
+            (
+                101,
+                HeldPositionContext {
+                    current_weight: s101.target_weight,
+                    unrealized_pnl_pct: 0.01,
+                    ..Default::default()
+                },
+            ),
+            (
+                102,
+                HeldPositionContext {
+                    current_weight: s102.target_weight,
+                    unrealized_pnl_pct: -0.01,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let ctx2 = PortfolioCycleContext {
+            now_ms: Some(t0 + 4 * hour),
+            ..Default::default()
+        };
+        let out2 = engine.evaluate_cycle_with_portfolio_context(
+            &[long_a.clone(), short_a.clone()],
+            &bars,
+            &held,
+            &[],
+            &ctx2,
+        );
+        let r101 = out2.signals.iter().find(|s| s.asset_id == 101).unwrap();
+        let r102 = out2.signals.iter().find(|s| s.asset_id == 102).unwrap();
+        assert_eq!(r101.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert_eq!(r102.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert_eq!(r101.rebalance_action, ACTION_HOLD);
+        assert_eq!(r102.rebalance_action, ACTION_HOLD);
+
+        // Cycle 3 (+8h): spread compresses to 1.0 bps (< 0.50 * 4.0 = 2.0 bps) -> both legs emit ACTION_CLOSE!
+        short_a.funding_rate_hourly = 0.00012;
+        short_a.updated_at_ms = t0 + 8 * hour;
+        long_a.updated_at_ms = t0 + 8 * hour;
+        bars.insert(102, mk_flat_bars(102, 35.0, 0.00012));
+        let ctx3 = PortfolioCycleContext {
+            now_ms: Some(t0 + 8 * hour),
+            ..Default::default()
+        };
+        let out3 = engine.evaluate_cycle_with_portfolio_context(
+            &[long_a, short_a],
+            &bars,
+            &held,
+            &[],
+            &ctx3,
+        );
+        let c101 = out3.signals.iter().find(|s| s.asset_id == 101).unwrap();
+        let c102 = out3.signals.iter().find(|s| s.asset_id == 102).unwrap();
+        assert_eq!(c101.target_weight, 0.0);
+        assert_eq!(c102.target_weight, 0.0);
+        assert_eq!(c101.rebalance_action, ACTION_CLOSE);
+        assert_eq!(c102.rebalance_action, ACTION_CLOSE);
+    }
+
+    #[test]
+    fn test_v22_engine_portfolio_context_vol_dynamic_budgets_and_venue_funding() {
+        let btc_bars = build_trend_bars(1, 90_000.0, 0.005, 25, 1.2);
+        let sol_bars = build_trend_bars(2, 160.0, 0.015, 25, 2.2);
+        let btc = sample_asset(
+            1,
+            "BTC",
+            btc_bars.last().unwrap().close,
+            90_000.0,
+            0.00001,
+            50_000_000.0,
+        );
+        let sol = sample_asset(
+            2,
+            "SOL",
+            sol_bars.last().unwrap().close * 1.01,
+            160.0,
+            0.00001,
+            25_000_000.0,
+        );
+        let mut bars = HashMap::new();
+        bars.insert(1, btc_bars);
+        bars.insert(2, sol_bars);
+
+        let cfg = AllocatorConfig {
+            portfolio_vol_target: 0.30,
+            vol_target_min_mult: 0.40,
+            vol_target_max_mult: 1.40,
+            max_single_asset_weight: 0.80,
+            max_gross_leverage_x: 3.0,
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = SignalEngine::new(cfg);
+
+        // Realized portfolio vol override (0.25 vs 0.90) scales target weights strictly downward at higher vol
+        let ctx_low_vol = PortfolioCycleContext {
+            realized_portfolio_vol: Some(0.25),
+            ..Default::default()
+        };
+        let ctx_high_vol = PortfolioCycleContext {
+            realized_portfolio_vol: Some(0.90),
+            ..Default::default()
+        };
+        let out_low = engine.evaluate_cycle_with_portfolio_context(
+            &[btc.clone(), sol.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &ctx_low_vol,
+        );
+        let out_high = engine.evaluate_cycle_with_portfolio_context(
+            &[btc.clone(), sol.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &ctx_high_vol,
+        );
+        assert!(
+            out_low.total_gross_weight > out_high.total_gross_weight * 1.5,
+            "Lower realized portfolio vol ({}) must size larger than high vol ({})",
+            out_low.total_gross_weight,
+            out_high.total_gross_weight
+        );
+
+        // Dynamic sleeve performance tilts S1 vs S2 gross weights accordingly
+        let ctx_s1_hot = PortfolioCycleContext {
+            sleeve_performance: Some(SleeveRollingPerformance {
+                sharpe: [2.8, -1.0, 0.0, 0.0],
+                observations: [90, 90, 90, 90],
+                lookback_days: 90,
+            }),
+            ..Default::default()
+        };
+        let ctx_s2_hot = PortfolioCycleContext {
+            sleeve_performance: Some(SleeveRollingPerformance {
+                sharpe: [-1.0, 2.8, 0.0, 0.0],
+                observations: [90, 90, 90, 90],
+                lookback_days: 90,
+            }),
+            ..Default::default()
+        };
+        let out_s1_hot = engine.evaluate_cycle_with_portfolio_context(
+            &[btc.clone(), sol.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &ctx_s1_hot,
+        );
+        let out_s2_hot = engine.evaluate_cycle_with_portfolio_context(
+            &[btc.clone(), sol.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &ctx_s2_hot,
+        );
+        assert!(
+            out_s1_hot.s1_gross_weight > out_s2_hot.s1_gross_weight,
+            "Dynamic allocation must increase S1 gross when S1 Sharpe leads ({} vs {})",
+            out_s1_hot.s1_gross_weight,
+            out_s2_hot.s1_gross_weight
+        );
+        assert!(
+            out_s2_hot.s2_gross_weight > out_s1_hot.s2_gross_weight,
+            "Dynamic allocation must increase S2 gross when S2 Sharpe leads ({} vs {})",
+            out_s2_hot.s2_gross_weight,
+            out_s1_hot.s2_gross_weight
+        );
+
+        // Venue predicted funding override flows into S1 carry score
+        let ctx_neg_pred = PortfolioCycleContext {
+            venue_predicted_funding_by_asset: HashMap::from([(2, -0.0005)]),
+            ..Default::default()
+        };
+        let ctx_pos_pred = PortfolioCycleContext {
+            venue_predicted_funding_by_asset: HashMap::from([(2, 0.0005)]),
+            ..Default::default()
+        };
+        let out_neg = engine.evaluate_cycle_with_portfolio_context(
+            &[btc.clone(), sol.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &ctx_neg_pred,
+        );
+        let out_pos = engine.evaluate_cycle_with_portfolio_context(
+            &[btc, sol],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &ctx_pos_pred,
+        );
+        let sol_neg = out_neg.signals.iter().find(|s| s.asset_id == 2).unwrap();
+        let sol_pos = out_pos.signals.iter().find(|s| s.asset_id == 2).unwrap();
+        assert!(
+            sol_neg.s1_carry_score > sol_pos.s1_carry_score,
+            "Negative venue predicted funding ({}) must raise S1 carry score above positive ({})",
+            sol_neg.s1_carry_score,
+            sol_pos.s1_carry_score
+        );
+    }
+
+    #[test]
+    fn test_v22_engine_tracks_oi_history() {
+        let engine = SignalEngine::default();
+        let t0 = 1_700_000_000_000_i64;
+        engine.record_open_interest(42, t0, 10_000_000.0);
+        assert_eq!(engine.oi_change_1h_pct(42), None);
+        engine.record_open_interest(42, t0 + 3_600_000, 8_800_000.0);
+        assert!((engine.oi_change_1h_pct(42).unwrap() - (-0.12)).abs() < 1e-12);
     }
 }

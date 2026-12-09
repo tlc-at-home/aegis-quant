@@ -27,6 +27,16 @@ const CONFIG_SORT_EXTRACTORS = {
   },
 };
 
+const READONLY_TELEMETRY_CONFIG_KEYS = new Set([
+  'live_exchange_maintenance_margin_usdc',
+  'drawdown_high_watermark_usdc',
+]);
+
+function isReadOnlyConfigKey(key) {
+  const lower = String(key || '').trim().toLowerCase();
+  return isImmutableConfigKey(lower) || READONLY_TELEMETRY_CONFIG_KEYS.has(lower);
+}
+
 const PRIORITY_CONFIG_KEYS = [
   'profit_gate_signal_exits',
   'signal_exit_min_net_profit_pct',
@@ -35,11 +45,32 @@ const PRIORITY_CONFIG_KEYS = [
   'min_position_hold_sec',
   'max_alo_chase_ticks',
   'alo_chase_threshold_bps',
+  'enable_twap_execution',
+  'twap_min_notional_usdc',
+  'twap_min_depth_fraction',
+  'twap_duration_minutes',
+  'twap_randomize',
+  'enable_scale_order_entries',
+  'walk_cost_impact_coeff_bps',
+  'enable_funding_hold_cost_gate',
+  'expected_directional_hold_hours',
+  'funding_exit_timing_enabled',
+  'funding_exit_defer_window_sec',
+  's1_carry_mom_budget',
+  's2_trend_breakout_budget',
   's3_event_reversion_budget',
+  'enable_dynamic_sleeve_allocation',
+  'dynamic_sleeve_lookback_days',
+  'dynamic_sleeve_shrinkage',
   'enable_carry_sleeve',
   's4_carry_budget',
   'carry_max_pairs',
   'carry_min_spread_bps',
+  'carry_min_hold_edge_mult',
+  'carry_spread_compress_exit_ratio',
+  'carry_flip_exit_hours',
+  'carry_sl_pct',
+  'carry_unhedged_max_hold_hours',
   'carry_max_pair_beta_gap',
   'carry_min_oi_usdc',
   'carry_min_day_volume_usdc',
@@ -50,8 +81,18 @@ const PRIORITY_CONFIG_KEYS = [
   'chop_carry_rv_budget',
   'chop_tp_pct',
   'chop_sl_pct',
+  'beta_neutralization_mode',
+  'max_portfolio_sigma_pct',
+  'partial_tp_1r_enabled',
+  'partial_tp_1r_trigger_r',
+  'partial_tp_1r_fraction',
   'risk_capital_cap_usdc',
   'max_daily_drawdown_pct',
+  'drawdown_tier1_pct',
+  'drawdown_tier2_pct',
+  'drawdown_high_watermark_usdc',
+  'min_maintenance_margin_buffer_mult',
+  'live_exchange_maintenance_margin_usdc',
   'min_equity_halt_usdc',
   'risk_per_trade_equity_pct',
   'live_exchange_equity_usdc',
@@ -76,10 +117,18 @@ export function classifyConfigKeyCategory(key) {
   }
   if (
     k === 'enable_carry_sleeve' ||
+    k.startsWith('s1_') ||
+    k.startsWith('s2_') ||
+    k.startsWith('s3_') ||
     k.startsWith('s4_') ||
     k.startsWith('carry_') ||
+    k === 'enable_funding_forecast_model' ||
+    k === 'enable_dynamic_sleeve_allocation' ||
+    k.startsWith('dynamic_sleeve_') ||
     k === 'enable_chop_carry_rv' ||
     k.startsWith('chop_') ||
+    k === 'enable_breadth_regime_gate' ||
+    k.startsWith('breadth_') ||
     k === 'short_bottom_guard_mode' ||
     k === 'solo_s1_max_weight' ||
     k === 'require_s2_confirm_longs_outside_bull' ||
@@ -88,7 +137,17 @@ export function classifyConfigKeyCategory(key) {
   ) {
     return 'sleeves';
   }
+  if (k.startsWith('backtest_')) {
+    return 'execution';
+  }
   if (
+    k === 'beta_neutralization_mode' ||
+    k === 'enable_beta_neutralization' ||
+    k === 'max_portfolio_sigma_pct' ||
+    k.startsWith('partial_tp_1r_') ||
+    k.startsWith('drawdown_') ||
+    k === 'live_exchange_maintenance_margin_usdc' ||
+    k === 'min_maintenance_margin_buffer_mult' ||
     k === 'max_open_positions' ||
     k === 'min_entry_interval_sec' ||
     k === 'min_position_hold_sec' ||
@@ -116,6 +175,14 @@ export function classifyConfigKeyCategory(key) {
   }
   if (
     k.startsWith('trading_run_mode') ||
+    k === 'enable_funding_hold_cost_gate' ||
+    k === 'expected_directional_hold_hours' ||
+    k.startsWith('funding_exit_') ||
+    k.startsWith('funding_entry_') ||
+    k.startsWith('enable_twap_') ||
+    k.startsWith('twap_') ||
+    k === 'enable_scale_order_entries' ||
+    k.startsWith('walk_cost_') ||
     k.startsWith('max_alo_') ||
     k.startsWith('alo_') ||
     k.startsWith('entry_ioc_') ||
@@ -143,15 +210,6 @@ export function classifyConfigKeyCategory(key) {
     k.includes('volume')
   ) {
     return 'execution';
-  }
-  if (
-    k.startsWith('s1_') ||
-    k.startsWith('s2_') ||
-    k.startsWith('s3_') ||
-    k === 'enable_breadth_regime_gate' ||
-    k.startsWith('breadth_')
-  ) {
-    return 'sleeves';
   }
   if (k.includes('alert') || k.includes('telegram') || k.includes('discord')) {
     return 'alerts';
@@ -226,7 +284,7 @@ function buildInlineConfigControlNode(row, idPrefix, rowIdx = 0) {
   const safeSlug = key.replace(/[^a-zA-Z0-9_-]/g, '_');
   const inputId = `${idPrefix}-cfg-input-${rowIdx}-${safeSlug}`;
 
-  if (isImmutableConfigKey(key)) {
+  if (isReadOnlyConfigKey(key)) {
     return h('span', {
       className: 'pnl-flat',
       title: 'Immutable security policy or internal state key',
@@ -247,6 +305,8 @@ function buildInlineConfigControlNode(row, idPrefix, rowIdx = 0) {
     enumOptions = ['follower', 'operator', 'none'];
   } else if (key === 'short_bottom_guard_mode') {
     enumOptions = ['disjunctive', 'bear_conjunctive', 'conjunctive'];
+  } else if (key === 'beta_neutralization_mode') {
+    enumOptions = ['subspace_projection', 'btc_hedge_leg', 'beta_tilt'];
   } else if (vtype === 'bool' || val === 'true' || val === 'false') {
     enumOptions = ['true', 'false'];
   }

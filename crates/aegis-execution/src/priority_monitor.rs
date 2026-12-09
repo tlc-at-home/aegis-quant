@@ -22,11 +22,14 @@ use crate::ws_client::WsStateCache;
 use aegis_alerts::{format_position_closed_html, AlertEngine, PositionClosedAlert};
 use aegis_core::{
     now_ms, parse_hl_f64, parse_hl_i64_opt, parse_hl_u64_opt, round_dp, AegisError, ConfigMap,
-    ExchangeAsset, HeldAssetView, OrderSide, PriorityMonitorHealth, Result,
+    ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderSide, PriorityMonitorHealth, Result,
 };
 use aegis_db::DatabaseManager;
-use aegis_risk::{is_earning_chop_carry, RiskEngine, StopEvaluationInput};
-use aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR;
+use aegis_risk::{
+    evaluate_1s_position_lifecycle_with_partial, is_earning_chop_carry, RiskEngine,
+    StopEvaluationInput,
+};
+use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -49,6 +52,70 @@ const EXCHANGE_FLAT_SLICE_MAX_GAP_MS: i64 = 60_000;
 pub const HEALTH_PERSIST_HEARTBEAT_MS: i64 = 10_000;
 const UNFILLED_BREACH_ALERT_THROTTLE_MS: i64 = 300_000;
 const MAX_TICK_ERROR_ITEMS: usize = 20;
+
+/// Canonical `order_audit.reason` tag persisted for 1R partial take-profit trims (`v2.2`).
+pub const PARTIAL_TP_1R_REASON: &str = "PARTIAL_TP_1R";
+
+/// Extracts the set of `position_id`s that have already taken a 1R partial TP from `order_audit`.
+pub fn seed_partial_tp_taken_from_audits(audits: &[OrderAuditRecord]) -> HashSet<i64> {
+    audits
+        .iter()
+        .filter(|a| a.position_id > 0 && a.reason.trim() == PARTIAL_TP_1R_REASON)
+        .map(|a| a.position_id)
+        .collect()
+}
+
+/// Computes `(trim_qty, remaining_qty)` for a 1R partial profit-taking trim on a directional `OPEN` position.
+///
+/// Requires both `trim_qty * mark_price >= min_order_notional_usdc` and
+/// `remaining_qty * mark_price >= 2.0 * min_order_notional_usdc` so neither the partial trim nor
+/// the remaining runner becomes dust.
+pub fn compute_partial_tp_1r_quantities(
+    total_qty: f64,
+    mark_price: f64,
+    lot_step_size: f64,
+    sz_decimals: u32,
+    partial_fraction: f64,
+    min_order_notional_usdc: f64,
+) -> Option<(f64, f64)> {
+    if !total_qty.is_finite()
+        || total_qty <= 0.0
+        || !mark_price.is_finite()
+        || mark_price <= 0.0
+        || !partial_fraction.is_finite()
+        || partial_fraction <= 0.0
+        || partial_fraction >= 1.0
+    {
+        return None;
+    }
+    let min_notional = if min_order_notional_usdc.is_finite() {
+        min_order_notional_usdc.max(10.0)
+    } else {
+        12.0
+    };
+    let frac = partial_fraction.clamp(0.10, 0.75);
+    let trim_qty = snap_to_lot(total_qty * frac, lot_step_size, sz_decimals, true);
+    let remaining_qty = snap_to_lot(
+        (total_qty - trim_qty).max(0.0),
+        lot_step_size,
+        sz_decimals,
+        true,
+    );
+    if !trim_qty.is_finite()
+        || trim_qty <= 0.0
+        || !remaining_qty.is_finite()
+        || remaining_qty <= 0.0
+    {
+        return None;
+    }
+    if trim_qty * mark_price + 1e-9 < min_notional {
+        return None;
+    }
+    if remaining_qty * mark_price + 1e-9 < 2.0 * min_notional {
+        return None;
+    }
+    Some((trim_qty, remaining_qty))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StopSyncDecision {
@@ -188,6 +255,16 @@ struct PendingTpslItem {
     replace_sl: bool,
 }
 
+#[derive(Clone)]
+struct PendingPartialTpItem {
+    held: HeldAssetView,
+    asset: Option<ExchangeAsset>,
+    side: OrderSide,
+    live_mark: f64,
+    trim_qty: f64,
+    remaining_qty: f64,
+}
+
 /// 1-Second High-Frequency Priority Position & Active Order Monitor.
 #[derive(Clone)]
 pub struct PriorityMonitor {
@@ -199,6 +276,8 @@ pub struct PriorityMonitor {
     unfilled_breaches: Arc<Mutex<HashMap<i64, UnfilledBreachState>>>,
     last_confirmed_open_ms: Arc<Mutex<HashMap<i64, i64>>>,
     consecutive_adverse_basis_sl_ticks: Arc<Mutex<HashMap<i64, u32>>>,
+    partial_tp_taken_pids: Arc<Mutex<HashSet<i64>>>,
+    partial_tp_seeded: Arc<Mutex<bool>>,
     health_state: Arc<Mutex<SurveillanceHealthState>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
     ws_cache: Option<Arc<WsStateCache>>,
@@ -211,6 +290,10 @@ impl PriorityMonitor {
         chaser: OrderChaser,
         alerts: AlertEngine,
     ) -> Self {
+        let (seeded_pids, is_seeded) = match db.list_recent_order_audits(500) {
+            Ok(audits) => (seed_partial_tp_taken_from_audits(&audits), true),
+            Err(_) => (HashSet::new(), false),
+        };
         Self {
             db,
             http,
@@ -220,10 +303,38 @@ impl PriorityMonitor {
             unfilled_breaches: Arc::new(Mutex::new(HashMap::new())),
             last_confirmed_open_ms: Arc::new(Mutex::new(HashMap::new())),
             consecutive_adverse_basis_sl_ticks: Arc::new(Mutex::new(HashMap::new())),
+            partial_tp_taken_pids: Arc::new(Mutex::new(seeded_pids)),
+            partial_tp_seeded: Arc::new(Mutex::new(is_seeded)),
             health_state: Arc::new(Mutex::new(SurveillanceHealthState::default())),
             alert_wakeup_tx: None,
             ws_cache: None,
         }
+    }
+
+    /// Lazily seeds `partial_tp_taken_pids` from `order_audit` (`reason = 'PARTIAL_TP_1R'`)
+    /// if the table was not yet ready at construction time (zero DDL).
+    fn ensure_partial_tp_seeded(&self) {
+        let mut seeded_flag = self.partial_tp_seeded.lock();
+        if *seeded_flag {
+            return;
+        }
+        if let Ok(audits) = self.db.list_recent_order_audits(500) {
+            let pids = seed_partial_tp_taken_from_audits(&audits);
+            if !pids.is_empty() {
+                self.partial_tp_taken_pids.lock().extend(pids);
+            }
+            *seeded_flag = true;
+        }
+    }
+
+    /// Returns `true` when `position_id` has already taken its 1R partial take-profit trim.
+    pub fn is_partial_tp_taken(&self, position_id: i64) -> bool {
+        self.partial_tp_taken_pids.lock().contains(&position_id)
+    }
+
+    /// Marks `position_id` as having taken its 1R partial take-profit trim.
+    pub fn mark_partial_tp_taken(&self, position_id: i64) {
+        self.partial_tp_taken_pids.lock().insert(position_id);
     }
 
     /// Attaches an optional bounded wakeup sender for non-blocking background alert dispatch (`R14-L5`).
@@ -561,6 +672,7 @@ impl PriorityMonitor {
             PendingPassiveClose,
         )> = Vec::new();
         let mut triggered_exits: Vec<TriggeredExitItem> = Vec::new();
+        let mut partial_tp_items: Vec<PendingPartialTpItem> = Vec::new();
         let mut pos_updates: Vec<(i64, f64, f64)> = Vec::new();
         let mut tpsl_syncs: Vec<PendingTpslItem> = Vec::new();
         let mut failed_position_ids: HashSet<i64> = HashSet::new();
@@ -622,15 +734,25 @@ impl PriorityMonitor {
                 }
             }
             report.open_holdings_checked = held.len();
-            let chop_pids = if held.is_empty() {
-                HashSet::new()
+            if !held.is_empty() {
+                self.ensure_partial_tp_seeded();
+            }
+            let (chop_pids, carry_pids) = if held.is_empty() {
+                (HashSet::new(), HashSet::new())
             } else {
-                self.db
-                    .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
-                    .unwrap_or_default()
+                (
+                    self.db
+                        .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
+                        .unwrap_or_default(),
+                    self.db
+                        .list_active_chop_position_ids(TRIGGER_CARRY_PAIR)
+                        .unwrap_or_default(),
+                )
             };
             let chop_risk =
                 (!chop_pids.is_empty()).then(|| RiskEngine::new(risk.limits.for_chop_carry_rv()));
+            let carry_risk =
+                (!carry_pids.is_empty()).then(|| RiskEngine::new(risk.limits.for_carry_pair()));
             for h in &held {
                 active_open_ids.insert(h.position_id);
                 if let Some(pending) = self.passive_closes.get(h.position_id) {
@@ -716,8 +838,11 @@ impl PriorityMonitor {
                     .filter(|&p| p > 0.0)
                     .unwrap_or(h.mark_price);
                 let is_chop = chop_pids.contains(&h.position_id);
+                let is_carry = !is_chop && carry_pids.contains(&h.position_id);
                 let eff_risk = if is_chop {
                     chop_risk.as_ref().unwrap_or(&risk)
+                } else if is_carry {
+                    carry_risk.as_ref().unwrap_or(&risk)
                 } else {
                     &risk
                 };
@@ -748,21 +873,28 @@ impl PriorityMonitor {
                 } else {
                     Some(raw_held_duration_ms)
                 };
-                let eval = eff_risk.evaluate_1s_position_lifecycle(&StopEvaluationInput {
-                    side,
-                    entry_price: h.entry_price,
-                    mark_price: live_mark,
-                    quantity: h.quantity,
-                    current_stop_px: h.protective_stop_px,
-                    current_tp_px: h.take_profit_px,
-                    highest_price_seen: h.highest_price_seen,
-                    lowest_price_seen: h.lowest_price_seen,
-                    atr_opt,
-                    tick_size,
-                    check_tp: true,
-                    held_duration_ms,
-                    entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
-                });
+                let already_taken_partial = is_chop
+                    || is_carry
+                    || self.partial_tp_taken_pids.lock().contains(&h.position_id);
+                let eval = evaluate_1s_position_lifecycle_with_partial(
+                    StopEvaluationInput {
+                        side,
+                        entry_price: h.entry_price,
+                        mark_price: live_mark,
+                        quantity: h.quantity,
+                        current_stop_px: h.protective_stop_px,
+                        current_tp_px: h.take_profit_px,
+                        highest_price_seen: h.highest_price_seen,
+                        lowest_price_seen: h.lowest_price_seen,
+                        atr_opt,
+                        tick_size,
+                        check_tp: true,
+                        held_duration_ms,
+                        entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
+                    },
+                    &eff_risk.limits,
+                    already_taken_partial,
+                );
 
                 let is_sl_trigger = eval.triggered
                     && eval
@@ -900,6 +1032,29 @@ impl PriorityMonitor {
                     if decision.count_ratchet {
                         report.stops_ratcheted += 1;
                     }
+                    if eval.partial_tp_1r_triggered && !is_chop && !is_carry {
+                        let lot = asset_opt.as_ref().map(|a| a.lot_step_size).unwrap_or(0.01);
+                        let sz_dec = asset_opt.as_ref().map(|a| a.sz_decimals).unwrap_or(2);
+                        if let Some((trim_qty, remaining_qty)) = compute_partial_tp_1r_quantities(
+                            h.quantity,
+                            live_mark,
+                            lot,
+                            sz_dec,
+                            eff_risk.limits.partial_tp_1r_fraction,
+                            eff_risk.limits.min_order_notional_usdc,
+                        ) {
+                            self.partial_tp_taken_pids.lock().insert(h.position_id);
+                            partial_tp_items.push(PendingPartialTpItem {
+                                held: h.clone(),
+                                asset: asset_opt.clone(),
+                                side,
+                                live_mark,
+                                trim_qty,
+                                remaining_qty,
+                            });
+                        }
+                    }
+
                     if decision.should_sync_tpsl {
                         if let Some(asset) = asset_opt {
                             tpsl_syncs.push(PendingTpslItem {
@@ -998,6 +1153,21 @@ impl PriorityMonitor {
             }
         }
 
+        // Phase 4C2: Unlocked execution of 1R partial profit-taking trims (`v2.2`)
+        for item in partial_tp_items {
+            if let Err(e) = self.execute_partial_tp_1r(&item, is_live_exchange, &risk, &cfg) {
+                report.open_holding_errors += 1;
+                failed_position_ids.insert(item.held.position_id);
+                Self::push_tick_error(
+                    &mut report,
+                    "partial_tp_1r",
+                    Some(item.held.position_id),
+                    Some(item.held.symbol.clone()),
+                    &e.to_string(),
+                );
+            }
+        }
+
         // Phase 4D: Unlocked batched TP/SL synchronization (`Sec. 11`, `P0-Risk` Defect #6, `R14-H3`)
         if !tpsl_syncs.is_empty() {
             let reqs: Vec<TpslSyncRequest<'_>> = tpsl_syncs
@@ -1073,6 +1243,9 @@ impl PriorityMonitor {
         self.consecutive_adverse_basis_sl_ticks
             .lock()
             .retain(|pid, _| active_open_ids.contains(pid));
+        self.partial_tp_taken_pids
+            .lock()
+            .retain(|pid| active_open_ids.contains(pid));
         self.passive_closes.prune_to_active(&active_open_ids);
         self.chaser.prune_scale_in_anchors(&active_open_ids);
         self.chaser.prune_tracking_maps(&active_working_ids);
@@ -1086,6 +1259,165 @@ impl PriorityMonitor {
         );
 
         Ok(report)
+    }
+
+    fn execute_partial_tp_1r(
+        &self,
+        item: &PendingPartialTpItem,
+        is_live_exchange: bool,
+        risk: &RiskEngine,
+        cfg: &ConfigMap,
+    ) -> Result<()> {
+        let pid = item.held.position_id;
+        let maker_fee_bps = risk.limits.maker_fee_bps.max(0.0);
+
+        if !is_live_exchange {
+            let fee_usdc = round_dp(
+                item.trim_qty * item.live_mark * (maker_fee_bps / 10_000.0),
+                4,
+            );
+            let _guard = acquire_execution_lock();
+            if self
+                .db
+                .get_position_by_id(pid)?
+                .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
+            {
+                let _ = self.db.record_partial_position_exit(
+                    pid,
+                    item.trim_qty,
+                    item.remaining_qty,
+                    item.live_mark,
+                    fee_usdc,
+                    PARTIAL_TP_1R_REASON,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let pk = cfg.get_str("private_key", "");
+        let Some(asset) = item.asset.as_ref() else {
+            self.partial_tp_taken_pids.lock().remove(&pid);
+            return Ok(());
+        };
+        if pk.trim().is_empty() {
+            self.partial_tp_taken_pids.lock().remove(&pid);
+            return Ok(());
+        }
+        let l2_bbo = self
+            .ws_cache
+            .as_ref()
+            .and_then(|c| c.get_fresh_l2_bbo(&asset.coin))
+            .or_else(|| self.http.fetch_l2_book(&asset.coin, cfg).ok().flatten());
+        let live_szi = if item.side == OrderSide::Long {
+            item.trim_qty
+        } else {
+            -item.trim_qty
+        };
+        let cloid_prefix = format!("v2-ptp1r-{pid}");
+        match place_passive_reduce_only_close_order(
+            &self.http,
+            Some(&self.db),
+            &pk,
+            cfg,
+            asset,
+            pid,
+            live_szi,
+            item.live_mark,
+            l2_bbo,
+            maker_fee_bps,
+            None,
+            &cloid_prefix,
+        ) {
+            Ok(PassiveClosePlacement::Filled {
+                fill_px,
+                filled_qty,
+                fee_usdc,
+                ..
+            }) => {
+                let closed_qty = filled_qty.min(item.held.quantity);
+                let new_rem = snap_to_lot(
+                    (item.held.quantity - closed_qty).max(0.0),
+                    asset.lot_step_size,
+                    asset.sz_decimals,
+                    true,
+                );
+                if closed_qty > 1e-9 && new_rem > 1e-9 {
+                    {
+                        let _guard = acquire_execution_lock();
+                        if self
+                            .db
+                            .get_position_by_id(pid)?
+                            .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
+                        {
+                            let _ = self.db.record_partial_position_exit(
+                                pid,
+                                closed_qty,
+                                new_rem,
+                                round_dp(fill_px, 6),
+                                round_dp(fee_usdc, 4),
+                                PARTIAL_TP_1R_REASON,
+                            )?;
+                        }
+                    }
+                    let _ = self.chaser.ensure_exchange_tpsl_orders(
+                        pid,
+                        asset,
+                        item.side,
+                        new_rem,
+                        fill_px,
+                        item.held.protective_stop_px,
+                        item.held.take_profit_px,
+                        item.held.protective_stop_oid.as_deref(),
+                        item.held.take_profit_oid.as_deref(),
+                        true,
+                        true,
+                        None,
+                        cfg,
+                    );
+                }
+                Ok(())
+            }
+            Ok(PassiveClosePlacement::Resting {
+                oid,
+                eoid,
+                cloid,
+                limit_px,
+            }) => {
+                self.passive_closes.insert(PendingPassiveClose {
+                    position_id: pid,
+                    asset_id: asset.id,
+                    oid,
+                    eoid,
+                    cloid,
+                    limit_px,
+                    initial_limit_px: limit_px,
+                    initial_qty: item.trim_qty,
+                    last_open_abs_qty: item.held.quantity,
+                    placed_at_ms: now_ms(),
+                    exit_reason: PARTIAL_TP_1R_REASON.to_string(),
+                    is_tp: true,
+                    is_partial_reduce: true,
+                    min_limit_px_floor_or_cap: None,
+                    cooldown_sec_override: Some(0),
+                    reprice_count: 0,
+                });
+                Ok(())
+            }
+            Ok(PassiveClosePlacement::Rejected(reason)) => {
+                tracing::debug!(
+                    position_id = pid,
+                    symbol = %item.held.symbol,
+                    reason = %reason,
+                    "Passive 1R partial TP placement rejected; clearing latch for retry"
+                );
+                self.partial_tp_taken_pids.lock().remove(&pid);
+                Ok(())
+            }
+            Err(err) => {
+                self.partial_tp_taken_pids.lock().remove(&pid);
+                Err(err)
+            }
+        }
     }
 
     fn push_tick_error(
@@ -3688,6 +4020,98 @@ mod tests {
             near_cd.remaining_seconds >= 1790,
             "expected >= 1790s chop TP cooldown, got {}",
             near_cd.remaining_seconds
+        );
+    }
+
+    #[test]
+    fn test_v22_partial_tp_1r_latch_audit_seeding_and_quantities() {
+        let audits = vec![
+            OrderAuditRecord {
+                id: 1,
+                position_id: 42,
+                asset_id: 1,
+                client_order_id: "coid-42".to_string(),
+                side: "LONG".to_string(),
+                from_state: "FILLED_OPEN".to_string(),
+                to_state: "PARTIAL_CLOSE".to_string(),
+                requested_qty: 4.5,
+                filled_qty: 4.5,
+                limit_price: 104.0,
+                avg_fill_price: 104.0,
+                reserved_usdc: 0.0,
+                committed_usdc: 550.0,
+                fees_usdc: 0.07,
+                reason: PARTIAL_TP_1R_REASON.to_string(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+            },
+            OrderAuditRecord {
+                id: 2,
+                position_id: 99,
+                asset_id: 2,
+                client_order_id: "coid-99".to_string(),
+                side: "LONG".to_string(),
+                from_state: "FILLED_OPEN".to_string(),
+                to_state: "PARTIAL_CLOSE".to_string(),
+                requested_qty: 1.0,
+                filled_qty: 1.0,
+                limit_price: 50.0,
+                avg_fill_price: 50.0,
+                reserved_usdc: 0.0,
+                committed_usdc: 200.0,
+                fees_usdc: 0.01,
+                reason: "REDUCE".to_string(),
+                created_at_ms: 1_700_000_001_000,
+                updated_at_ms: 1_700_000_001_000,
+            },
+        ];
+        let seeded = seed_partial_tp_taken_from_audits(&audits);
+        assert!(seeded.contains(&42));
+        assert!(!seeded.contains(&99));
+
+        // Large enough position ($100 at $10/unit = 10 units, min=$12):
+        // trim = 4.5 units ($45 >= $12), remaining = 5.5 units ($55 >= 2 * $12 = $24)
+        let (trim, rem) = compute_partial_tp_1r_quantities(10.0, 10.0, 0.1, 1, 0.45, 12.0)
+            .expect("eligible position should yield partial trim");
+        assert!((trim - 4.5).abs() < 1e-9);
+        assert!((rem - 5.5).abs() < 1e-9);
+
+        // Small position ($35 total -> remaining $19.25 < 2 * $12 = $24) must skip partial TP
+        assert!(compute_partial_tp_1r_quantities(3.5, 10.0, 0.1, 1, 0.45, 12.0).is_none());
+
+        // Lifecycle evaluation triggers once when already_taken=false and latches off when true
+        let limits = aegis_risk::RiskLimitsConfig::default();
+        let input = StopEvaluationInput {
+            side: OrderSide::Long,
+            entry_price: 100.0,
+            mark_price: 104.2, // > +1.0R where entry_r0 = 4.0
+            quantity: 10.0,
+            current_stop_px: 96.0,
+            current_tp_px: 112.0,
+            highest_price_seen: 104.2,
+            lowest_price_seen: 100.0,
+            atr_opt: None,
+            tick_size: 0.01,
+            check_tp: true,
+            held_duration_ms: Some(60_000),
+            entry_r0: Some(4.0),
+        };
+        let first_eval = evaluate_1s_position_lifecycle_with_partial(input, &limits, false);
+        assert!(!first_eval.triggered);
+        assert!(
+            first_eval.partial_tp_1r_triggered,
+            "directional position at >= 1R must trigger 1R partial TP"
+        );
+        let second_eval = evaluate_1s_position_lifecycle_with_partial(input, &limits, true);
+        assert!(
+            !second_eval.partial_tp_1r_triggered,
+            "latched position must not re-trigger 1R partial TP"
+        );
+        let carry_eval =
+            evaluate_1s_position_lifecycle_with_partial(input, &limits.for_carry_pair(), false);
+        assert!(
+            !carry_eval.partial_tp_1r_triggered,
+            "carry pair limits must disable 1R partial TP"
         );
     }
 }

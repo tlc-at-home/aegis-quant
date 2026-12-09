@@ -18,12 +18,14 @@ use crate::http_client::{
 };
 use crate::lock_guard::acquire_execution_lock;
 use crate::market_watcher::{MarketScanReport, MarketWatcher};
-use crate::order_chaser::{EntryUrgency, NewWorkingOrderRequest, OrderChaser};
+use crate::order_chaser::{
+    cap_order_notional_by_walk_cost, EntryUrgency, NewWorkingOrderRequest, OrderChaser,
+};
 use crate::priority_monitor::{PriorityMonitor, PriorityTickReport};
 use crate::reconcile::{
     AuxiliarySyncWorker, CutoverReconcileReport, CutoverReconciler, AUX_SYNC_INTERVAL_MS,
 };
-use crate::signing::{snap_to_lot, CancelWire};
+use crate::signing::{build_scale_order_wires, build_twap_order_wire, snap_to_lot, CancelWire};
 use crate::ws_client::{
     build_ws_subscription_set_from_db, has_explicit_loopback_ws_url, should_enable_ws_manager,
     HyperliquidWsManager, WsStateCache, WsSubscriptionSet, WsTimingConfig,
@@ -37,18 +39,21 @@ use aegis_core::{
     timeframe_to_ms, AegisError, ConfigMap, ExchangeAsset, HeldAssetView, OhlcvBar, OrderSide,
     OrderedAssetView, PortfolioSnapshot, PositionRecord, PositionStatus, Result, TradingRunMode,
 };
-use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput};
-use aegis_risk::RiskEngine;
+use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput, WorkingOrderInput};
+use aegis_risk::{
+    compute_covariance_matrix_30d, evaluate_graduated_drawdown, DrawdownTier, RiskEngine,
+};
 use aegis_signals::{
-    effective_early_loser_threshold, BarCloseCache, HeldPositionContext, SignalCycleOutput,
-    SignalEngine, SleeveSignalInput, ACTION_CLOSE, ACTION_COOLDOWN_BLOCKED, ACTION_FLIP,
-    ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE, TRIGGER_CARRY_PAIR,
-    TRIGGER_CHOP_CARRY_RV_PAIR,
+    compute_portfolio_ewma_vol, effective_early_loser_threshold, AllocatorConfig,
+    HeldPositionContext, PortfolioCycleContext, SignalCycleOutput, SignalEngine,
+    SleeveRollingPerformance, SleeveSignalInput, ACTION_CLOSE, ACTION_COOLDOWN_BLOCKED,
+    ACTION_FLIP, ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE,
+    TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR,
 };
 use parking_lot::{Mutex, ReentrantMutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -1022,6 +1027,629 @@ pub fn evaluate_reduce_hysteresis_gate(
     Ok(())
 }
 
+/// Funding-aware exit timing disposition for non-urgent signal `ACTION_CLOSE` / `ACTION_REDUCE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FundingExitTimingAction {
+    ProceedNormal,
+    DeferForFavorableFunding,
+    AccelerateImmediateIoc,
+}
+
+/// Evaluates funding-aware exit timing for a non-urgent signal exit (`ACTION_CLOSE` / `ACTION_REDUCE`).
+/// Strictly skipped (`ProceedNormal`) for urgent exits (SL, TP, early-loser, flip, emergency).
+pub fn evaluate_funding_exit_timing(
+    side: OrderSide,
+    funding_rate_hourly: f64,
+    now_ms_val: i64,
+    defer_window_sec: i64,
+    defer_min_rate_hourly: f64,
+    is_urgent_exit: bool,
+) -> FundingExitTimingAction {
+    if is_urgent_exit || !funding_rate_hourly.is_finite() {
+        return FundingExitTimingAction::ProceedNormal;
+    }
+    let ms_to_settlement = 3_600_000_i64 - now_ms_val.rem_euclid(3_600_000);
+    let signed_funding = side.sign() * funding_rate_hourly;
+    if ms_to_settlement <= 300_000 && signed_funding >= 0.0003 {
+        return FundingExitTimingAction::AccelerateImmediateIoc;
+    }
+    let min_rate = if defer_min_rate_hourly.is_finite() {
+        defer_min_rate_hourly.max(0.0)
+    } else {
+        0.0001
+    };
+    let window_ms = defer_window_sec.clamp(0, 3_600) * 1000;
+    if window_ms > 0 && ms_to_settlement <= window_ms && signed_funding <= -min_rate {
+        return FundingExitTimingAction::DeferForFavorableFunding;
+    }
+    FundingExitTimingAction::ProceedNormal
+}
+
+/// Evaluates the v2.2 funding hold-cost vs expected gross-edge gate for fresh directional S1/S2 entries.
+///
+/// Rejects (`false`) when `expected_adverse_hourly * hold_hours > 0.5 * expected_gross_edge_pct`,
+/// where `expected_gross_edge_pct = (tp_dist_frac * 0.44 - stop_dist_frac * 0.56).max(0.0018)`.
+pub fn passes_funding_hold_cost_gate(
+    side: OrderSide,
+    expected_hourly_funding: f64,
+    hold_hours: f64,
+    tp_dist_frac: f64,
+    stop_dist_frac: f64,
+) -> bool {
+    if !expected_hourly_funding.is_finite() || !hold_hours.is_finite() || hold_hours <= 0.0 {
+        return true;
+    }
+    let expected_adverse_hourly = (side.sign() * expected_hourly_funding).max(0.0);
+    if expected_adverse_hourly <= 0.0 {
+        return true;
+    }
+    let tp = if tp_dist_frac.is_finite() {
+        tp_dist_frac.max(0.0)
+    } else {
+        0.0
+    };
+    let sl = if stop_dist_frac.is_finite() {
+        stop_dist_frac.max(0.0)
+    } else {
+        0.0
+    };
+    let expected_gross_edge_pct = (tp * 0.44 - sl * 0.56).max(0.0018);
+    expected_adverse_hourly * hold_hours <= 0.5 * expected_gross_edge_pct + 1e-12
+}
+
+/// Counts active (`OPEN` + `WORKING`) `TRIGGER_CARRY_PAIR` long and short legs.
+pub fn count_active_carry_legs(
+    held: &[HeldAssetView],
+    ordered: &[OrderedAssetView],
+    carry_pids: &HashSet<i64>,
+) -> (usize, usize) {
+    if carry_pids.is_empty() {
+        return (0, 0);
+    }
+    let mut longs = 0usize;
+    let mut shorts = 0usize;
+    for h in held {
+        if !carry_pids.contains(&h.position_id) {
+            continue;
+        }
+        match OrderSide::parse(&h.side) {
+            Ok(OrderSide::Long) => longs += 1,
+            Ok(OrderSide::Short) => shorts += 1,
+            Err(_) => {}
+        }
+    }
+    for o in ordered {
+        if !carry_pids.contains(&o.position_id) {
+            continue;
+        }
+        match OrderSide::parse(&o.side) {
+            Ok(OrderSide::Long) => longs += 1,
+            Ok(OrderSide::Short) => shorts += 1,
+            Err(_) => {}
+        }
+    }
+    (longs, shorts)
+}
+
+/// Returns `true` when `sig` is a `TRIGGER_CARRY_PAIR` leg on the opposite side of an imbalanced
+/// active carry book (`long_count != short_count`).
+pub fn is_carry_hedge_leg_signal(
+    sig: &SleeveSignalInput,
+    active_carry_long_count: usize,
+    active_carry_short_count: usize,
+) -> bool {
+    if sig.event_trigger.as_deref() != Some(TRIGGER_CARRY_PAIR) {
+        return false;
+    }
+    if sig.target_weight > 0.0 {
+        active_carry_short_count > active_carry_long_count
+    } else if sig.target_weight < 0.0 {
+        active_carry_long_count > active_carry_short_count
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when enough portfolio slots remain (`active + working_placed + 2 <= max_open_positions`)
+/// to open the first leg of a new two-legged delta-neutral carry pair.
+#[inline]
+pub fn has_capacity_for_new_carry_pair(
+    active_asset_count: usize,
+    working_placed: usize,
+    max_open_positions: usize,
+) -> bool {
+    active_asset_count
+        .saturating_add(working_placed)
+        .saturating_add(2)
+        <= max_open_positions
+}
+
+/// Finds `OPEN` `TRIGGER_CARRY_PAIR` position IDs that remain unhedged beyond `max_hold_hours`.
+///
+/// Matches the oldest `min(longs, shorts)` legs chronologically as hedged pairs so newly opened
+/// unpaired legs never prematurely close an older hedged pair; any surplus unpaired `OPEN` leg
+/// whose age meets or exceeds `max_hold_hours` is returned for auto-close.
+pub fn find_stale_unhedged_carry_leg_ids(
+    held: &[HeldAssetView],
+    ordered: &[OrderedAssetView],
+    carry_pids: &HashSet<i64>,
+    now: i64,
+    max_hold_hours: f64,
+) -> Vec<i64> {
+    if carry_pids.is_empty() || !max_hold_hours.is_finite() || max_hold_hours <= 0.0 {
+        return Vec::new();
+    }
+    let max_hold_ms = (max_hold_hours * 3_600_000.0).round() as i64;
+    if max_hold_ms <= 0 {
+        return Vec::new();
+    }
+    let mut long_legs: Vec<(i64, i64, bool)> = Vec::new();
+    let mut short_legs: Vec<(i64, i64, bool)> = Vec::new();
+
+    for h in held {
+        if !carry_pids.contains(&h.position_id) {
+            continue;
+        }
+        let epoch_ms = h.opened_at_ms.unwrap_or(h.created_at_ms);
+        match OrderSide::parse(&h.side) {
+            Ok(OrderSide::Long) => long_legs.push((epoch_ms, h.position_id, true)),
+            Ok(OrderSide::Short) => short_legs.push((epoch_ms, h.position_id, true)),
+            Err(_) => {}
+        }
+    }
+    for o in ordered {
+        if !carry_pids.contains(&o.position_id) {
+            continue;
+        }
+        match OrderSide::parse(&o.side) {
+            Ok(OrderSide::Long) => long_legs.push((o.created_at_ms, o.position_id, false)),
+            Ok(OrderSide::Short) => short_legs.push((o.created_at_ms, o.position_id, false)),
+            Err(_) => {}
+        }
+    }
+
+    if long_legs.len() == short_legs.len() {
+        return Vec::new();
+    }
+    let paired_count = long_legs.len().min(short_legs.len());
+    let surplus = if long_legs.len() > short_legs.len() {
+        &mut long_legs
+    } else {
+        &mut short_legs
+    };
+    surplus.sort_by_key(|&(ts, pid, _)| (ts, pid));
+
+    let mut stale_ids = Vec::new();
+    for &(epoch_ms, pid, is_open) in surplus.iter().skip(paired_count) {
+        if is_open && epoch_ms > 0 && now.saturating_sub(epoch_ms) >= max_hold_ms {
+            stale_ids.push(pid);
+        }
+    }
+    stale_ids
+}
+
+/// Computes realized annualized portfolio EWMA volatility from recent `PortfolioSnapshot` rows
+/// by bucketing uncapped equity onto `bar_hours` intervals over the trailing `span_days` window.
+pub fn compute_realized_portfolio_vol_from_snapshots(
+    snapshots: &[PortfolioSnapshot],
+    bar_hours: f64,
+    span_days: f64,
+) -> Option<f64> {
+    if snapshots.len() < 11
+        || !bar_hours.is_finite()
+        || bar_hours <= 0.0
+        || !span_days.is_finite()
+        || span_days <= 0.0
+    {
+        return None;
+    }
+    let bucket_ms = (bar_hours * 3_600_000.0).round() as i64;
+    if bucket_ms <= 0 {
+        return None;
+    }
+    let max_ts = snapshots.iter().map(|s| s.created_at_ms).max().unwrap_or(0);
+    if max_ts <= 0 {
+        return None;
+    }
+    let lookback_ms = ((span_days * 1.5).max(span_days) * 86_400_000.0).round() as i64;
+    let cutoff_ms = max_ts.saturating_sub(lookback_ms);
+
+    let mut buckets: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+    for snap in snapshots {
+        if snap.created_at_ms < cutoff_ms || snap.created_at_ms <= 0 {
+            continue;
+        }
+        let eq = if snap.uncapped_equity_usdc.is_finite() && snap.uncapped_equity_usdc > 0.0 {
+            snap.uncapped_equity_usdc
+        } else if snap.total_equity_usdc.is_finite() && snap.total_equity_usdc > 0.0 {
+            snap.total_equity_usdc
+        } else {
+            continue;
+        };
+        let b_idx = snap.created_at_ms.div_euclid(bucket_ms);
+        buckets
+            .entry(b_idx)
+            .and_modify(|prev| {
+                if snap.created_at_ms >= prev.0 {
+                    *prev = (snap.created_at_ms, eq);
+                }
+            })
+            .or_insert((snap.created_at_ms, eq));
+    }
+    if buckets.len() < 11 {
+        return None;
+    }
+
+    let mut returns = Vec::with_capacity(buckets.len().saturating_sub(1));
+    let mut prev: Option<(i64, f64)> = None;
+    for (_, (ts, eq)) in buckets {
+        if let Some((prev_ts, prev_eq)) = prev {
+            let dt_ms = ts.saturating_sub(prev_ts);
+            if dt_ms > 0 && prev_eq > 0.0 {
+                let gap_bars = ((dt_ms as f64) / (bucket_ms as f64)).max(0.5);
+                let raw_ret = (eq / prev_eq) - 1.0;
+                if raw_ret.is_finite() {
+                    returns.push(raw_ret / gap_bars.sqrt());
+                }
+            }
+        }
+        prev = Some((ts, eq));
+    }
+    compute_portfolio_ewma_vol(&returns, bar_hours, span_days)
+}
+
+/// Aggregates rolling daily per-sleeve returns (`[S1, S2, S3, S4]`) from recently closed positions.
+pub fn compute_sleeve_rolling_performance_from_closed(
+    closed_positions: &[PositionRecord],
+    carry_position_ids: &HashSet<i64>,
+    now: i64,
+    lookback_days: u32,
+    equity_scale_usdc: f64,
+) -> Option<SleeveRollingPerformance> {
+    if closed_positions.is_empty() || lookback_days == 0 {
+        return None;
+    }
+    let denom = if equity_scale_usdc.is_finite() && equity_scale_usdc > 100.0 {
+        equity_scale_usdc
+    } else {
+        10_000.0
+    };
+    let cutoff_ms = now.saturating_sub((lookback_days as i64) * 86_400_000);
+    let mut daily_maps: [BTreeMap<i64, f64>; 4] = [
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    ];
+
+    for pos in closed_positions {
+        let Some(closed_ms) = pos.closed_at_ms else {
+            continue;
+        };
+        if closed_ms < cutoff_ms || !pos.realized_pnl_usdc.is_finite() {
+            continue;
+        }
+        if pos.exit_reason.as_deref() == Some("SCALE_IN_MERGED") {
+            continue;
+        }
+        let day_bucket = closed_ms.div_euclid(86_400_000);
+        let ret = pos.realized_pnl_usdc / denom;
+        if !ret.is_finite() {
+            continue;
+        }
+        if carry_position_ids.contains(&pos.id) {
+            *daily_maps[3].entry(day_bucket).or_insert(0.0) += ret;
+            continue;
+        }
+        let w1 = pos.s1_weight_contrib.abs();
+        let w2 = pos.s2_weight_contrib.abs();
+        let w3 = pos.s3_weight_contrib.abs();
+        let sum_w = w1 + w2 + w3;
+        if sum_w <= 1e-9 {
+            continue;
+        }
+        if w1 > 1e-9 {
+            *daily_maps[0].entry(day_bucket).or_insert(0.0) += ret * (w1 / sum_w);
+        }
+        if w2 > 1e-9 {
+            *daily_maps[1].entry(day_bucket).or_insert(0.0) += ret * (w2 / sum_w);
+        }
+        if w3 > 1e-9 {
+            *daily_maps[2].entry(day_bucket).or_insert(0.0) += ret * (w3 / sum_w);
+        }
+    }
+
+    let s1: Vec<f64> = daily_maps[0].values().copied().collect();
+    let s2: Vec<f64> = daily_maps[1].values().copied().collect();
+    let s3: Vec<f64> = daily_maps[2].values().copied().collect();
+    let s4: Vec<f64> = daily_maps[3].values().copied().collect();
+    let perf = SleeveRollingPerformance::from_daily_returns([&s1, &s2, &s3, &s4], lookback_days);
+    if perf.observations.iter().any(|&obs| obs >= 2) {
+        Some(perf)
+    } else {
+        None
+    }
+}
+
+/// Identifies the weakest sleeve index (`0=S1, 1=S2, 2=S3, 3=S4`) by rolling Sharpe ratio.
+/// Prefers sleeves with `>= 2` daily observations; returns `None` when no sleeve has performance history.
+pub fn identify_weakest_sleeve(perf: Option<&SleeveRollingPerformance>) -> Option<usize> {
+    let p = perf?;
+    let mut best_idx: Option<usize> = None;
+    let mut worst_sharpe = f64::INFINITY;
+    for i in 0..4 {
+        if p.observations[i] >= 2 && p.sharpe[i].is_finite() && p.sharpe[i] < worst_sharpe {
+            worst_sharpe = p.sharpe[i];
+            best_idx = Some(i);
+        }
+    }
+    best_idx
+}
+
+/// Returns the dominant sleeve index (`0=S1, 1=S2, 2=S3, 3=S4`) for a signal candidate.
+pub fn dominant_sleeve_index(sig: &SleeveSignalInput) -> usize {
+    if sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR) {
+        return 3;
+    }
+    let weights = [
+        sig.w_s1_carry_mom.abs(),
+        sig.w_s2_trend_breakout.abs(),
+        sig.w_s3_event_reversion.abs(),
+    ];
+    let mut best_idx = 0usize;
+    let mut best_val = weights[0];
+    for (idx, &val) in weights.iter().enumerate().skip(1) {
+        if val > best_val {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+/// Applies the graduated drawdown tier multiplier and Tier-2 weakest-sleeve freeze onto `AllocatorConfig`.
+pub fn apply_graduated_drawdown_to_allocator_config(
+    alloc_cfg: &mut AllocatorConfig,
+    tier: DrawdownTier,
+    weakest_sleeve: Option<usize>,
+) {
+    let mult = tier.gross_multiplier();
+    if mult < 1.0 {
+        alloc_cfg.max_gross_leverage_x = (alloc_cfg.max_gross_leverage_x * mult).max(0.0);
+        alloc_cfg.max_single_asset_weight = (alloc_cfg.max_single_asset_weight * mult).max(0.0);
+    }
+    if tier.halts_new_entries() {
+        alloc_cfg.enable_dynamic_sleeve_allocation = false;
+        alloc_cfg.s1_carry_mom_budget = 0.0;
+        alloc_cfg.s2_trend_breakout_budget = 0.0;
+        alloc_cfg.s3_event_reversion_budget = 0.0;
+        alloc_cfg.carry_sleeve.budget = 0.0;
+        alloc_cfg.carry_sleeve.enabled = false;
+    } else if tier.freeze_weakest_sleeve() {
+        if let Some(idx) = weakest_sleeve {
+            alloc_cfg.enable_dynamic_sleeve_allocation = false;
+            match idx {
+                0 => alloc_cfg.s1_carry_mom_budget = 0.0,
+                1 => alloc_cfg.s2_trend_breakout_budget = 0.0,
+                2 => alloc_cfg.s3_event_reversion_budget = 0.0,
+                3 => {
+                    alloc_cfg.carry_sleeve.budget = 0.0;
+                    alloc_cfg.carry_sleeve.enabled = false;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Returns `true` when live equity falls below `min_buffer_mult * maint_margin_usdc` (default `3.0x`).
+pub fn is_maintenance_margin_buffer_breached(
+    live_equity_usdc: f64,
+    maint_margin_usdc: f64,
+    min_buffer_mult: f64,
+) -> bool {
+    let mult = if min_buffer_mult.is_finite() {
+        min_buffer_mult.clamp(1.5, 10.0)
+    } else {
+        3.0
+    };
+    live_equity_usdc.is_finite()
+        && maint_margin_usdc.is_finite()
+        && live_equity_usdc > 0.0
+        && maint_margin_usdc > 0.0
+        && live_equity_usdc < mult * maint_margin_usdc
+}
+
+/// Sorts eligible holdings descending by estimated Hyperliquid maintenance margin
+/// (`committed_notional_usdc / (2 * max_leverage)`), breaking ties by committed notional descending.
+pub fn sort_holdings_for_liq_buffer_deleverage(
+    eligible_held: &mut [HeldAssetView],
+    max_leverage_by_asset: &HashMap<i64, f64>,
+) {
+    let est_mm = |h: &HeldAssetView| -> f64 {
+        let max_lev = max_leverage_by_asset
+            .get(&h.asset_id)
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .unwrap_or(10.0);
+        h.committed_notional_usdc.max(0.0) / (2.0 * max_lev)
+    };
+    eligible_held.sort_by(|a, b| {
+        est_mm(b).total_cmp(&est_mm(a)).then_with(|| {
+            b.committed_notional_usdc
+                .total_cmp(&a.committed_notional_usdc)
+        })
+    });
+}
+
+/// Evaluates empirical 30-day portfolio covariance volatility on a candidate entry.
+///
+/// - Approves full `(candidate_qty, candidate_notional)` if resulting portfolio sigma is within
+///   `risk.limits.max_portfolio_sigma_pct`, or if the candidate strictly reduces existing sigma (hedge).
+/// - Scales down the candidate using `covariance_scale_factor` / exact quadratic ceiling when breached.
+/// - Returns `Err` when the existing portfolio is already at/above the sigma ceiling or scaling
+///   reduces the order below `risk.limits.min_order_notional_usdc`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_covariance_sigma_gate<B: AsRef<[OhlcvBar]>>(
+    risk: &RiskEngine,
+    sizing_equity: f64,
+    active_signed_exposures: &HashMap<i64, f64>,
+    candidate_asset_id: i64,
+    candidate_side: OrderSide,
+    candidate_qty: f64,
+    candidate_limit_px: f64,
+    lot_step_size: f64,
+    sz_decimals: u32,
+    bars_by_asset: &HashMap<i64, B>,
+) -> std::result::Result<(f64, f64), String> {
+    if !sizing_equity.is_finite()
+        || sizing_equity <= 0.0
+        || !candidate_qty.is_finite()
+        || candidate_qty <= 0.0
+        || !candidate_limit_px.is_finite()
+        || candidate_limit_px <= 0.0
+    {
+        return Err("INVALID_COVARIANCE_INPUTS".to_string());
+    }
+    let mut id_set: HashSet<i64> = active_signed_exposures.keys().copied().collect();
+    id_set.insert(candidate_asset_id);
+    let mut asset_ids: Vec<i64> = id_set.into_iter().collect();
+    asset_ids.sort_unstable();
+    let cand_idx = asset_ids
+        .iter()
+        .position(|&id| id == candidate_asset_id)
+        .ok_or_else(|| "CANDIDATE_ID_MISSING".to_string())?;
+
+    let cov = compute_covariance_matrix_30d(
+        bars_by_asset,
+        &asset_ids,
+        risk.limits.portfolio_risk_correlation,
+    );
+    let base_exposures: Vec<f64> = asset_ids
+        .iter()
+        .map(|id| {
+            let v = active_signed_exposures.get(id).copied().unwrap_or(0.0);
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let cand_notional = candidate_qty * candidate_limit_px;
+    let mut proposed = base_exposures.clone();
+    proposed[cand_idx] += cand_notional * candidate_side.sign();
+
+    if risk
+        .check_portfolio_covariance_sigma(sizing_equity, &proposed, &cov)
+        .is_ok()
+    {
+        return Ok((candidate_qty, round_dp(cand_notional, 4)));
+    }
+
+    let current_sigma = risk.compute_portfolio_sigma(sizing_equity, &base_exposures, &cov);
+    let proposed_sigma = risk.compute_portfolio_sigma(sizing_equity, &proposed, &cov);
+    if proposed_sigma + 1e-9 < current_sigma {
+        return Ok((candidate_qty, round_dp(cand_notional, 4)));
+    }
+
+    let max_sigma = if risk.limits.max_portfolio_sigma_pct.is_finite()
+        && risk.limits.max_portfolio_sigma_pct > 0.0
+    {
+        risk.limits.max_portfolio_sigma_pct
+    } else {
+        0.55
+    };
+    if current_sigma >= max_sigma - 1e-9 {
+        return Err(format!(
+            "COVARIANCE_SIGMA_AT_CEILING: current={current_sigma:.4} >= max={max_sigma:.4}"
+        ));
+    }
+
+    let mut scale = risk.covariance_scale_factor(proposed_sigma);
+    let w_cand = (cand_notional * candidate_side.sign()) / sizing_equity;
+    let a = w_cand * w_cand * cov[cand_idx][cand_idx];
+    let mut b = 0.0;
+    for (j, &e_j) in base_exposures.iter().enumerate() {
+        b += 2.0 * w_cand * (e_j / sizing_equity) * cov[cand_idx][j];
+    }
+    let c = current_sigma * current_sigma - max_sigma * max_sigma;
+    if a.is_finite() && a > 1e-18 && b.is_finite() && c.is_finite() && c < 0.0 {
+        let disc = (b * b - 4.0 * a * c).max(0.0);
+        let exact_t = ((-b + disc.sqrt()) / (2.0 * a)).clamp(0.0, 1.0);
+        if exact_t.is_finite() {
+            scale = scale.min(exact_t);
+        }
+    }
+
+    let scaled_qty = snap_to_lot(candidate_qty * scale, lot_step_size, sz_decimals, true);
+    let scaled_notional = round_dp(scaled_qty * candidate_limit_px, 4);
+    if scaled_qty <= 0.0 || scaled_notional < risk.limits.min_order_notional_usdc {
+        return Err(format!(
+            "COVARIANCE_SIGMA_SCALED_BELOW_MIN: proposed_sigma={proposed_sigma:.4}, scale={scale:.4}, notional={scaled_notional:.2}"
+        ));
+    }
+
+    let mut scaled_exposures = base_exposures;
+    scaled_exposures[cand_idx] += scaled_notional * candidate_side.sign();
+    risk.check_portfolio_covariance_sigma(sizing_equity, &scaled_exposures, &cov)
+        .map_err(|e| e.to_string())?;
+    Ok((scaled_qty, scaled_notional))
+}
+
+/// Returns `true` when a live entry qualifies for laddered passive ALO scale-order routing.
+pub fn should_route_scale_order_entry(
+    enable_scale_order_entries: bool,
+    is_high_urgency_entry: bool,
+    is_chop_sig: bool,
+    is_carry_sig: bool,
+    w_s2_trend_breakout: f64,
+    target_notional_usdc: f64,
+    min_order_notional_usdc: f64,
+) -> bool {
+    enable_scale_order_entries
+        && !is_high_urgency_entry
+        && !is_chop_sig
+        && !is_carry_sig
+        && w_s2_trend_breakout.is_finite()
+        && w_s2_trend_breakout.abs() > 1e-6
+        && target_notional_usdc.is_finite()
+        && min_order_notional_usdc.is_finite()
+        && target_notional_usdc >= 2.0 * min_order_notional_usdc.max(10.0)
+}
+
+/// Returns `true` when a live entry should route through Hyperliquid's native `twapOrder` L1 endpoint
+/// instead of standard single-shot `OrderChaser` passive/IOC execution.
+#[allow(clippy::too_many_arguments)]
+pub fn should_route_twap_entry(
+    enable_twap_execution: bool,
+    should_use_twap: bool,
+    target_notional_usdc: f64,
+    twap_min_notional_usdc: f64,
+    entry_urgency: EntryUrgency,
+    is_high_urgency_entry: bool,
+    is_chop_sig: bool,
+    has_private_key: bool,
+) -> bool {
+    if !enable_twap_execution
+        || !should_use_twap
+        || is_high_urgency_entry
+        || is_chop_sig
+        || !has_private_key
+        || !target_notional_usdc.is_finite()
+        || target_notional_usdc <= 0.0
+    {
+        return false;
+    }
+    let min_notional = if twap_min_notional_usdc.is_finite() {
+        twap_min_notional_usdc.max(100.0)
+    } else {
+        50_000.0
+    };
+    target_notional_usdc + 1e-9 >= min_notional
+        || (target_notional_usdc + 1e-9 >= 2_500.0 && entry_urgency != EntryUrgency::MakerOnly)
+}
+
 /// Report returned by [`ExecutionEngine::run_cutover_reconciliation`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CutoverFullReport {
@@ -1122,7 +1750,9 @@ pub struct ExecutionEngine {
     pub in_flight_position_ops: Arc<Mutex<HashSet<i64>>>,
     pub in_flight_entry_assets: Arc<Mutex<HashSet<i64>>>,
     deleverage_confirm_state: Arc<Mutex<DeleverageConfirmState>>,
-    signal_bar_cache: Arc<Mutex<BarCloseCache>>,
+    signal_engine: Arc<Mutex<SignalEngine>>,
+    drawdown_tier: Arc<Mutex<DrawdownTier>>,
+    weakest_sleeve_idx: Arc<Mutex<Option<usize>>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
     ws_sub_tx: Arc<tokio::sync::watch::Sender<WsSubscriptionSet>>,
 }
@@ -1184,10 +1814,51 @@ impl ExecutionEngine {
             in_flight_position_ops,
             in_flight_entry_assets,
             deleverage_confirm_state: Arc::new(Mutex::new(DeleverageConfirmState::default())),
-            signal_bar_cache: Arc::new(Mutex::new(BarCloseCache::default())),
+            signal_engine: Arc::new(Mutex::new(SignalEngine::default())),
+            drawdown_tier: Arc::new(Mutex::new(DrawdownTier::Normal)),
+            weakest_sleeve_idx: Arc::new(Mutex::new(None)),
             alert_wakeup_tx,
             ws_sub_tx,
         }
+    }
+
+    /// Evaluates the graduated drawdown state machine against `uncapped_eq`, updating
+    /// `self.drawdown_tier` and persisting `drawdown_high_watermark_usdc` in `system_config`
+    /// whenever the high-watermark advances.
+    fn sync_graduated_drawdown_state(
+        &self,
+        cfg: &ConfigMap,
+        uncapped_eq: f64,
+    ) -> (DrawdownTier, f64) {
+        let stored_wm = cfg.get_f64("drawdown_high_watermark_usdc", 0.0);
+        let tier1_pct = cfg.get_f64("drawdown_tier1_pct", 0.05).clamp(0.01, 0.50);
+        let tier2_pct = cfg.get_f64("drawdown_tier2_pct", 0.10).clamp(0.02, 0.75);
+        let tier3_pct = cfg
+            .get_f64("max_daily_drawdown_pct", 0.15)
+            .clamp(0.01, 0.90);
+        let prev_tier = *self.drawdown_tier.lock();
+        let (next_tier, next_wm) = evaluate_graduated_drawdown(
+            uncapped_eq,
+            stored_wm,
+            prev_tier,
+            tier1_pct,
+            tier2_pct,
+            tier3_pct,
+        );
+        *self.drawdown_tier.lock() = next_tier;
+        if next_wm.is_finite() && next_wm > 0.0 && (next_wm - stored_wm).abs() > 1e-4 {
+            let _ = self.db.set_config_value(
+                "drawdown_high_watermark_usdc",
+                &format!("{next_wm:.4}"),
+                None,
+            );
+        }
+        (next_tier, next_wm)
+    }
+
+    /// Returns the currently tracked graduated drawdown tier.
+    pub fn current_drawdown_tier(&self) -> DrawdownTier {
+        *self.drawdown_tier.lock()
     }
 
     pub fn ws_cache(&self) -> &Arc<WsStateCache> {
@@ -1346,11 +2017,23 @@ impl ExecutionEngine {
         })
     }
 
-    /// Evaluates all three alpha sleeves (`S1 Carry-Momentum`, `S2 Trend-Breakout`, `S3 Event-Reversion`)
-    /// with asymmetric [`HeldPositionContext`] across `exchange_assets`, persists `sleeve_signals`,
-    /// and returns [`SignalCycleOutput`] without holding `execution_lock()` over candle fetches.
+    /// Evaluates all alpha sleeves (`S1 Carry-Momentum`, `S2 Trend-Breakout`, `S3 Event-Reversion`,
+    /// `S4 Delta-Neutral Carry`) with asymmetric [`HeldPositionContext`] and [`PortfolioCycleContext`]
+    /// across `exchange_assets`, persists `sleeve_signals`, and returns [`SignalCycleOutput`]
+    /// without holding `execution_lock()` over candle fetches.
     pub fn evaluate_and_persist_signals(&self, base_equity_usdc: f64) -> Result<SignalCycleOutput> {
-        let (cfg, assets, held, ordered, cooldowns, chop_pids) = {
+        let (
+            cfg,
+            assets,
+            held,
+            ordered,
+            cooldowns,
+            chop_pids,
+            carry_pids,
+            recent_snapshots,
+            recent_closed,
+            recent_audits,
+        ) = {
             let _exec_guard = acquire_execution_lock();
             (
                 self.db.load_config()?,
@@ -1361,16 +2044,23 @@ impl ExecutionEngine {
                 self.db
                     .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
                     .unwrap_or_default(),
+                self.db
+                    .list_active_chop_position_ids(TRIGGER_CARRY_PAIR)
+                    .unwrap_or_default(),
+                self.db.list_portfolio_snapshots(1_000).unwrap_or_default(),
+                self.db.list_closed_positions(500).unwrap_or_default(),
+                self.db.list_recent_order_audits(500).unwrap_or_default(),
             )
         };
 
         let eq = base_equity_usdc.max(100.0);
-        let held_contexts = build_held_position_contexts_with_chop(
+        let held_contexts = build_held_position_contexts_with_triggers(
             &held,
             &ordered,
             eq,
             cfg.target_leverage_multiplier(),
             &chop_pids,
+            &carry_pids,
         )?;
 
         let signal_tf = normalize_signal_timeframe(&cfg.get_str("signal_timeframe", "4h"));
@@ -1421,15 +2111,59 @@ impl ExecutionEngine {
             }
         }
 
-        let sig_engine = SignalEngine::from_config_map(&cfg);
+        let cycle_now = now_ms();
+        let tf_hours = (timeframe_to_ms(&signal_tf).unwrap_or(14_400_000) as f64) / 3_600_000.0;
+        let realized_portfolio_vol =
+            compute_realized_portfolio_vol_from_snapshots(&recent_snapshots, tf_hours, 30.0);
+        let lookback_days = cfg
+            .get_i64("dynamic_sleeve_lookback_days", 90)
+            .clamp(14, 365) as u32;
+        let mut historical_carry_pids = carry_pids.clone();
+        for audit in &recent_audits {
+            if audit.from_state == "NEW" && audit.reason == TRIGGER_CARRY_PAIR {
+                historical_carry_pids.insert(audit.position_id);
+            }
+        }
+        let sleeve_performance = compute_sleeve_rolling_performance_from_closed(
+            &recent_closed,
+            &historical_carry_pids,
+            cycle_now,
+            lookback_days,
+            eq,
+        );
+        let weakest_sleeve = identify_weakest_sleeve(sleeve_performance.as_ref());
+        *self.weakest_sleeve_idx.lock() = weakest_sleeve;
+
+        let uncapped_eq = self
+            .compute_ruin_halt_uncapped_equity(&cfg, &held)
+            .unwrap_or(eq);
+        let (dd_tier, _) = self.sync_graduated_drawdown_state(&cfg, uncapped_eq);
+
+        let portfolio_ctx = PortfolioCycleContext {
+            realized_portfolio_vol,
+            sleeve_performance,
+            venue_predicted_funding_by_asset: self
+                .watcher
+                .cached_predicted_fundings_by_asset(&assets),
+            now_ms: Some(cycle_now),
+        };
+
         let output = {
-            let mut bar_cache = self.signal_bar_cache.lock();
-            sig_engine.evaluate_universe_with_cache(
+            let mut sig_engine = self.signal_engine.lock();
+            let mut alloc_cfg = AllocatorConfig::from_config_map(&cfg);
+            apply_graduated_drawdown_to_allocator_config(&mut alloc_cfg, dd_tier, weakest_sleeve);
+            sig_engine.config = alloc_cfg;
+            for asset in &assets {
+                if asset.open_interest_usdc.is_finite() && asset.open_interest_usdc > 0.0 {
+                    sig_engine.record_open_interest(asset.id, cycle_now, asset.open_interest_usdc);
+                }
+            }
+            sig_engine.evaluate_cycle_with_portfolio_context(
                 &assets,
                 &bars_by_asset,
                 &held_contexts,
                 &cooldowns,
-                &mut bar_cache,
+                &portfolio_ctx,
             )
         };
 
@@ -1582,24 +2316,148 @@ impl ExecutionEngine {
     ///   consecutive ticks within 30s, triggering an unlocked equity refresh on Tick 1 and verifying
     ///   `< 20s` equity freshness on Tick 2 (`P0-Risk`) with symmetric `1.03` tolerance (`R14-M11`).
     pub fn enforce_leverage_and_position_caps(&self) -> Result<Vec<ManualCloseReport>> {
-        let (cfg, all_ordered, mut all_held) = self.snapshot_cap_state()?;
+        let (mut cfg, mut all_ordered, mut all_held) = self.snapshot_cap_state()?;
+        let cap_epoch_ms = if cfg.execution_mode().is_live_or_testnet() {
+            cfg.get_i64("risk_capital_cap_updated_at_ms", 0)
+        } else {
+            0
+        };
+        let mut closed_reports = Vec::new();
+
+        // 0. v2.2 3x Maintenance-Margin Liquidation Buffer emergency protection
+        let live_eq_for_mm = cfg.get_f64("live_exchange_equity_usdc", 0.0);
+        let maint_margin_usdc = cfg.get_f64("live_exchange_maintenance_margin_usdc", 0.0);
+        let min_mm_buffer_mult = cfg
+            .get_f64("min_maintenance_margin_buffer_mult", 3.0)
+            .clamp(1.5, 10.0);
+        if is_maintenance_margin_buffer_breached(
+            live_eq_for_mm,
+            maint_margin_usdc,
+            min_mm_buffer_mult,
+        ) {
+            let ratio = live_eq_for_mm / maint_margin_usdc.max(1e-9);
+            let msg = format!(
+                "CRITICAL: Live equity ${live_eq_for_mm:.2} below {min_mm_buffer_mult:.2}x maintenance margin ${maint_margin_usdc:.2} (buffer={ratio:.2}x); triggering AUTO_DELEVERAGE_LIQ_BUFFER"
+            );
+            tracing::error!(
+                live_equity_usdc = live_eq_for_mm,
+                maintenance_margin_usdc = maint_margin_usdc,
+                min_buffer_mult = min_mm_buffer_mult,
+                buffer_ratio_x = ratio,
+                "{msg}"
+            );
+            let details = json!({
+                "event": "AUTO_DELEVERAGE_LIQ_BUFFER",
+                "live_equity_usdc": live_eq_for_mm,
+                "maintenance_margin_usdc": maint_margin_usdc,
+                "min_maintenance_margin_buffer_mult": min_mm_buffer_mult,
+                "buffer_ratio_x": ratio,
+            });
+            let _ =
+                self.db
+                    .log_telemetry("CRITICAL", "execution.engine", &msg, Some(details.clone()));
+            let html = format!(
+                "🔴 <b>AEGIS v2.2 // AUTO_DELEVERAGE_LIQ_BUFFER</b>\n\
+                Live Equity: <code>${live_eq_for_mm:.2}</code> · Maint Margin: <code>${maint_margin_usdc:.2}</code>\n\
+                Buffer: <code>{ratio:.2}x</code> &lt; <code>{min_mm_buffer_mult:.2}x</code>"
+            );
+            self.enqueue_non_blocking_alert(
+                "AUTO_DELEVERAGE_LIQ_BUFFER",
+                "CRITICAL",
+                &html,
+                Some(&details),
+            );
+
+            // Cancel eligible WORKING orders immediately so no new margin commits
+            for o in all_ordered
+                .iter()
+                .filter(|o| is_deleverage_eligible_order(o, cap_epoch_ms))
+            {
+                if self.in_flight_position_ops.lock().contains(&o.position_id) {
+                    continue;
+                }
+                if let Ok(rep) = self.close_or_cancel_position(
+                    o.position_id,
+                    "AUTO_DELEVERAGE_LIQ_BUFFER",
+                    Some(900),
+                ) {
+                    if rep.final_status != "OPEN" && rep.final_status != "WORKING" {
+                        closed_reports.push(rep);
+                    }
+                }
+            }
+
+            // Close highest-margin eligible OPEN holdings until buffer is restored
+            let max_lev_by_asset: HashMap<i64, f64> = self
+                .db
+                .list_exchange_assets()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.id, a.max_leverage))
+                .collect();
+            let total_committed_mm: f64 = all_held
+                .iter()
+                .map(|h| h.committed_notional_usdc.max(0.0))
+                .sum();
+            let mut liq_eligible: Vec<HeldAssetView> = all_held
+                .iter()
+                .filter(|h| is_deleverage_eligible_holding(h, cap_epoch_ms))
+                .cloned()
+                .collect();
+            sort_holdings_for_liq_buffer_deleverage(&mut liq_eligible, &max_lev_by_asset);
+
+            let check_ts = now_ms();
+            let mut est_maint_margin = maint_margin_usdc;
+            for h in &liq_eligible {
+                if !is_maintenance_margin_buffer_breached(
+                    live_eq_for_mm,
+                    est_maint_margin,
+                    min_mm_buffer_mult,
+                ) {
+                    break;
+                }
+                if self.is_illiquid_close_backed_off(h.position_id, check_ts)
+                    || self.in_flight_position_ops.lock().contains(&h.position_id)
+                {
+                    continue;
+                }
+                if let Ok(rep) = self.close_or_cancel_position(
+                    h.position_id,
+                    "AUTO_DELEVERAGE_LIQ_BUFFER",
+                    Some(900),
+                ) {
+                    if rep.final_status == "CLOSED" {
+                        let mm_share = if total_committed_mm > 1e-6 {
+                            maint_margin_usdc
+                                * (h.committed_notional_usdc.max(0.0) / total_committed_mm)
+                        } else {
+                            est_maint_margin
+                        };
+                        est_maint_margin = (est_maint_margin - mm_share).max(0.0);
+                        closed_reports.push(rep);
+                    }
+                }
+            }
+
+            if !closed_reports.is_empty() {
+                let (fresh_cfg, fresh_ord, fresh_held) = self.snapshot_cap_state()?;
+                cfg = fresh_cfg;
+                all_ordered = fresh_ord;
+                all_held = fresh_held;
+            }
+        }
+
         let max_open_positions = cfg.get_usize("max_open_positions", 6).max(1);
         let base_equity_usdc = self.resolve_effective_base_equity_usdc(&cfg);
         let max_gross_lev = cfg.get_f64("max_gross_leverage_x", 2.50).clamp(0.20, 5.00);
         let eff_lev_cap = cfg.target_leverage_multiplier().min(max_gross_lev);
         let max_gross_notional = base_equity_usdc * eff_lev_cap;
         let max_gross_with_tol = max_gross_notional * CAP_ENFORCEMENT_TOLERANCE_MULT;
-        let cap_epoch_ms = if cfg.execution_mode().is_live_or_testnet() {
-            cfg.get_i64("risk_capital_cap_updated_at_ms", 0)
-        } else {
-            0
-        };
         let min_hold_ms = cfg.get_i64("min_position_hold_sec", 300).max(0) * 1000;
         let confirm_ticks = cfg
             .get_usize("auto_deleverage_confirm_ticks", 2)
             .clamp(1, 5);
 
-        let mut closed_reports = Vec::new();
         let target_lev_mult = cfg.target_leverage_multiplier();
         let mut current_committed: f64 = all_held.iter().map(|h| h.committed_notional_usdc).sum();
         let mut current_reserved: f64 = all_ordered
@@ -2067,15 +2925,18 @@ impl ExecutionEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reduce_open_position_partial(
         &self,
         position_id: i64,
         sig: &SleeveSignalInput,
         base_equity_usdc: f64,
         is_urgent_reduce: bool,
+        accelerate_ioc: bool,
         anchors: &PositionScaleAnchors,
     ) -> Result<Option<ManualCloseReport>> {
-        if !is_urgent_reduce
+        let skip_passive_rest = is_urgent_reduce || accelerate_ioc;
+        if !skip_passive_rest
             && self
                 .priority_monitor
                 .passive_closes
@@ -2187,7 +3048,7 @@ impl ExecutionEngine {
         );
         if remaining_qty <= 1e-9 || remaining_qty * mark_px < min_notional {
             drop(in_flight_guard);
-            if !is_urgent_reduce && passive_rest_sec > 0 {
+            if !skip_passive_rest && passive_rest_sec > 0 {
                 return self.close_open_position_passive_first(
                     position_id,
                     ACTION_REDUCE,
@@ -2218,9 +3079,10 @@ impl ExecutionEngine {
                     .flatten()
             });
 
-            // R14-W2: Non-emergency ACTION_REDUCE posts strictly passive ALO maker order first!
+            // R14-W2: Non-emergency ACTION_REDUCE posts strictly passive ALO maker order first
+            // unless funding-aware exit timing accelerates to ImmediateIoc!
             let mut passive_immediate_fill: Option<(f64, f64, f64, Option<String>)> = None;
-            if !is_urgent_reduce && passive_rest_sec > 0 {
+            if !skip_passive_rest && passive_rest_sec > 0 {
                 let alo_prefix = format!("v2-reduce-alo-{}", pos.id);
                 match place_passive_reduce_only_close_order(
                     &self.http,
@@ -2468,12 +3330,24 @@ impl ExecutionEngine {
             .clamp(0.05, 2.0);
         let enforce_strict_reduce_hysteresis =
             cfg.execution_mode().is_live_or_testnet() || profit_gate_signal_exits;
-        let chop_pids = if held.is_empty() {
-            HashSet::new()
+        let funding_exit_timing_enabled = cfg.get_bool("funding_exit_timing_enabled", true);
+        let funding_exit_defer_window_sec = cfg
+            .get_i64("funding_exit_defer_window_sec", 900)
+            .clamp(0, 3_600);
+        let funding_entry_defer_min_rate = cfg
+            .get_f64("funding_entry_defer_min_rate_hourly", 0.0001)
+            .clamp(0.0, 0.05);
+        let (chop_pids, carry_pids) = if held.is_empty() {
+            (HashSet::new(), HashSet::new())
         } else {
-            self.db
-                .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
-                .unwrap_or_default()
+            (
+                self.db
+                    .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
+                    .unwrap_or_default(),
+                self.db
+                    .list_active_chop_position_ids(TRIGGER_CARRY_PAIR)
+                    .unwrap_or_default(),
+            )
         };
         let mut flipped_symbols: HashSet<i64> = HashSet::new();
 
@@ -2506,6 +3380,7 @@ impl ExecutionEngine {
                 early_loser_max_loss_pct,
             );
             let bypass_for_loser = !chop_pids.contains(&h.position_id)
+                && !carry_pids.contains(&h.position_id)
                 && early_loser_enabled
                 && frac_upnl <= loser_thresh
                 && held_ms >= early_loser_min_hold_ms;
@@ -2533,7 +3408,45 @@ impl ExecutionEngine {
                 || is_event_urgent
                 || is_over_single_cap;
 
+            let mut accelerate_ioc = false;
+            if funding_exit_timing_enabled && !is_urgent_exit && sig.rebalance_action != ACTION_FLIP
+            {
+                if let Ok(side) = OrderSide::parse(&h.side) {
+                    match evaluate_funding_exit_timing(
+                        side,
+                        sig.funding_rate_hourly,
+                        rebalance_now,
+                        funding_exit_defer_window_sec,
+                        funding_entry_defer_min_rate,
+                        is_urgent_exit,
+                    ) {
+                        FundingExitTimingAction::DeferForFavorableFunding => {
+                            tracing::debug!(
+                                position_id = h.position_id,
+                                symbol = %h.symbol,
+                                side = side.as_str(),
+                                funding_rate_hourly = sig.funding_rate_hourly,
+                                "v2.2: Deferring non-urgent signal exit before favorable UTC :00 funding settlement"
+                            );
+                            continue;
+                        }
+                        FundingExitTimingAction::AccelerateImmediateIoc => {
+                            tracing::debug!(
+                                position_id = h.position_id,
+                                symbol = %h.symbol,
+                                side = side.as_str(),
+                                funding_rate_hourly = sig.funding_rate_hourly,
+                                "v2.2: Accelerating non-urgent signal exit to ImmediateIoc before adverse UTC :00 funding"
+                            );
+                            accelerate_ioc = true;
+                        }
+                        FundingExitTimingAction::ProceedNormal => {}
+                    }
+                }
+            }
+
             if !is_urgent_exit
+                && !accelerate_ioc
                 && self
                     .priority_monitor
                     .passive_closes
@@ -2596,6 +3509,7 @@ impl ExecutionEngine {
                     sig,
                     base_equity_usdc,
                     is_urgent_exit,
+                    accelerate_ioc,
                     &anchors,
                 ) {
                     Ok(Some(full_rep)) => {
@@ -2648,7 +3562,11 @@ impl ExecutionEngine {
             } else {
                 Some(300_i64.max(chop_cd))
             };
-            if sig.rebalance_action == ACTION_CLOSE && !is_urgent_exit && passive_rest_sec > 0 {
+            if sig.rebalance_action == ACTION_CLOSE
+                && !is_urgent_exit
+                && !accelerate_ioc
+                && passive_rest_sec > 0
+            {
                 match self.close_open_position_passive_first(
                     h.position_id,
                     &sig.rebalance_action,
@@ -2718,7 +3636,7 @@ impl ExecutionEngine {
         thresholds: EntryGateThresholds,
         cfg: &ConfigMap,
         l2_depth_checks: &mut usize,
-    ) -> std::result::Result<(), bool> {
+    ) -> std::result::Result<L2BookDepthSnapshot, bool> {
         if let Err(reason) =
             passes_entry_oracle_deviation_gate(asset, thresholds.max_oracle_deviation_pct)
         {
@@ -2781,7 +3699,7 @@ impl ExecutionEngine {
                     );
                     return Err(false);
                 }
-                Ok(())
+                Ok(book)
             }
             Ok(None) => {
                 tracing::debug!(
@@ -2902,6 +3820,46 @@ impl ExecutionEngine {
             &mut report,
         )?;
 
+        // 1B. Auto-close unhedged Sleeve 4 CARRY_PAIR legs older than carry_unhedged_max_hold_hours
+        let carry_unhedged_max_hold_hours = cfg_exit
+            .get_f64("carry_unhedged_max_hold_hours", 2.0)
+            .clamp(0.0, 72.0);
+        if carry_unhedged_max_hold_hours > 0.0 && !held_for_exits.is_empty() {
+            let carry_pids_pre = self
+                .db
+                .list_active_chop_position_ids(TRIGGER_CARRY_PAIR)
+                .unwrap_or_default();
+            let stale_unhedged_ids = find_stale_unhedged_carry_leg_ids(
+                &held_for_exits,
+                &ordered_for_exits,
+                &carry_pids_pre,
+                rebalance_now,
+                carry_unhedged_max_hold_hours,
+            );
+            for pid in stale_unhedged_ids {
+                if report.closed_position_ids.contains(&pid)
+                    || self.is_illiquid_close_backed_off(pid, rebalance_now)
+                    || self.in_flight_position_ops.lock().contains(&pid)
+                {
+                    continue;
+                }
+                tracing::warn!(
+                    position_id = pid,
+                    max_hold_hours = carry_unhedged_max_hold_hours,
+                    "v2.2: Auto-closing stale unhedged CARRY_PAIR leg"
+                );
+                match self.close_or_cancel_position(pid, "CARRY_UNHEDGED_TIMEOUT", Some(300)) {
+                    Ok(close_res) if close_res.final_status != "OPEN" => {
+                        report.positions_closed += 1;
+                        report.closed_position_ids.push(close_res.position_id);
+                    }
+                    Ok(_) => {}
+                    Err(e) if is_benign_closed_or_cancelled_race(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         // 2. Short DB snapshot of ALL holdings/orders & gate parameters for new entries
         let (
             cfg,
@@ -2911,6 +3869,7 @@ impl ExecutionEngine {
             last_entry_ms_opt,
             peak_latest_uncapped,
             chop_pids,
+            carry_pids,
         ) = {
             let _exec_guard = acquire_execution_lock();
             let c = self.db.load_config()?;
@@ -2922,14 +3881,19 @@ impl ExecutionEngine {
             let dd_stats = self
                 .db
                 .get_peak_and_latest_uncapped_equity_since(dd_window_start)?;
-            let chop_ids = if h.is_empty() && o.is_empty() {
-                HashSet::new()
+            let (chop_ids, carry_ids) = if h.is_empty() && o.is_empty() {
+                (HashSet::new(), HashSet::new())
             } else {
-                self.db
-                    .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
-                    .unwrap_or_default()
+                (
+                    self.db
+                        .list_active_chop_position_ids(TRIGGER_CHOP_CARRY_RV_PAIR)
+                        .unwrap_or_default(),
+                    self.db
+                        .list_active_chop_position_ids(TRIGGER_CARRY_PAIR)
+                        .unwrap_or_default(),
+                )
             };
-            (c, h, o, a, last_entry, dd_stats, chop_ids)
+            (c, h, o, a, last_entry, dd_stats, chop_ids, carry_ids)
         };
 
         if !cfg.trading_run_mode().allows_new_entries() {
@@ -2949,12 +3913,29 @@ impl ExecutionEngine {
             return Ok(report);
         }
 
+        // Block risk-increasing entries whenever live equity breaches the maintenance-margin buffer
+        let live_eq_mm = cfg.get_f64("live_exchange_equity_usdc", 0.0);
+        let maint_margin_mm = cfg.get_f64("live_exchange_maintenance_margin_usdc", 0.0);
+        let min_mm_mult = cfg
+            .get_f64("min_maintenance_margin_buffer_mult", 3.0)
+            .clamp(1.5, 10.0);
+        if is_maintenance_margin_buffer_breached(live_eq_mm, maint_margin_mm, min_mm_mult) {
+            tracing::warn!(
+                live_equity_usdc = live_eq_mm,
+                maintenance_margin_usdc = maint_margin_mm,
+                min_buffer_mult = min_mm_mult,
+                "Blocking new entries: live equity below maintenance-margin liquidation buffer"
+            );
+            return Ok(report);
+        }
+
         // Ruin Halt (`R14-M12`): block all new entries & emit CRITICAL alert if uncapped equity < min_equity_halt_usdc
         let min_equity_halt_usdc = cfg
             .get_f64("min_equity_halt_usdc", 50.0)
             .clamp(0.0, 1_000_000.0);
+        let uncapped_eq_opt = self.compute_ruin_halt_uncapped_equity(&cfg, &all_held);
         if min_equity_halt_usdc > 0.0 {
-            if let Some(uncapped_eq) = self.compute_ruin_halt_uncapped_equity(&cfg, &all_held) {
+            if let Some(uncapped_eq) = uncapped_eq_opt {
                 if !uncapped_eq.is_finite() || uncapped_eq < min_equity_halt_usdc {
                     tracing::error!(
                         uncapped_equity_usdc = uncapped_eq,
@@ -2975,6 +3956,24 @@ impl ExecutionEngine {
                 }
             }
         }
+
+        // v2.2 Graduated Drawdown State Machine (Tier 0=1.0x / Tier 1=0.50x / Tier 2=0.25x+freeze / Tier 3=0.0x)
+        let (dd_tier, dd_watermark) =
+            self.sync_graduated_drawdown_state(&cfg, uncapped_eq_opt.unwrap_or(eff_equity));
+        if dd_tier.halts_new_entries() {
+            tracing::warn!(
+                tier = dd_tier.as_str(),
+                watermark_usdc = dd_watermark,
+                "Graduated drawdown Tier 3 tripped; halting all new entries"
+            );
+            return Ok(report);
+        }
+        let dd_gross_mult = dd_tier.gross_multiplier();
+        let frozen_weakest_sleeve = if dd_tier.freeze_weakest_sleeve() {
+            *self.weakest_sleeve_idx.lock()
+        } else {
+            None
+        };
 
         let max_open_positions = cfg.get_usize("max_open_positions", 6).max(1);
         let min_entry_interval_sec = cfg.get_i64("min_entry_interval_sec", 150).max(0);
@@ -3062,6 +4061,8 @@ impl ExecutionEngine {
                     Some(working_order_notional_usdc(o, target_mult) * side.sign())
                 })
                 .sum::<f64>();
+        let (active_carry_long_count, active_carry_short_count) =
+            count_active_carry_legs(&all_held, &all_ordered, &carry_pids);
         let is_chop_signal = |sig: &SleeveSignalInput| -> bool {
             sig.event_trigger.as_deref() == Some(TRIGGER_CHOP_CARRY_RV_PAIR)
         };
@@ -3072,24 +4073,30 @@ impl ExecutionEngine {
             let sig_dir = if sig.target_weight >= 0.0 { 1.0 } else { -1.0 };
             active_chop_net_notional_usdc * sig_dir <= -0.5 * risk.limits.min_order_notional_usdc
         };
-        let has_chop_hedge_candidate = signal_out.signals.iter().any(|sig| {
+        let is_carry_signal = |sig: &SleeveSignalInput| -> bool {
+            sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR)
+        };
+        let is_carry_hedge_signal = |sig: &SleeveSignalInput| -> bool {
+            is_carry_hedge_leg_signal(sig, active_carry_long_count, active_carry_short_count)
+        };
+        let has_hedge_candidate = signal_out.signals.iter().any(|sig| {
             let is_entry_action = sig.rebalance_action == ACTION_OPEN_LONG
                 || sig.rebalance_action == ACTION_OPEN_SHORT
                 || sig.rebalance_action == ACTION_FLIP
                 || (enable_scale_in_out_rebalance && sig.rebalance_action == ACTION_INCREASE);
-            is_entry_action && is_chop_hedge_signal(sig)
+            is_entry_action && (is_chop_hedge_signal(sig) || is_carry_hedge_signal(sig))
         });
 
         let entry_interval_blocked = min_entry_interval_sec > 0
             && last_entry_ms_opt.is_some_and(|last_entry_ms| {
                 rebalance_now.saturating_sub(last_entry_ms) < min_entry_interval_sec * 1000
             });
-        if entry_interval_blocked && flipped_symbols.is_empty() && !has_chop_hedge_candidate {
+        if entry_interval_blocked && flipped_symbols.is_empty() && !has_hedge_candidate {
             return Ok(report);
         }
 
         let ledger = risk.evaluate_ledger_from_views(eff_equity, &all_held, &all_ordered);
-        let eff_lev_cap = target_mult.min(risk.limits.max_gross_leverage_x);
+        let eff_lev_cap = target_mult.min(risk.limits.max_gross_leverage_x) * dd_gross_mult;
         let max_allowed_gross_notional = eff_equity * eff_lev_cap;
         let active_exp = compute_active_exposure_and_heat_with_db(
             Some(&self.db),
@@ -3105,9 +4112,9 @@ impl ExecutionEngine {
         let enforce_slot_spread_weight_cap = cfg.get_bool("enforce_slot_spread_weight_cap", false);
         let max_per_pos_weight = if enforce_slot_spread_weight_cap {
             ((eff_lev_cap / (max_open_positions as f64)) * 1.25)
-                .min(risk.limits.max_single_asset_weight)
+                .min(risk.limits.max_single_asset_weight * dd_gross_mult)
         } else {
-            risk.limits.max_single_asset_weight
+            risk.limits.max_single_asset_weight * dd_gross_mult
         };
 
         let asset_map: HashMap<i64, ExchangeAsset> =
@@ -3119,12 +4126,14 @@ impl ExecutionEngine {
                 && flipped_symbols.contains(&a.asset_id)) as i32)
                 * 2)
                 + ((is_chop_hedge_signal(a) as i32) * 2)
+                + ((is_carry_hedge_signal(a) as i32) * 2)
                 + ((a.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
                     && a.s1_mom_score > 0.0) as i32);
             let b_prio = (((b.rebalance_action == ACTION_FLIP
                 && flipped_symbols.contains(&b.asset_id)) as i32)
                 * 2)
                 + ((is_chop_hedge_signal(b) as i32) * 2)
+                + ((is_carry_hedge_signal(b) as i32) * 2)
                 + ((b.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
                     && b.s1_mom_score > 0.0) as i32);
             b_prio
@@ -3143,15 +4152,17 @@ impl ExecutionEngine {
         let max_entry_oracle_deviation_pct = cfg
             .get_f64("max_entry_oracle_deviation_pct", 0.015)
             .clamp(0.001, 0.25);
-        let max_entry_mark_mid_bps = cfg.get_f64("max_entry_mark_mid_bps", 0.0).clamp(0.0, 500.0);
+        let max_entry_mark_mid_bps = cfg
+            .get_f64("max_entry_mark_mid_bps", 40.0)
+            .clamp(0.0, 500.0);
         let min_l2_depth_mult = cfg
             .get_f64("min_entry_l2_depth_mult", DEFAULT_MIN_L2_DEPTH_MULT)
             .max(0.0);
         let min_l2_depth_usdc = cfg
             .get_f64("min_entry_l2_depth_usdc", DEFAULT_MIN_L2_DEPTH_USDC)
             .max(0.0);
-        let maker_first_low_urgency = cfg.get_bool("maker_first_low_urgency_entries", false);
-        let funding_entry_timing_enabled = cfg.get_bool("funding_entry_timing_enabled", false);
+        let maker_first_low_urgency = cfg.get_bool("maker_first_low_urgency_entries", true);
+        let funding_entry_timing_enabled = cfg.get_bool("funding_entry_timing_enabled", true);
         let funding_entry_defer_min_rate = cfg
             .get_f64("funding_entry_defer_min_rate_hourly", 0.0001)
             .clamp(0.0, 0.05);
@@ -3159,8 +4170,38 @@ impl ExecutionEngine {
             .get_i64("funding_entry_defer_window_sec", 900)
             .clamp(0, 3600);
         let max_adverse_funding = cfg
-            .get_f64("max_adverse_entry_funding_rate_hourly", 0.0)
+            .get_f64("max_adverse_entry_funding_rate_hourly", 0.0003)
             .clamp(0.0, 0.05);
+        let enable_funding_hold_cost_gate = cfg.get_bool("enable_funding_hold_cost_gate", true);
+        let expected_directional_hold_hours = cfg
+            .get_f64("expected_directional_hold_hours", 4.0)
+            .clamp(1.0, 168.0);
+        let walk_cost_impact_coeff_bps = cfg
+            .get_f64("walk_cost_impact_coeff_bps", 8.0)
+            .clamp(0.0, 100.0);
+        let enable_twap_execution = cfg.get_bool("enable_twap_execution", true);
+        let twap_min_notional_usdc = cfg
+            .get_f64("twap_min_notional_usdc", 50_000.0)
+            .clamp(100.0, 1e9);
+        let twap_min_depth_fraction = cfg
+            .get_f64("twap_min_depth_fraction", 0.05)
+            .clamp(0.005, 1.0);
+        let twap_duration_minutes =
+            cfg.get_i64("twap_duration_minutes", 15).clamp(5, 10_080) as u32;
+        let twap_randomize = cfg.get_bool("twap_randomize", true);
+        let enable_scale_order_entries = cfg.get_bool("enable_scale_order_entries", false);
+        let cached_predicted_fundings = self.watcher.cached_predicted_fundings();
+        let cov_bar_limit = if signal_tf == "1h" { 720 } else { 180 };
+        let mut cov_bars_by_asset: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        for &aid in active_exp.signed_notional_by_asset_usdc.keys() {
+            let bars = self
+                .db
+                .get_ohlcv_bars(aid, &signal_tf, cov_bar_limit)
+                .unwrap_or_default();
+            if !bars.is_empty() {
+                cov_bars_by_asset.insert(aid, bars);
+            }
+        }
         let mut l2_depth_checks: usize = 0;
 
         // 3. Place at most 1 new WORKING order per cycle under per-asset in-flight guard (`R14-H2`, `R14-L12`, `R14-W2`)
@@ -3191,9 +4232,40 @@ impl ExecutionEngine {
             }
             let is_chop_sig = is_chop_signal(sig);
             let is_chop_hedge_leg = is_chop_hedge_signal(sig);
+            let is_carry_sig = is_carry_signal(sig);
+            let is_carry_hedge_leg = is_carry_hedge_signal(sig);
             let is_confirmed_flip =
                 sig.rebalance_action == ACTION_FLIP && flipped_symbols.contains(&sig.asset_id);
-            if entry_interval_blocked && !is_confirmed_flip && !is_chop_hedge_leg {
+            if !is_scale_in_action
+                && is_carry_sig
+                && !is_carry_hedge_leg
+                && !has_capacity_for_new_carry_pair(
+                    active_asset_count,
+                    report.working_orders_placed,
+                    max_open_positions,
+                )
+            {
+                continue;
+            }
+            if let Some(weakest_idx) = frozen_weakest_sleeve {
+                if !is_carry_hedge_leg
+                    && !is_chop_hedge_leg
+                    && !is_confirmed_flip
+                    && dominant_sleeve_index(sig) == weakest_idx
+                {
+                    tracing::debug!(
+                        symbol = %asset.symbol,
+                        weakest_sleeve = weakest_idx,
+                        "Graduated drawdown Tier 2: blocking entry from frozen weakest sleeve"
+                    );
+                    continue;
+                }
+            }
+            if entry_interval_blocked
+                && !is_confirmed_flip
+                && !is_chop_hedge_leg
+                && !is_carry_hedge_leg
+            {
                 continue;
             }
             if is_scale_in_action && all_ordered.iter().any(|o| o.asset_id == asset.id) {
@@ -3293,7 +4365,11 @@ impl ExecutionEngine {
                     asset.id,
                     &cfg,
                     asset.mark_price,
-                    risk.limits.protective_stop_default_pct,
+                    if is_carry_sig {
+                        risk.limits.carry_sl_pct
+                    } else {
+                        risk.limits.protective_stop_default_pct
+                    },
                 )
             };
 
@@ -3323,9 +4399,8 @@ impl ExecutionEngine {
                 }
             }
 
-            let capped_target_weight = sig
-                .target_weight
-                .clamp(-max_per_pos_weight, max_per_pos_weight);
+            let capped_target_weight =
+                (sig.target_weight * dd_gross_mult).clamp(-max_per_pos_weight, max_per_pos_weight);
             let effective_current_weight = if is_confirmed_flip {
                 0.0
             } else if is_scale_in_action {
@@ -3333,14 +4408,17 @@ impl ExecutionEngine {
             } else {
                 sig.current_weight
             };
-            let chop_risk_storage;
+            let scoped_risk_storage;
             let eff_risk: &RiskEngine = if is_chop_sig {
-                chop_risk_storage = RiskEngine::new(risk.limits.for_chop_carry_rv());
-                &chop_risk_storage
+                scoped_risk_storage = RiskEngine::new(risk.limits.for_chop_carry_rv());
+                &scoped_risk_storage
+            } else if is_carry_sig {
+                scoped_risk_storage = RiskEngine::new(risk.limits.for_carry_pair());
+                &scoped_risk_storage
             } else {
                 &risk
             };
-            let plan = eff_risk.size_working_order_from_weights(
+            let mut plan = eff_risk.size_working_order_from_weights(
                 asset,
                 capped_target_weight,
                 effective_current_weight,
@@ -3400,8 +4478,107 @@ impl ExecutionEngine {
                 continue;
             }
 
+            // v2.2 Empirical 30-day Covariance Portfolio Sigma Gate (scales down or blocks when breached)
+            if let std::collections::hash_map::Entry::Vacant(e) = cov_bars_by_asset.entry(asset.id)
+            {
+                let bars = self
+                    .db
+                    .get_ohlcv_bars(asset.id, &signal_tf, cov_bar_limit)
+                    .unwrap_or_default();
+                if !bars.is_empty() {
+                    e.insert(bars);
+                }
+            }
+            if !cov_bars_by_asset.is_empty() {
+                let mut cov_signed_exposures = active_exp.signed_notional_by_asset_usdc.clone();
+                if is_confirmed_flip {
+                    cov_signed_exposures.remove(&asset.id);
+                }
+                match apply_covariance_sigma_gate(
+                    eff_risk,
+                    sizing_equity,
+                    &cov_signed_exposures,
+                    asset.id,
+                    plan.side,
+                    plan.requested_quantity,
+                    plan.limit_price,
+                    asset.lot_step_size,
+                    asset.sz_decimals,
+                    &cov_bars_by_asset,
+                ) {
+                    Ok((approved_qty, approved_notional)) => {
+                        if approved_qty + 1e-12 < plan.requested_quantity
+                            && plan.requested_quantity > 1e-12
+                        {
+                            let ratio = (approved_qty / plan.requested_quantity).clamp(0.0, 1.0);
+                            plan.requested_quantity = approved_qty;
+                            plan.target_notional_usdc = approved_notional;
+                            plan.reserved_margin_usdc =
+                                round_dp(plan.reserved_margin_usdc * ratio, 4);
+                            plan.portfolio_weight = round_dp(plan.portfolio_weight * ratio, 4);
+                            plan.s1_weight_contrib = round_dp(plan.s1_weight_contrib * ratio, 4);
+                            plan.s2_weight_contrib = round_dp(plan.s2_weight_contrib * ratio, 4);
+                            plan.s3_weight_contrib = round_dp(plan.s3_weight_contrib * ratio, 4);
+                        }
+                    }
+                    Err(reason) => {
+                        tracing::debug!(
+                            symbol = %asset.symbol,
+                            reason = %reason,
+                            "v2.2: Blocking candidate due to empirical 30d portfolio covariance sigma cap"
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // Compute fractional TP and stop distances for hold-cost & walk-cost gates
+            let tp_dist_frac = if plan.take_profit_px > 0.0 && plan.limit_price > 0.0 {
+                (plan.take_profit_px - plan.limit_price).abs() / plan.limit_price
+            } else {
+                plan.tp_distance_pct / 100.0
+            };
+            let stop_dist_frac = if plan.protective_stop_px > 0.0 && plan.limit_price > 0.0 {
+                (plan.limit_price - plan.protective_stop_px).abs() / plan.limit_price
+            } else {
+                plan.stop_distance_pct / 100.0
+            };
+
+            let is_fresh_directional_s1_s2 = !is_scale_in_action
+                && !is_confirmed_flip
+                && !is_chop_sig
+                && !is_carry_sig
+                && sig.w_s3_event_reversion.abs() < 1e-6
+                && (sig.w_s1_carry_mom.abs() > 1e-6 || sig.w_s2_trend_breakout.abs() > 1e-6);
+
+            // v2.2 Hold-Cost vs Gross-Edge Gate on fresh directional S1/S2 entries
+            if enable_funding_hold_cost_gate && is_fresh_directional_s1_s2 {
+                let expected_hourly_funding = cached_predicted_fundings
+                    .get(&asset.coin.to_ascii_uppercase())
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(asset.funding_rate_hourly);
+                if !passes_funding_hold_cost_gate(
+                    plan.side,
+                    expected_hourly_funding,
+                    expected_directional_hold_hours,
+                    tp_dist_frac,
+                    stop_dist_frac,
+                ) {
+                    tracing::debug!(
+                        symbol = %asset.symbol,
+                        side = plan.side.as_str(),
+                        expected_hourly_funding = expected_hourly_funding,
+                        hold_hours = expected_directional_hold_hours,
+                        "v2.2: Skipping S1/S2 directional entry where projected funding hold cost exceeds 50% gross edge"
+                    );
+                    continue;
+                }
+            }
+
             if max_adverse_funding > 0.0
                 && !is_confirmed_flip
+                && !is_carry_hedge_leg
                 && sig.w_s3_event_reversion.abs() < 1e-6
             {
                 let signed_funding = plan.side.sign() * asset.funding_rate_hourly;
@@ -3417,7 +4594,11 @@ impl ExecutionEngine {
                 }
             }
 
-            if funding_entry_timing_enabled && !is_confirmed_flip && !is_chop_hedge_leg {
+            if funding_entry_timing_enabled
+                && !is_confirmed_flip
+                && !is_chop_hedge_leg
+                && !is_carry_hedge_leg
+            {
                 let signed_funding = plan.side.sign() * asset.funding_rate_hourly;
                 let ms_to_settlement = 3_600_000_i64 - rebalance_now.rem_euclid(3_600_000);
                 if signed_funding.is_finite()
@@ -3436,34 +4617,13 @@ impl ExecutionEngine {
                 }
             }
 
-            if is_live_exchange {
-                let thresholds = EntryGateThresholds {
-                    max_spread_bps: max_entry_spread_bps,
-                    max_oracle_deviation_pct: max_entry_oracle_deviation_pct,
-                    max_mark_mid_bps: max_entry_mark_mid_bps,
-                    min_l2_depth_mult,
-                    min_l2_depth_usdc,
-                };
-                if let Err(should_break) = self.check_live_entry_gates_unlocked(
-                    asset,
-                    plan.target_notional_usdc,
-                    thresholds,
-                    &cfg,
-                    &mut l2_depth_checks,
-                ) {
-                    if should_break {
-                        break;
-                    }
-                    continue;
-                }
-            }
-
             let reason = sig
                 .event_trigger
                 .clone()
                 .unwrap_or_else(|| sig.rebalance_action.clone());
             let is_high_urgency_entry = is_confirmed_flip
                 || is_chop_hedge_leg
+                || is_carry_hedge_leg
                 || sig.rebalance_action == ACTION_FLIP
                 || matches!(
                     sig.event_trigger.as_deref(),
@@ -3474,6 +4634,326 @@ impl ExecutionEngine {
             } else {
                 EntryUrgency::ChaseToIoc
             };
+
+            let mut live_book_opt: Option<L2BookDepthSnapshot> = None;
+            if is_live_exchange {
+                let thresholds = EntryGateThresholds {
+                    max_spread_bps: max_entry_spread_bps,
+                    max_oracle_deviation_pct: max_entry_oracle_deviation_pct,
+                    max_mark_mid_bps: max_entry_mark_mid_bps,
+                    min_l2_depth_mult,
+                    min_l2_depth_usdc,
+                };
+                match self.check_live_entry_gates_unlocked(
+                    asset,
+                    plan.target_notional_usdc,
+                    thresholds,
+                    &cfg,
+                    &mut l2_depth_checks,
+                ) {
+                    Ok(book) => {
+                        live_book_opt = Some(book);
+                    }
+                    Err(should_break) => {
+                        if should_break {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // v2.2 Walk-Cost L2 Depth Sizing & Native TWAP / Passive Scale-Order Routing
+            if let Some(book) = live_book_opt {
+                let side_depth_15bps = if plan.side.is_buy() {
+                    book.ask_depth_15bps_usdc
+                } else {
+                    book.bid_depth_15bps_usdc
+                };
+                let expected_edge_bps =
+                    (tp_dist_frac * 0.44 - stop_dist_frac * 0.56).max(0.0018) * 10_000.0;
+                let (single_shot_capped_notional, should_use_twap) =
+                    cap_order_notional_by_walk_cost(
+                        plan.target_notional_usdc,
+                        book.spread_bps,
+                        side_depth_15bps,
+                        walk_cost_impact_coeff_bps,
+                        expected_edge_bps,
+                        twap_min_notional_usdc,
+                        twap_min_depth_fraction,
+                    );
+
+                let pk = cfg.get_str("private_key", "");
+                let wallet = cfg.get_str("wallet_address", "");
+
+                if should_route_twap_entry(
+                    enable_twap_execution,
+                    should_use_twap,
+                    plan.target_notional_usdc,
+                    twap_min_notional_usdc,
+                    entry_urgency,
+                    is_high_urgency_entry,
+                    is_chop_sig,
+                    !pk.trim().is_empty(),
+                ) {
+                    let cross_ok = is_scale_in_action
+                        || !cfg.get_bool("enforce_cross_margin_before_entry", true)
+                        || self
+                            .http
+                            .ensure_asset_cross_margin(asset, &wallet, &pk, Some(&self.db), &cfg)
+                            .is_ok();
+                    if cross_ok {
+                        if let Ok(twap_wire) = build_twap_order_wire(
+                            asset.asset_index,
+                            plan.side.is_buy(),
+                            plan.requested_quantity,
+                            plan.limit_price,
+                            asset.lot_step_size,
+                            asset.sz_decimals,
+                            false,
+                            twap_duration_minutes,
+                            twap_randomize,
+                        ) {
+                            match self
+                                .http
+                                .submit_twap_order(twap_wire, &pk, Some(&self.db), &cfg)
+                            {
+                                Ok(resp)
+                                    if resp.get("status").and_then(Value::as_str) == Some("ok")
+                                        && resp
+                                            .pointer("/response/type")
+                                            .and_then(Value::as_str)
+                                            == Some("twapOrder")
+                                        && resp
+                                            .pointer("/response/data/status/error")
+                                            .is_none()
+                                        && resp
+                                            .pointer("/response/data/status/running/twapId")
+                                            .is_some() =>
+                                {
+                                    let twap_oid = resp
+                                        .pointer("/response/data/status/running/twapId")
+                                        .and_then(|v| {
+                                            v.as_u64()
+                                                .map(|n| format!("twap:{n}"))
+                                                .or_else(|| v.as_str().map(|s| format!("twap:{s}")))
+                                        });
+                                    let coid = format!(
+                                        "v2-twap-{}-{}-{}",
+                                        asset.coin.to_ascii_lowercase(),
+                                        plan.side.as_str().to_ascii_lowercase(),
+                                        rebalance_now
+                                    );
+                                    let pos_id_res = {
+                                        let _guard = acquire_execution_lock();
+                                        let res =
+                                            self.db.create_working_order(&WorkingOrderInput {
+                                                asset_id: asset.id,
+                                                client_order_id: coid,
+                                                side: plan.side,
+                                                limit_price: plan.limit_price,
+                                                requested_quantity: plan.requested_quantity,
+                                                reserved_margin_usdc: plan.reserved_margin_usdc,
+                                                portfolio_weight: plan.portfolio_weight,
+                                                s1_weight_contrib: plan.s1_weight_contrib,
+                                                s2_weight_contrib: plan.s2_weight_contrib,
+                                                s3_weight_contrib: plan.s3_weight_contrib,
+                                                protective_stop_px: plan.protective_stop_px,
+                                                take_profit_px: (plan.take_profit_px > 0.0)
+                                                    .then_some(plan.take_profit_px),
+                                                exchange_order_id: twap_oid.clone(),
+                                                reason: reason.clone(),
+                                            });
+                                        if res.is_ok() {
+                                            let _ = self
+                                                .db
+                                                .record_position_entry_timestamp_ms(now_ms());
+                                            let _ =
+                                                self.db.set_asset_priority_watch(asset.id, true);
+                                        }
+                                        res
+                                    };
+                                    if let Ok(pos_id) = pos_id_res {
+                                        let _ = self.db.log_telemetry(
+                                            "INFO",
+                                            "execution.engine",
+                                            &format!(
+                                                "Routed {} {} entry via native Hyperliquid TWAP ({}m, notional=${:.2}, oid={:?})",
+                                                asset.symbol,
+                                                plan.side.as_str(),
+                                                twap_duration_minutes,
+                                                plan.target_notional_usdc,
+                                                twap_oid
+                                            ),
+                                            None,
+                                        );
+                                        report.working_orders_placed += 1;
+                                        report.placed_position_ids.push(pos_id);
+                                        break;
+                                    }
+                                }
+                                Ok(resp) => {
+                                    tracing::warn!(
+                                        symbol = %asset.symbol,
+                                        response = %resp,
+                                        "Native TWAP submission returned non-ok status; falling back to single-shot walk-cost sizing"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        symbol = %asset.symbol,
+                                        error = %err,
+                                        "Native TWAP submission failed; falling back to single-shot walk-cost sizing"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Single-shot walk-cost capping when not routed via TWAP
+                if single_shot_capped_notional + 1e-6 < plan.target_notional_usdc {
+                    if single_shot_capped_notional < eff_risk.limits.min_order_notional_usdc {
+                        tracing::debug!(
+                            symbol = %asset.symbol,
+                            capped_notional = single_shot_capped_notional,
+                            min_notional = eff_risk.limits.min_order_notional_usdc,
+                            "v2.2: Walk-cost cap reduced notional below min_order_notional_usdc; skipping candidate"
+                        );
+                        continue;
+                    }
+                    let capped_qty = snap_to_lot(
+                        single_shot_capped_notional / plan.limit_price,
+                        asset.lot_step_size,
+                        asset.sz_decimals,
+                        true,
+                    );
+                    let capped_notional = round_dp(capped_qty * plan.limit_price, 4);
+                    if capped_qty <= 0.0
+                        || capped_notional < eff_risk.limits.min_order_notional_usdc
+                    {
+                        continue;
+                    }
+                    let ratio = (capped_qty / plan.requested_quantity.max(1e-12)).clamp(0.0, 1.0);
+                    plan.requested_quantity = capped_qty;
+                    plan.target_notional_usdc = capped_notional;
+                    plan.reserved_margin_usdc = round_dp(plan.reserved_margin_usdc * ratio, 4);
+                    plan.portfolio_weight = round_dp(plan.portfolio_weight * ratio, 4);
+                    plan.s1_weight_contrib = round_dp(plan.s1_weight_contrib * ratio, 4);
+                    plan.s2_weight_contrib = round_dp(plan.s2_weight_contrib * ratio, 4);
+                    plan.s3_weight_contrib = round_dp(plan.s3_weight_contrib * ratio, 4);
+                }
+
+                // Passive laddered ALO scale-order routing on low-urgency trend entries when enabled
+                if should_route_scale_order_entry(
+                    enable_scale_order_entries,
+                    is_high_urgency_entry,
+                    is_chop_sig,
+                    is_carry_sig,
+                    sig.w_s2_trend_breakout,
+                    plan.target_notional_usdc,
+                    eff_risk.limits.min_order_notional_usdc,
+                ) && !pk.trim().is_empty()
+                {
+                    let cross_ok = is_scale_in_action
+                        || !cfg.get_bool("enforce_cross_margin_before_entry", true)
+                        || self
+                            .http
+                            .ensure_asset_cross_margin(asset, &wallet, &pk, Some(&self.db), &cfg)
+                            .is_ok();
+                    if cross_ok {
+                        let l2_mid = (book.best_bid + book.best_ask) * 0.5;
+                        let levels = ((plan.target_notional_usdc
+                            / eff_risk.limits.min_order_notional_usdc.max(10.0))
+                        .floor() as usize)
+                            .clamp(2, 4);
+                        let scale_prefix = format!(
+                            "v2-scale-{}-{}-{}",
+                            asset.coin.to_ascii_lowercase(),
+                            plan.side.as_str().to_ascii_lowercase(),
+                            rebalance_now
+                        );
+                        let scale_wires = build_scale_order_wires(
+                            asset.asset_index,
+                            plan.side.is_buy(),
+                            plan.requested_quantity,
+                            l2_mid,
+                            asset.tick_size,
+                            asset.lot_step_size,
+                            asset.sz_decimals,
+                            levels,
+                            2.0,
+                            12.0,
+                            false,
+                            Some(&scale_prefix),
+                        );
+                        if !scale_wires.is_empty() {
+                            if let Ok(scale_resp) = self.http.submit_scale_orders_batch(
+                                scale_wires,
+                                &pk,
+                                Some(&self.db),
+                                &cfg,
+                            ) {
+                                let accepted = scale_resp
+                                    .get("accepted")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if accepted > 0 {
+                                    let first_oid = scale_resp
+                                        .get("acks")
+                                        .and_then(Value::as_array)
+                                        .and_then(|arr| {
+                                            arr.iter().find_map(|a| {
+                                                a.get("accepted")
+                                                    .and_then(Value::as_bool)
+                                                    .filter(|&ok| ok)
+                                                    .and_then(|_| {
+                                                        a.get("exchange_order_id")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_string)
+                                                    })
+                                            })
+                                        });
+                                    let pos_id_res = {
+                                        let _guard = acquire_execution_lock();
+                                        let res =
+                                            self.db.create_working_order(&WorkingOrderInput {
+                                                asset_id: asset.id,
+                                                client_order_id: scale_prefix,
+                                                side: plan.side,
+                                                limit_price: plan.limit_price,
+                                                requested_quantity: plan.requested_quantity,
+                                                reserved_margin_usdc: plan.reserved_margin_usdc,
+                                                portfolio_weight: plan.portfolio_weight,
+                                                s1_weight_contrib: plan.s1_weight_contrib,
+                                                s2_weight_contrib: plan.s2_weight_contrib,
+                                                s3_weight_contrib: plan.s3_weight_contrib,
+                                                protective_stop_px: plan.protective_stop_px,
+                                                take_profit_px: (plan.take_profit_px > 0.0)
+                                                    .then_some(plan.take_profit_px),
+                                                exchange_order_id: first_oid,
+                                                reason: reason.clone(),
+                                            });
+                                        if res.is_ok() {
+                                            let _ = self
+                                                .db
+                                                .record_position_entry_timestamp_ms(now_ms());
+                                            let _ =
+                                                self.db.set_asset_priority_watch(asset.id, true);
+                                        }
+                                        res
+                                    };
+                                    if let Ok(pos_id) = pos_id_res {
+                                        report.working_orders_placed += 1;
+                                        report.placed_position_ids.push(pos_id);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if let Ok(pos_id) = self.chaser.place_working_order(&NewWorkingOrderRequest {
                 asset: asset.clone(),
@@ -3486,7 +4966,7 @@ impl ExecutionEngine {
                 s3_weight_contrib: plan.s3_weight_contrib,
                 protective_stop_px: plan.protective_stop_px,
                 reason,
-                bypass_entry_interval: is_confirmed_flip || is_chop_hedge_leg,
+                bypass_entry_interval: is_confirmed_flip || is_chop_hedge_leg || is_carry_hedge_leg,
                 entry_urgency,
                 is_scale_in: is_scale_in_action,
             }) {
@@ -3567,6 +5047,8 @@ impl ExecutionEngine {
             let uncapped = l.total_equity_usdc;
             (l, uncapped)
         };
+
+        let _ = self.sync_graduated_drawdown_state(&cfg, uncapped_equity_usdc);
 
         let eligible_count = assets
             .iter()
@@ -4553,7 +6035,7 @@ impl ExecutionEngine {
         let safe_eff = escape_html(&report.effective_mode);
         let safe_reason = escape_html(&clean_reason);
         let html = format!(
-            "{} <b>AEGIS v2.1 // RUN MODE: {safe_eff}</b>\n\
+            "{} <b>AEGIS v2.2 // RUN MODE: {safe_eff}</b>\n\
             Transition: <code>{safe_prev}</code> → <code>{safe_eff}</code>\n\
             Working Cancelled: <code>{working_orders_cancelled}</code> · Open Closed: <code>{open_positions_closed}</code>\n\
             Remaining: <code>{rem_open}</code> OPEN · <code>{rem_working}</code> WORKING · PnL: <code>${:.2}</code>\n\
@@ -4871,11 +6353,30 @@ pub fn build_held_position_contexts_with_chop(
     target_leverage_mult: f64,
     chop_position_ids: &HashSet<i64>,
 ) -> Result<HashMap<i64, HeldPositionContext>> {
+    build_held_position_contexts_with_triggers(
+        held,
+        ordered,
+        eq,
+        target_leverage_mult,
+        chop_position_ids,
+        &HashSet::new(),
+    )
+}
+
+pub fn build_held_position_contexts_with_triggers(
+    held: &[HeldAssetView],
+    ordered: &[OrderedAssetView],
+    eq: f64,
+    target_leverage_mult: f64,
+    chop_position_ids: &HashSet<i64>,
+    carry_position_ids: &HashSet<i64>,
+) -> Result<HashMap<i64, HeldPositionContext>> {
     let mut weight_by_asset: HashMap<i64, f64> = HashMap::new();
     let mut pnl_acc: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut r0_acc: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut opened_at_by_asset: HashMap<i64, i64> = HashMap::new();
     let mut chop_asset_ids: HashSet<i64> = HashSet::new();
+    let mut carry_asset_ids: HashSet<i64> = HashSet::new();
     let eq_valid = eq.is_finite() && eq > 1e-6;
 
     for h in held {
@@ -4893,6 +6394,9 @@ pub fn build_held_position_contexts_with_chop(
         }
         if chop_position_ids.contains(&h.position_id) {
             chop_asset_ids.insert(h.asset_id);
+        }
+        if carry_position_ids.contains(&h.position_id) {
+            carry_asset_ids.insert(h.asset_id);
         }
         let abs_w = if eq_valid
             && h.committed_notional_usdc.is_finite()
@@ -4954,6 +6458,9 @@ pub fn build_held_position_contexts_with_chop(
         if chop_position_ids.contains(&o.position_id) {
             chop_asset_ids.insert(o.asset_id);
         }
+        if carry_position_ids.contains(&o.position_id) {
+            carry_asset_ids.insert(o.asset_id);
+        }
         let notional = working_order_notional_usdc(o, target_leverage_mult);
         let w = (notional / eq) * side.sign();
         *weight_by_asset.entry(o.asset_id).or_insert(0.0) += w;
@@ -4979,6 +6486,8 @@ pub fn build_held_position_contexts_with_chop(
                 entry_r0_pct,
                 opened_at_ms: opened_at_by_asset.get(&asset_id).copied().unwrap_or(0),
                 is_chop_pair: chop_asset_ids.contains(&asset_id),
+                is_carry_pair: carry_asset_ids.contains(&asset_id),
+                ..Default::default()
             },
         );
     }
@@ -5809,5 +7318,538 @@ mod tests {
         assert!(!with_chop[&11].is_chop_pair);
         assert!(with_chop[&12].is_chop_pair);
         assert_eq!(with_chop[&12].opened_at_ms, 1_700_000_300_000);
+    }
+
+    fn mk_test_held(
+        pid: i64,
+        aid: i64,
+        side: &str,
+        notional: f64,
+        opened_at_ms: i64,
+    ) -> HeldAssetView {
+        HeldAssetView {
+            position_id: pid,
+            asset_id: aid,
+            symbol: format!("COIN{aid}-USDC"),
+            coin: format!("COIN{aid}"),
+            client_order_id: format!("coid-{pid}"),
+            side: side.to_string(),
+            quantity: notional / 100.0,
+            committed_notional_usdc: notional,
+            portfolio_weight: (notional / 10_000.0) * if side == "LONG" { 1.0 } else { -1.0 },
+            entry_price: 100.0,
+            mark_price: 100.0,
+            protective_stop_px: if side == "LONG" { 98.2 } else { 101.8 },
+            entry_r0: 1.8,
+            protective_stop_oid: None,
+            stop_distance_pct: Some(1.8),
+            take_profit_px: if side == "LONG" { 105.0 } else { 95.0 },
+            take_profit_oid: None,
+            tp_distance_pct: Some(5.0),
+            highest_price_seen: 100.0,
+            lowest_price_seen: 100.0,
+            unrealized_pnl_usdc: 0.0,
+            unrealized_pnl_pct: 0.0,
+            realized_pnl_usdc: 0.0,
+            funding_accrued_usdc: 0.0,
+            fees_paid_usdc: 0.0,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
+            latest_target_weight: 0.0,
+            latest_delta_weight: 0.0,
+            created_at_ms: opened_at_ms,
+            opened_at_ms: Some(opened_at_ms),
+            updated_at_ms: opened_at_ms,
+        }
+    }
+
+    fn mk_test_sig(aid: i64, target_w: f64, trigger: Option<&str>) -> SleeveSignalInput {
+        SleeveSignalInput {
+            asset_id: aid,
+            symbol: format!("COIN{aid}-USDC"),
+            coin: format!("COIN{aid}"),
+            mark_price: 100.0,
+            day_volume_usdc: 50_000_000.0,
+            funding_rate_hourly: 0.0001,
+            annualized_vol: 0.50,
+            market_beta: 1.0,
+            s1_mom_score: 0.5,
+            s1_carry_score: 0.2,
+            s2_trend_alignment: 1,
+            s2_vol_surge_ratio: 1.2,
+            s3_funding_zscore: 0.0,
+            s3_flush_atr_mult: 0.0,
+            w_s1_carry_mom: if trigger.is_none() { target_w } else { 0.0 },
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: if trigger.is_some() { target_w } else { 0.0 },
+            raw_combined_weight: target_w,
+            target_weight: target_w,
+            current_weight: 0.0,
+            delta_weight: target_w,
+            event_trigger: trigger.map(str::to_string),
+            rebalance_action: if target_w >= 0.0 {
+                ACTION_OPEN_LONG.to_string()
+            } else {
+                ACTION_OPEN_SHORT.to_string()
+            },
+        }
+    }
+
+    #[test]
+    fn test_v22_carry_pair_hedging_slot_check_context_and_unhedged_cleanup() {
+        let now = 1_700_050_000_000_i64;
+        let h_long_1 = mk_test_held(201, 1, "LONG", 1_000.0, now - 10 * 3_600_000);
+        let h_short_1 = mk_test_held(202, 2, "SHORT", 1_000.0, now - 10 * 3_600_000);
+        let h_long_unhedged_young = mk_test_held(203, 3, "LONG", 1_000.0, now - 30 * 60_000);
+        let h_long_unhedged_stale = mk_test_held(204, 4, "LONG", 1_000.0, now - 3 * 3_600_000);
+        let carry_pids: HashSet<i64> = [201, 202, 203, 204].into_iter().collect();
+
+        // HeldPositionContext sets is_carry_pair accurately
+        let ctxs = build_held_position_contexts_with_triggers(
+            &[h_long_1.clone(), h_short_1.clone()],
+            &[],
+            10_000.0,
+            1.85,
+            &HashSet::new(),
+            &carry_pids,
+        )
+        .unwrap();
+        assert!(ctxs[&1].is_carry_pair);
+        assert!(ctxs[&2].is_carry_pair);
+        assert!(!ctxs[&1].is_chop_pair);
+
+        // Balanced pair: neither side is a hedge leg, and no stale unhedged cleanup
+        let (l_bal, s_bal) =
+            count_active_carry_legs(&[h_long_1.clone(), h_short_1.clone()], &[], &carry_pids);
+        assert_eq!((l_bal, s_bal), (1, 1));
+        let sig_short = mk_test_sig(5, -0.10, Some(TRIGGER_CARRY_PAIR));
+        let sig_long = mk_test_sig(6, 0.10, Some(TRIGGER_CARRY_PAIR));
+        assert!(!is_carry_hedge_leg_signal(&sig_short, l_bal, s_bal));
+        assert!(!is_carry_hedge_leg_signal(&sig_long, l_bal, s_bal));
+        assert!(find_stale_unhedged_carry_leg_ids(
+            &[h_long_1.clone(), h_short_1.clone()],
+            &[],
+            &carry_pids,
+            now,
+            2.0
+        )
+        .is_empty());
+
+        // Imbalanced (2 longs, 1 short): short signal is hedge leg; young unpaired long NOT closed!
+        let held_young_imbal = vec![h_long_1.clone(), h_short_1.clone(), h_long_unhedged_young];
+        let (l_imb, s_imb) = count_active_carry_legs(&held_young_imbal, &[], &carry_pids);
+        assert_eq!((l_imb, s_imb), (2, 1));
+        assert!(is_carry_hedge_leg_signal(&sig_short, l_imb, s_imb));
+        assert!(!is_carry_hedge_leg_signal(&sig_long, l_imb, s_imb));
+        assert!(
+            find_stale_unhedged_carry_leg_ids(&held_young_imbal, &[], &carry_pids, now, 2.0)
+                .is_empty(),
+            "young unpaired carry leg must not close older hedged leg or itself before 2.0h"
+        );
+
+        // Stale unpaired long (> 2.0h) IS selected for auto-close while older paired long is untouched
+        let held_stale_imbal = vec![h_long_1, h_short_1, h_long_unhedged_stale];
+        let stale =
+            find_stale_unhedged_carry_leg_ids(&held_stale_imbal, &[], &carry_pids, now, 2.0);
+        assert_eq!(stale, vec![204]);
+
+        // Pair slot check requires active + 2 <= max_open_positions
+        assert!(has_capacity_for_new_carry_pair(4, 0, 6));
+        assert!(!has_capacity_for_new_carry_pair(5, 0, 6));
+        assert!(!has_capacity_for_new_carry_pair(4, 1, 6));
+    }
+
+    #[test]
+    fn test_v22_funding_hold_cost_vs_gross_edge_gate() {
+        // Default TP=5.5%, SL=4.0% -> expected_gross_edge_pct = 0.055*0.44 - 0.04*0.56 = 0.0018
+        // 50% threshold = 0.0009 over 8h -> max adverse hourly = 0.0001125
+        // Adverse funding 0.00015/hr * 8h = 0.0012 > 0.0009 -> blocked!
+        assert!(!passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            0.00015,
+            8.0,
+            0.055,
+            0.040
+        ));
+        // Mild adverse funding 0.00010/hr * 8h = 0.0008 <= 0.0009 -> allowed!
+        assert!(passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            0.00010,
+            8.0,
+            0.055,
+            0.040
+        ));
+        // Favorable funding (Long with negative funding, Short with positive funding) -> always allowed!
+        assert!(passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            -0.0005,
+            8.0,
+            0.055,
+            0.040
+        ));
+        assert!(passes_funding_hold_cost_gate(
+            OrderSide::Short,
+            0.0005,
+            8.0,
+            0.055,
+            0.040
+        ));
+        // Large expected edge (TP=10%, SL=3% -> edge=0.0272 -> 50%=0.0136) absorbs 0.0005/hr * 8h = 0.004
+        assert!(passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            0.0005,
+            8.0,
+            0.10,
+            0.03
+        ));
+        // Default 4.0h hold window: 2 bps/hr (0.0002) * 4h = 8 bps <= 9 bps -> allowed (so N6/W4 can operate);
+        // 2.5 bps/hr (0.00025) * 4h = 10 bps > 9 bps -> blocked!
+        assert!(passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            0.0002,
+            4.0,
+            0.055,
+            0.040
+        ));
+        assert!(!passes_funding_hold_cost_gate(
+            OrderSide::Long,
+            0.00025,
+            4.0,
+            0.055,
+            0.040
+        ));
+    }
+
+    #[test]
+    fn test_v22_funding_aware_exit_timing() {
+        let hour_base = 1_700_000_000_000_i64 - (1_700_000_000_000_i64).rem_euclid(3_600_000);
+        let at_50min = hour_base + 50 * 60_000; // 600s before :00 (inside 900s defer, outside 300s accel)
+        let at_57min = hour_base + 57 * 60_000; // 180s before :00 (inside both 900s and 300s)
+        let at_20min = hour_base + 20 * 60_000; // 2400s before :00 (outside both)
+
+        // Long receiving funding (-0.0002 <= -0.0001) within 900s -> Defer
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Long, -0.0002, at_50min, 900, 0.0001, false),
+            FundingExitTimingAction::DeferForFavorableFunding
+        );
+        // Short receiving funding (+0.0002 -> -1 * 0.0002 <= -0.0001) within 900s -> Defer
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Short, 0.0002, at_50min, 900, 0.0001, false),
+            FundingExitTimingAction::DeferForFavorableFunding
+        );
+        // Long about to pay >= 0.0003 within 300s -> AccelerateImmediateIoc
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Long, 0.00035, at_57min, 900, 0.0001, false),
+            FundingExitTimingAction::AccelerateImmediateIoc
+        );
+        // Short about to pay >= 0.0003 (-0.00035 -> signed = +0.00035) within 300s -> AccelerateImmediateIoc
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Short, -0.00035, at_57min, 900, 0.0001, false),
+            FundingExitTimingAction::AccelerateImmediateIoc
+        );
+        // Outside window -> ProceedNormal
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Long, -0.0005, at_20min, 900, 0.0001, false),
+            FundingExitTimingAction::ProceedNormal
+        );
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Long, 0.0005, at_50min, 900, 0.0001, false),
+            FundingExitTimingAction::ProceedNormal
+        );
+        // Urgent exits (SL/TP/early-loser/flip) strictly skip timing adjustments
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Long, -0.0005, at_57min, 900, 0.0001, true),
+            FundingExitTimingAction::ProceedNormal
+        );
+        assert_eq!(
+            evaluate_funding_exit_timing(OrderSide::Long, 0.0005, at_57min, 900, 0.0001, true),
+            FundingExitTimingAction::ProceedNormal
+        );
+    }
+
+    #[test]
+    fn test_v22_graduated_drawdown_wiring_weakest_sleeve_and_snapshot_vol() {
+        // Ratchet progression + watermark-only reset
+        let (t0, wm0) =
+            evaluate_graduated_drawdown(10_000.0, 0.0, DrawdownTier::Normal, 0.05, 0.10, 0.15);
+        assert_eq!(t0, DrawdownTier::Normal);
+        assert!((wm0 - 10_000.0).abs() < 1e-6);
+
+        let (t1, wm1) = evaluate_graduated_drawdown(9_400.0, wm0, t0, 0.05, 0.10, 0.15);
+        assert_eq!(t1, DrawdownTier::Tier1HalfGross);
+        assert!((t1.gross_multiplier() - 0.50).abs() < 1e-9);
+        assert!((wm1 - 10_000.0).abs() < 1e-6);
+
+        let (t2, wm2) = evaluate_graduated_drawdown(8_900.0, wm1, t1, 0.05, 0.10, 0.15);
+        assert_eq!(t2, DrawdownTier::Tier2QuarterGrossFreezeWeakest);
+        assert!((t2.gross_multiplier() - 0.25).abs() < 1e-9);
+        assert!(t2.freeze_weakest_sleeve());
+
+        // Partial recovery below watermark stays ratcheted at Tier 2
+        let (t2_hold, _) = evaluate_graduated_drawdown(9_800.0, wm2, t2, 0.05, 0.10, 0.15);
+        assert_eq!(t2_hold, DrawdownTier::Tier2QuarterGrossFreezeWeakest);
+
+        // Full recovery >= watermark resets to Normal and advances watermark
+        let (t_reset, wm_new) =
+            evaluate_graduated_drawdown(10_200.0, wm2, t2_hold, 0.05, 0.10, 0.15);
+        assert_eq!(t_reset, DrawdownTier::Normal);
+        assert!((wm_new - 10_200.0).abs() < 1e-6);
+
+        // Weakest sleeve identification + Tier 2 allocator freeze
+        let perf = SleeveRollingPerformance {
+            sharpe: [1.2, -0.8, 0.4, 0.9],
+            observations: [30, 30, 30, 30],
+            lookback_days: 90,
+        };
+        let weakest = identify_weakest_sleeve(Some(&perf));
+        assert_eq!(weakest, Some(1));
+        let mut alloc_cfg = AllocatorConfig::default();
+        let orig_gross = alloc_cfg.max_gross_leverage_x;
+        apply_graduated_drawdown_to_allocator_config(&mut alloc_cfg, t2, weakest);
+        assert!((alloc_cfg.max_gross_leverage_x - orig_gross * 0.25).abs() < 1e-9);
+        assert_eq!(alloc_cfg.s2_trend_breakout_budget, 0.0);
+        assert!(!alloc_cfg.enable_dynamic_sleeve_allocation);
+        assert!(alloc_cfg.s1_carry_mom_budget > 0.0);
+
+        // Realized portfolio EWMA vol from snapshots
+        let base_ts = 1_700_000_000_000_i64;
+        let snaps: Vec<PortfolioSnapshot> = (0..25)
+            .map(|i| {
+                let mult =
+                    1.0 + if i % 2 == 0 { 0.004 } else { -0.003 } * ((i % 5 + 1) as f64 * 0.2);
+                PortfolioSnapshot {
+                    id: i as i64 + 1,
+                    total_equity_usdc: 10_000.0 * mult,
+                    uncapped_equity_usdc: 10_000.0 * mult,
+                    available_cash_usdc: 5_000.0,
+                    reserved_order_cash_usdc: 0.0,
+                    committed_notional_usdc: 5_000.0,
+                    net_notional_usdc: 1_000.0,
+                    gross_leverage_x: 0.5,
+                    net_leverage_x: 0.1,
+                    market_beta_exposure: 0.1,
+                    market_breadth_bull: 0.55,
+                    market_regime_label: "NEUTRAL".to_string(),
+                    risk_tier: "EXTREME".to_string(),
+                    leverage_multiplier: 1.85,
+                    s1_gross_weight: 0.2,
+                    s2_gross_weight: 0.2,
+                    s3_gross_weight: 0.1,
+                    s4_gross_weight: 0.0,
+                    working_order_count: 0,
+                    open_long_count: 1,
+                    open_short_count: 0,
+                    eligible_coin_count: 20,
+                    created_at_ms: base_ts + (i as i64) * 14_400_000,
+                    updated_at_ms: base_ts + (i as i64) * 14_400_000,
+                }
+            })
+            .collect();
+        let realized_vol = compute_realized_portfolio_vol_from_snapshots(&snaps, 4.0, 30.0);
+        assert!(
+            realized_vol.is_some_and(|v| v.is_finite() && v > 0.0),
+            "expected positive finite realized portfolio EWMA vol, got {realized_vol:?}"
+        );
+    }
+
+    #[test]
+    fn test_v22_maintenance_margin_buffer_trigger_and_ordering() {
+        // 3.0x buffer: equity=2900, maint_margin=1000 -> 2.9x < 3.0x -> breached!
+        assert!(is_maintenance_margin_buffer_breached(2_900.0, 1_000.0, 3.0));
+        // equity=3000, maint_margin=1000 -> 3.0x -> healthy!
+        assert!(!is_maintenance_margin_buffer_breached(
+            3_000.0, 1_000.0, 3.0
+        ));
+        // zero equity or zero maint_margin -> never false-trigger
+        assert!(!is_maintenance_margin_buffer_breached(0.0, 1_000.0, 3.0));
+        assert!(!is_maintenance_margin_buffer_breached(3_000.0, 0.0, 3.0));
+
+        // Highest estimated maintenance margin (notional / (2 * max_leverage)) sorts first
+        let now = 1_700_000_000_000_i64;
+        let mut holdings = vec![
+            mk_test_held(1, 10, "LONG", 4_000.0, now), // max_lev=40 -> est_mm = 50
+            mk_test_held(2, 11, "LONG", 2_000.0, now), // max_lev=5  -> est_mm = 200 (highest!)
+            mk_test_held(3, 12, "SHORT", 3_000.0, now), // max_lev=20 -> est_mm = 75
+        ];
+        let mut max_lev = HashMap::new();
+        max_lev.insert(10, 40.0);
+        max_lev.insert(11, 5.0);
+        max_lev.insert(12, 20.0);
+        sort_holdings_for_liq_buffer_deleverage(&mut holdings, &max_lev);
+        assert_eq!(holdings[0].position_id, 2);
+        assert_eq!(holdings[1].position_id, 3);
+        assert_eq!(holdings[2].position_id, 1);
+    }
+
+    #[test]
+    fn test_v22_covariance_sigma_gate_and_scale_order_predicate() {
+        let mut risk = RiskEngine::default();
+        risk.limits.max_portfolio_sigma_pct = 0.10;
+        risk.limits.min_order_notional_usdc = 12.0;
+
+        // Build volatile 4h bars for asset 1 (~65%+ annualized vol)
+        let base_ts = 1_700_000_000_000_i64;
+        let mut px = 100.0_f64;
+        let bars_1: Vec<OhlcvBar> = (0..60)
+            .map(|i| {
+                px *= if i % 2 == 0 { 1.02 } else { 0.9805 };
+                OhlcvBar {
+                    id: i as i64 + 1,
+                    asset_id: 1,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: base_ts + (i as i64) * 14_400_000,
+                    open: px,
+                    high: px * 1.01,
+                    low: px * 0.99,
+                    close: px,
+                    volume: 10_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: base_ts,
+                    updated_at_ms: base_ts,
+                }
+            })
+            .collect();
+        let mut bars_map = HashMap::new();
+        bars_map.insert(1, bars_1);
+
+        // Large candidate ($3,000 on $10,000 equity) exceeds 10% sigma -> scaled down cleanly
+        let (scaled_qty, scaled_ntl) = apply_covariance_sigma_gate(
+            &risk,
+            10_000.0,
+            &HashMap::new(),
+            1,
+            OrderSide::Long,
+            30.0,
+            100.0,
+            0.01,
+            2,
+            &bars_map,
+        )
+        .expect("should scale down cleanly to fit 10% sigma ceiling");
+        assert!(scaled_qty < 30.0 && scaled_qty > 0.0);
+        assert!((12.0..3_000.0).contains(&scaled_ntl));
+
+        // Already above sigma ceiling: same-direction add is blocked, opposite-direction hedge passes!
+        let mut existing = HashMap::new();
+        existing.insert(1, 4_000.0);
+        assert!(apply_covariance_sigma_gate(
+            &risk,
+            10_000.0,
+            &existing,
+            1,
+            OrderSide::Long,
+            5.0,
+            100.0,
+            0.01,
+            2,
+            &bars_map,
+        )
+        .is_err());
+        assert!(apply_covariance_sigma_gate(
+            &risk,
+            10_000.0,
+            &existing,
+            1,
+            OrderSide::Short,
+            5.0,
+            100.0,
+            0.01,
+            2,
+            &bars_map,
+        )
+        .is_ok());
+
+        // Scale-order routing predicate
+        assert!(should_route_scale_order_entry(
+            true, false, false, false, 0.15, 200.0, 12.0
+        ));
+        assert!(!should_route_scale_order_entry(
+            false, false, false, false, 0.15, 200.0, 12.0
+        ));
+        assert!(!should_route_scale_order_entry(
+            true, true, false, false, 0.15, 200.0, 12.0
+        ));
+        assert!(!should_route_scale_order_entry(
+            true, false, false, true, 0.15, 200.0, 12.0
+        ));
+        assert!(!should_route_scale_order_entry(
+            true, false, false, false, 0.15, 20.0, 12.0
+        ));
+
+        // TWAP routing guard: small MakerOnly orders ($200/$500) stay on OrderChaser;
+        // >= $50,000 or >= $2,500 aggressive ChaseToIoc orders exceeding depth fraction route to TWAP.
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            200.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            500.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            5_000.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+        assert!(should_route_twap_entry(
+            true,
+            true,
+            5_000.0,
+            50_000.0,
+            EntryUrgency::ChaseToIoc,
+            false,
+            false,
+            true,
+        ));
+        assert!(should_route_twap_entry(
+            true,
+            true,
+            50_000.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
+        ));
+
+        // Default 0.55 annualised covariance ceiling permits BTC (32%) + SOL (25%) while scaling 6 correlated alts
+        let default_risk = RiskEngine::default();
+        assert!((default_risk.limits.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
+        let mut btc_plus_sol_bars = bars_map;
+        btc_plus_sol_bars.insert(2, btc_plus_sol_bars[&1].clone());
+        let mut btc_holding = HashMap::new();
+        btc_holding.insert(1, 661.2);
+        assert!(apply_covariance_sigma_gate(
+            &default_risk,
+            2_050.0,
+            &btc_holding,
+            2,
+            OrderSide::Long,
+            2.7,
+            189.70,
+            0.01,
+            2,
+            &btc_plus_sol_bars,
+        )
+        .is_ok());
     }
 }

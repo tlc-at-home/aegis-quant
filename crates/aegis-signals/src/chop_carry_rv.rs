@@ -900,6 +900,7 @@ mod tests {
                 entry_r0_pct: 0.026,
                 opened_at_ms: now_ms - 19 * 3_600_000,
                 is_chop_pair: true,
+                ..Default::default()
             },
         );
         let recycled = evaluate_chop_carry_rv_pairs(
@@ -1003,6 +1004,7 @@ mod tests {
                 entry_r0_pct: 0.026,
                 opened_at_ms: now_ms - (2.5 * 3_600_000.0) as i64,
                 is_chop_pair: true,
+                ..Default::default()
             },
         );
         // Put SCLN(6) on cooldown so no short hedge exists to pair with L2(2)

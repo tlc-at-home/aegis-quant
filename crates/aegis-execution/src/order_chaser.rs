@@ -11,7 +11,7 @@ use crate::http_client::{CrossMarginCheckOutcome, HyperliquidHttpClient, OpenOrd
 use crate::lock_guard::acquire_execution_lock;
 use crate::signing::{
     build_limit_order_wire, derive_hl_cloid_hex, effective_hl_tick_size, format_hl_wire_price,
-    snap_to_lot, snap_to_tick,
+    snap_to_lot, snap_to_tick, HL_TWAP_MIN_NOTIONAL_USDC,
 };
 use crate::tpsl_sync::{ensure_exchange_tpsl_orders_detailed, TpslSyncRequest};
 use crate::ws_client::WsStateCache;
@@ -33,7 +33,7 @@ use aegis_db::{DatabaseManager, WorkingOrderInput};
 use aegis_risk::{
     compute_initial_protective_stop, compute_initial_take_profit, RiskEngine, RiskLimitsConfig,
 };
-use aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR;
+use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -49,6 +49,112 @@ pub const ALO_ONE_TICK_THRESHOLD_MULT: f64 = 1.5;
 
 /// Default maximum entry IOC slippage in basis points (`±25 bps`) (`P0-Exec-1`, `R14-M5`).
 pub const ENTRY_IOC_DEFAULT_MAX_SLIPPAGE_BPS: f64 = 25.0;
+
+/// Estimates expected order-book walk cost in basis points using a half-spread plus
+/// square-root market-impact model against 15-bps L2 depth:
+/// `0.5 * spread_bps.max(0.0) + impact_coeff_bps.max(0.0) * (order_notional_usdc.max(0.0) / depth_15bps_usdc.max(1.0)).sqrt()`.
+pub fn estimate_walk_cost_bps(
+    spread_bps: f64,
+    order_notional_usdc: f64,
+    depth_15bps_usdc: f64,
+    impact_coeff_bps: f64,
+) -> f64 {
+    let s = if spread_bps.is_finite() {
+        spread_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let n = if order_notional_usdc.is_finite() {
+        order_notional_usdc.max(0.0)
+    } else {
+        0.0
+    };
+    let d = if depth_15bps_usdc.is_finite() {
+        depth_15bps_usdc.max(1.0)
+    } else {
+        1.0
+    };
+    let k = if impact_coeff_bps.is_finite() {
+        impact_coeff_bps.max(0.0)
+    } else {
+        0.0
+    };
+    0.5 * s + k * (n / d).sqrt()
+}
+
+/// Caps single-shot order notional so estimated walk cost stays at or below `50%` of
+/// `expected_edge_bps`, and determines whether the target order should route via Hyperliquid
+/// native TWAP (`>= twap_min_notional_usdc` or `>= twap_min_depth_fraction` of 15-bps depth,
+/// subject to Hyperliquid's `$100` TWAP minimum).
+///
+/// Returns `(single_shot_capped_notional, should_use_twap)`.
+pub fn cap_order_notional_by_walk_cost(
+    target_notional_usdc: f64,
+    spread_bps: f64,
+    depth_15bps_usdc: f64,
+    impact_coeff_bps: f64,
+    expected_edge_bps: f64,
+    twap_min_notional_usdc: f64,
+    twap_min_depth_fraction: f64,
+) -> (f64, bool) {
+    if !target_notional_usdc.is_finite() || target_notional_usdc <= 0.0 {
+        return (0.0, false);
+    }
+
+    let s = if spread_bps.is_finite() {
+        spread_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let d = if depth_15bps_usdc.is_finite() {
+        depth_15bps_usdc.max(1.0)
+    } else {
+        1.0
+    };
+    let k = if impact_coeff_bps.is_finite() {
+        impact_coeff_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let edge = if expected_edge_bps.is_finite() {
+        expected_edge_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let min_twap_notional = if twap_min_notional_usdc.is_finite() {
+        twap_min_notional_usdc.max(HL_TWAP_MIN_NOTIONAL_USDC)
+    } else {
+        50_000.0
+    };
+    let min_depth_frac = if twap_min_depth_fraction.is_finite() && twap_min_depth_fraction > 0.0 {
+        twap_min_depth_fraction
+    } else {
+        0.05
+    };
+
+    let depth_fraction = target_notional_usdc / d;
+    let should_use_twap = target_notional_usdc + 1e-9 >= HL_TWAP_MIN_NOTIONAL_USDC
+        && (target_notional_usdc + 1e-9 >= min_twap_notional
+            || depth_fraction + 1e-12 >= min_depth_frac);
+
+    let max_walk_bps = 0.5 * edge;
+    let impact_budget = max_walk_bps - 0.5 * s;
+    let single_shot_capped_notional = if impact_budget <= 0.0 {
+        0.0
+    } else if k <= 1e-12 {
+        target_notional_usdc
+    } else {
+        let ratio = impact_budget / k;
+        let max_single_shot = d * ratio * ratio;
+        if max_single_shot.is_finite() {
+            target_notional_usdc.min(max_single_shot).max(0.0)
+        } else {
+            target_notional_usdc
+        }
+    };
+
+    (single_shot_capped_notional, should_use_twap)
+}
 
 const REJECT_WINDOW_MS: i64 = 900_000; // 15m sliding window
 const EXPIRY_WINDOW_MS: i64 = 1_800_000; // 30m sliding window
@@ -380,6 +486,7 @@ pub struct OrderChaser {
     working_initial_limits: Arc<Mutex<HashMap<i64, f64>>>,
     working_entry_urgencies: Arc<Mutex<HashMap<i64, EntryUrgency>>>,
     working_chop_positions: Arc<Mutex<HashSet<i64>>>,
+    working_carry_positions: Arc<Mutex<HashSet<i64>>>,
     asset_failure_counters: Arc<Mutex<HashMap<i64, AssetFailureCounters>>>,
     scale_in_anchors: Arc<Mutex<HashMap<i64, (f64, i64)>>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
@@ -395,6 +502,7 @@ impl OrderChaser {
             working_initial_limits: Arc::new(Mutex::new(HashMap::new())),
             working_entry_urgencies: Arc::new(Mutex::new(HashMap::new())),
             working_chop_positions: Arc::new(Mutex::new(HashSet::new())),
+            working_carry_positions: Arc::new(Mutex::new(HashSet::new())),
             asset_failure_counters: Arc::new(Mutex::new(HashMap::new())),
             scale_in_anchors: Arc::new(Mutex::new(HashMap::new())),
             alert_wakeup_tx: None,
@@ -414,10 +522,23 @@ impl OrderChaser {
                 == Some(TRIGGER_CHOP_CARRY_RV_PAIR)
     }
 
+    fn is_carry_position(&self, position_id: i64, reason_hint: Option<&str>) -> bool {
+        reason_hint == Some(TRIGGER_CARRY_PAIR)
+            || self.working_carry_positions.lock().contains(&position_id)
+            || self
+                .db
+                .get_position_entry_reason(position_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(TRIGGER_CARRY_PAIR)
+    }
+
     fn clear_working_tracking_state(&self, position_id: i64) {
         self.working_initial_limits.lock().remove(&position_id);
         self.working_entry_urgencies.lock().remove(&position_id);
         self.working_chop_positions.lock().remove(&position_id);
+        self.working_carry_positions.lock().remove(&position_id);
     }
 
     /// Returns the latest in-memory `(fill_price, ts_ms)` recorded when a `WORKING` scale-in merged into `open_position_id` (`R14-W2`).
@@ -462,7 +583,7 @@ impl OrderChaser {
         {
             return urg;
         }
-        if cfg.get_bool("maker_first_low_urgency_entries", false) {
+        if cfg.get_bool("maker_first_low_urgency_entries", true) {
             if let Ok(Some(reason)) = self
                 .db
                 .get_working_order_initial_reason(ordered.position_id)
@@ -594,6 +715,16 @@ impl OrderChaser {
         } else if self.is_chop_position(ordered.position_id, None) {
             let chop_limits = risk.limits.for_chop_carry_rv();
             compute_initial_protective_stop(side, est_fill_px, None, eff_tick, &chop_limits)
+        } else if self.is_carry_position(ordered.position_id, None) {
+            let carry_limits = risk.limits.for_carry_pair();
+            let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
+                &self.db,
+                asset.id,
+                cfg,
+                est_fill_px,
+                carry_limits.protective_stop_default_pct,
+            );
+            compute_initial_protective_stop(side, est_fill_px, atr_opt, eff_tick, &carry_limits)
         } else {
             let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
                 &self.db,
@@ -636,6 +767,9 @@ impl OrderChaser {
             .lock()
             .retain(|pid, _| active_working_ids.contains(pid));
         self.working_chop_positions
+            .lock()
+            .retain(|pid| active_working_ids.contains(pid));
+        self.working_carry_positions
             .lock()
             .retain(|pid| active_working_ids.contains(pid));
 
@@ -859,6 +993,8 @@ impl OrderChaser {
             let base_limits = RiskLimitsConfig::from_config_map(&cfg);
             let limits = if req.reason == TRIGGER_CHOP_CARRY_RV_PAIR {
                 base_limits.for_chop_carry_rv()
+            } else if req.reason == TRIGGER_CARRY_PAIR {
+                base_limits.for_carry_pair()
             } else {
                 base_limits
             };
@@ -1181,6 +1317,8 @@ impl OrderChaser {
                 .insert(pos_id, req.entry_urgency);
             if is_chop_entry {
                 self.working_chop_positions.lock().insert(pos_id);
+            } else if req.reason == TRIGGER_CARRY_PAIR {
+                self.working_carry_positions.lock().insert(pos_id);
             }
             let _ = self.db.record_position_entry_timestamp_ms(now_ms());
             let _ = self.db.set_asset_priority_watch(req.asset.id, true);
@@ -3361,9 +3499,12 @@ impl OrderChaser {
         cfg: &ConfigMap,
     ) -> Result<(f64, f64)> {
         let is_chop_entry = self.is_chop_position(position_id, Some(reason));
+        let is_carry_entry = !is_chop_entry && self.is_carry_position(position_id, Some(reason));
         let base_limits = RiskLimitsConfig::from_config_map(cfg);
         let limits = if is_chop_entry {
             base_limits.for_chop_carry_rv()
+        } else if is_carry_entry {
+            base_limits.for_carry_pair()
         } else {
             base_limits
         };
@@ -5760,5 +5901,84 @@ mod tests {
             .expect("entry succeeds without activeAssetData when enforcement disabled");
         assert!(active_asset_queries.lock().is_empty());
         assert_eq!(*exchange_log.lock(), vec![("order".to_string(), 1)]);
+    }
+
+    #[test]
+    fn test_estimate_walk_cost_bps_and_cap_order_notional_by_walk_cost() {
+        // 1. Direct walk-cost formula checks
+        let cost = estimate_walk_cost_bps(2.0, 10_000.0, 1_000_000.0, 8.0);
+        // 0.5 * 2.0 + 8.0 * sqrt(0.01) = 1.0 + 0.8 = 1.8 bps
+        assert!((cost - 1.8).abs() < 1e-9);
+        assert!((estimate_walk_cost_bps(4.0, 0.0, 500_000.0, 8.0) - 2.0).abs() < 1e-9);
+        // Depth clamped >= 1.0, negative spread/notional/impact clamped >= 0.0
+        assert!((estimate_walk_cost_bps(-3.0, 4.0, 0.0, 5.0) - 10.0).abs() < 1e-9);
+        assert_eq!(
+            estimate_walk_cost_bps(f64::NAN, 1000.0, 10_000.0, 8.0),
+            8.0 * (0.1_f64).sqrt()
+        );
+
+        // 2. Small order on deep book -> no cap, should_use_twap = false
+        let (capped_small, twap_small) =
+            cap_order_notional_by_walk_cost(2_000.0, 2.0, 500_000.0, 8.0, 30.0, 50_000.0, 0.05);
+        assert!((capped_small - 2_000.0).abs() < 1e-9);
+        assert!(!twap_small);
+        assert!(estimate_walk_cost_bps(2.0, capped_small, 500_000.0, 8.0) <= 0.5 * 30.0);
+
+        // 3. Thin-book order -> capped so walk cost stays <= 50% of expected edge
+        // spread=4bps (half=2bps), edge=12bps (50%=6bps -> impact budget=4bps), k=8bps, depth=$15k
+        // max single shot = 15_000 * (4/8)^2 = $3,750
+        let (capped_thin, twap_thin) =
+            cap_order_notional_by_walk_cost(10_000.0, 4.0, 15_000.0, 8.0, 12.0, 50_000.0, 0.05);
+        assert!((capped_thin - 3_750.0).abs() < 1e-6);
+        assert!(capped_thin < 10_000.0);
+        assert!(
+            estimate_walk_cost_bps(4.0, capped_thin, 15_000.0, 8.0) <= 0.5 * 12.0 + 1e-9,
+            "capped single-shot walk cost must stay <= 50% of expected edge"
+        );
+        // 10_000 / 15_000 = 66.7% >= 5% depth -> TWAP eligible
+        assert!(twap_thin);
+
+        // Spread >= expected edge -> half-spread alone >= 50% of edge -> single-shot capped to 0
+        let (capped_wide, _) =
+            cap_order_notional_by_walk_cost(5_000.0, 14.0, 100_000.0, 8.0, 12.0, 50_000.0, 0.05);
+        assert_eq!(capped_wide, 0.0);
+
+        // Sub-$100 order on tiny book is capped but never routed to Hyperliquid TWAP (< $100 floor)
+        let (capped_tiny, twap_tiny) =
+            cap_order_notional_by_walk_cost(80.0, 2.0, 100.0, 8.0, 10.0, 50_000.0, 0.05);
+        assert!(capped_tiny < 80.0);
+        assert!(!twap_tiny);
+
+        // 4. Large order >= $50k on deep book (< 5% depth) -> should_use_twap = true
+        let (capped_large_notional, twap_large_notional) =
+            cap_order_notional_by_walk_cost(50_000.0, 1.0, 5_000_000.0, 8.0, 30.0, 50_000.0, 0.05);
+        assert!((capped_large_notional - 50_000.0).abs() < 1e-9);
+        assert!(twap_large_notional);
+
+        // 5. Large order relative to depth (>= 5% of 15-bps depth, < $50k) -> should_use_twap = true
+        let (capped_large_depth, twap_large_depth) =
+            cap_order_notional_by_walk_cost(10_000.0, 1.5, 200_000.0, 8.0, 30.0, 50_000.0, 0.05);
+        assert!((capped_large_depth - 10_000.0).abs() < 1e-9);
+        assert!(twap_large_depth);
+
+        // Just below both thresholds ($49,999 and 4.9% of depth) -> should_use_twap = false
+        let (capped_just_below, twap_just_below) =
+            cap_order_notional_by_walk_cost(49_000.0, 1.0, 1_000_000.0, 8.0, 30.0, 50_000.0, 0.05);
+        assert!((capped_just_below - 49_000.0).abs() < 1e-9);
+        assert!(!twap_just_below);
+
+        // Zero / negative / NaN target -> (0.0, false)
+        assert_eq!(
+            cap_order_notional_by_walk_cost(0.0, 2.0, 100_000.0, 8.0, 20.0, 50_000.0, 0.05),
+            (0.0, false)
+        );
+        assert_eq!(
+            cap_order_notional_by_walk_cost(-100.0, 2.0, 100_000.0, 8.0, 20.0, 50_000.0, 0.05),
+            (0.0, false)
+        );
+        assert_eq!(
+            cap_order_notional_by_walk_cost(f64::NAN, 2.0, 100_000.0, 8.0, 20.0, 50_000.0, 0.05),
+            (0.0, false)
+        );
     }
 }
