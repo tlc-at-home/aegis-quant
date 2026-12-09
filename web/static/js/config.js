@@ -348,7 +348,11 @@ function renderConfigRowsDom(tbody, rows, prefix) {
       ),
       h('td', null, buildInlineConfigControlNode(c, prefix, idx)),
       h('td', null, h('span', { className: 'tab-count', text: String(c.value_type ?? '') })),
-      h('td', { className: 'cfg-desc-cell', text: String(c.description ?? '') }),
+      h(
+        'td',
+        { className: 'cfg-desc-cell' },
+        h('div', { className: 'cfg-desc-text', text: String(c.description ?? '') })
+      ),
       h('td', { className: 'num-cell', text: fmtLocalTime(c.updated_at_ms) })
     )
   );
