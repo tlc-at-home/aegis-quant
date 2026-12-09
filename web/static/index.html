@@ -997,32 +997,32 @@
     <section class="glass-panel">
       <div class="explorer-tabs-bar">
         <div class="tab-buttons" role="tablist" aria-label="Multi-sleeve and perp scanner views">
-          <button type="button" class="tab-btn active" id="tab-btn-s1" role="tab" aria-selected="true" tabindex="0" data-tab="s1">
-            <span>S1 Carry-Momentum</span>
+          <button type="button" class="tab-btn active" id="tab-btn-s1" role="tab" aria-selected="true" tabindex="0" data-tab="s1" title="Sleeve 1: Carry-Momentum &amp; Market-Beta Hedge">
+            <span>S1 Carry-Mom</span>
             <span class="tab-count" id="tab-count-s1">0</span>
           </button>
-          <button type="button" class="tab-btn" id="tab-btn-s2" role="tab" aria-selected="false" tabindex="-1" data-tab="s2">
-            <span>S2 Trend &amp; 3s Breakout</span>
+          <button type="button" class="tab-btn" id="tab-btn-s2" role="tab" aria-selected="false" tabindex="-1" data-tab="s2" title="Sleeve 2: Multi-Speed Trend &amp; 3s Breakout">
+            <span>S2 Trend</span>
             <span class="tab-count" id="tab-count-s2">0</span>
           </button>
-          <button type="button" class="tab-btn" id="tab-btn-s3" role="tab" aria-selected="false" tabindex="-1" data-tab="s3">
-            <span>S3 Event &amp; Funding Flush</span>
+          <button type="button" class="tab-btn" id="tab-btn-s3" role="tab" aria-selected="false" tabindex="-1" data-tab="s3" title="Sleeve 3: Event Reversion &amp; Funding Flush">
+            <span>S3 Event</span>
             <span class="tab-count" id="tab-count-s3">0</span>
           </button>
-          <button type="button" class="tab-btn" id="tab-btn-s4" role="tab" aria-selected="false" tabindex="-1" data-tab="s4">
-            <span>S4 Funding Carry Pairs</span>
+          <button type="button" class="tab-btn" id="tab-btn-s4" role="tab" aria-selected="false" tabindex="-1" data-tab="s4" title="Sleeve 4: Delta-Neutral Funding Carry Pairs">
+            <span>S4 Carry Pairs</span>
             <span class="tab-count" id="tab-count-s4">0</span>
           </button>
-          <button type="button" class="tab-btn" id="tab-btn-scanner" role="tab" aria-selected="false" tabindex="-1" data-tab="scanner">
-            <span>150+ Hyperliquid Perp Scanner</span>
+          <button type="button" class="tab-btn" id="tab-btn-scanner" role="tab" aria-selected="false" tabindex="-1" data-tab="scanner" title="150+ Hyperliquid Perp Scanner">
+            <span>Perp Scanner</span>
             <span class="tab-count" id="tab-count-scanner">0</span>
           </button>
-          <button type="button" class="tab-btn" id="tab-btn-console" role="tab" aria-selected="false" tabindex="-1" data-tab="console">
-            <span>Order Audit &amp; Telemetry Console</span>
+          <button type="button" class="tab-btn" id="tab-btn-console" role="tab" aria-selected="false" tabindex="-1" data-tab="console" title="Order Audit &amp; Telemetry Console">
+            <span>Audit &amp; Console</span>
             <span class="tab-count" id="tab-count-console">0</span>
           </button>
-          <button type="button" class="tab-btn" id="tab-btn-config" role="tab" aria-selected="false" tabindex="-1" data-tab="config">
-            <span>⚙ System Config &amp; Vault</span>
+          <button type="button" class="tab-btn" id="tab-btn-config" role="tab" aria-selected="false" tabindex="-1" data-tab="config" title="System Config &amp; Encrypted Vault">
+            <span>⚙ Config &amp; Vault</span>
           </button>
         </div>
 
@@ -1031,7 +1031,8 @@
             type="text"
             id="scanner-search-input"
             class="search-input"
-            placeholder="Filter symbol or config key (e.g. BTC-USDC, SOL, HYPE)..."
+            placeholder="Filter symbol or config key..."
+            aria-label="Filter symbol or config key"
           />
         </div>
       </div>
@@ -1384,7 +1385,7 @@
                 </th>
                 <th scope="col" data-sort-key="day_volume_usdc" data-type="number">
                   <button type="button" class="sort-btn" commandfor="table-sleeve-s4" command="--sort" aria-description="Sortable">
-                    <span>24h Volume (USDC)</span>
+                    <span>24h Volume</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -1393,7 +1394,7 @@
                 </th>
                 <th scope="col" data-sort-key="open_interest_usdc" data-type="number">
                   <button type="button" class="sort-btn" commandfor="table-sleeve-s4" command="--sort" aria-description="Sortable">
-                    <span>Open Interest (USDC)</span>
+                    <span>Open Interest</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -1402,7 +1403,7 @@
                 </th>
                 <th scope="col" data-sort-key="funding_rate_hourly" data-type="number">
                   <button type="button" class="sort-btn" commandfor="table-sleeve-s4" command="--sort" aria-description="Sortable">
-                    <span>Hourly Funding</span>
+                    <span>Funding / Hr</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -1429,7 +1430,7 @@
                 </th>
                 <th scope="col" data-sort-key="event_trigger" data-type="string">
                   <button type="button" class="sort-btn" commandfor="table-sleeve-s4" command="--sort" aria-description="Sortable">
-                    <span>Event Trigger</span>
+                    <span>Trigger</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -1438,7 +1439,7 @@
                 </th>
                 <th scope="col" data-sort-key="w_s4_carry_pairs" data-type="number">
                   <button type="button" class="sort-btn" commandfor="table-sleeve-s4" command="--sort" aria-description="Sortable">
-                    <span>S4 Weight (w_s4)</span>
+                    <span>S4 Weight</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -1447,7 +1448,7 @@
                 </th>
                 <th scope="col" data-sort-key="target_weight" data-type="number">
                   <button type="button" class="sort-btn" commandfor="table-sleeve-s4" command="--sort" aria-description="Sortable">
-                    <span>Net Target Weight</span>
+                    <span>Net Target</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
@@ -1456,7 +1457,7 @@
                 </th>
                 <th scope="col" data-sort-key="current_weight" data-type="number">
                   <button type="button" class="sort-btn" commandfor="table-sleeve-s4" command="--sort" aria-description="Sortable">
-                    <span>Current Weight</span>
+                    <span>Current Wt</span>
                     <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
                       <use class="sort-asc" href="#aegis-sort-up"></use>
                       <use class="sort-desc" href="#aegis-sort-down"></use>
