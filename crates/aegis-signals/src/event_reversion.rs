@@ -235,6 +235,11 @@ fn evaluate_sleeve_s3_inner<B: AsRef<[OhlcvBar]>>(
         let eligible =
             (asset.is_event_eligible || asset.is_core_eligible) && quality.passes_quality;
         let is_capitulation = flush_atr <= -2.0 || (flush_atr >= 2.0 && range_pos > 0.55);
+        let oi_change_1h_pct = feat_opt.and_then(|f| f.oi_change_1h_pct);
+        let is_forced_selling = flush_atr <= -1.8
+            && oi_change_1h_pct.is_some_and(|chg| chg.is_finite() && chg <= -0.10)
+            && asset.funding_rate_hourly.is_finite()
+            && asset.funding_rate_hourly < 0.0;
         let is_funding_squeeze =
             f_zscore <= -1.8 || (f_zscore >= 1.8 && flush_atr > 0.25 && range_pos > 0.35);
         let is_bottom_reversion = if s3_strict_admission_enabled {
@@ -253,7 +258,7 @@ fn evaluate_sleeve_s3_inner<B: AsRef<[OhlcvBar]>>(
 
         let trigger = if !eligible {
             None
-        } else if is_capitulation || is_bottom_reversion {
+        } else if is_capitulation || is_forced_selling || is_bottom_reversion {
             Some(TRIGGER_CAPITULATION_FLUSH.to_string())
         } else if is_funding_squeeze {
             Some(TRIGGER_FUNDING_SQUEEZE.to_string())
@@ -263,12 +268,24 @@ fn evaluate_sleeve_s3_inner<B: AsRef<[OhlcvBar]>>(
 
         // Contrarian mean-reversion & funding dislocation score:
         // - Deep downward flush (`flush_atr <= -2.0`) -> contrarian LONG (+score)
+        // - OI-drop forced selling (`flush_atr <= -1.8 && oi_change_1h_pct <= -0.10 && funding < 0`) -> boosted contrarian LONG
         // - Deeply negative funding (`f_zscore <= -1.8`) -> short squeeze LONG (+score)
         // - Confirmed oversold range-bottom green bounce -> contrarian LONG (monotonic with flush)
         // - Extreme blow-off + crowded positive funding -> contrarian SHORT (-score)
         let raw_score = if eligible {
             let cap = if is_capitulation {
                 (-flush_atr * 0.45).clamp(-1.5, 1.5)
+            } else {
+                0.0
+            };
+            let forced_sell = if is_forced_selling {
+                let oi_drop_mag = oi_change_1h_pct.unwrap_or(-0.10).abs().clamp(0.10, 0.50);
+                let base_rebound = if is_capitulation {
+                    0.0
+                } else {
+                    (-flush_atr * 0.45).clamp(0.0, 1.5)
+                };
+                base_rebound + (0.35 + oi_drop_mag).min(0.75)
             } else {
                 0.0
             };
@@ -283,7 +300,7 @@ fn evaluate_sleeve_s3_inner<B: AsRef<[OhlcvBar]>>(
             } else {
                 0.0
             };
-            (cap + fund + bounce).clamp(-1.5, 1.5)
+            (cap + forced_sell + fund + bounce).clamp(-1.8, 1.8)
         } else {
             0.0
         };
@@ -732,6 +749,128 @@ mod tests {
         assert!(
             (f4 - f1).abs() < 0.75,
             "1h ({f1}) and 4h ({f4}) flush_atr_mult must stay wall-clock invariant"
+        );
+    }
+
+    #[test]
+    fn test_v22_s3_oi_drop_forced_selling_detection_and_score_boost() {
+        use crate::features::BarCloseCache;
+
+        // Construct bars with a flush right around -1.9 ATR (above -2.0 capitulation threshold,
+        // below -1.8 forced-selling threshold) and a red candle (not a bottom bounce).
+        let base_ts = 1_700_000_000_000_i64;
+        let mk_flush_bars = |asset_id: i64, flush_mult: f64| -> (Vec<OhlcvBar>, f64) {
+            let mut bars = make_downtrend_bars(asset_id, 100.0, -0.002, 24);
+            let prev = bars.last().unwrap().close;
+            let flush_px = prev * flush_mult;
+            bars.push(OhlcvBar {
+                id: 25,
+                asset_id,
+                timeframe: "4h".to_string(),
+                timestamp_ms: base_ts + 24 * 14_400_000,
+                open: prev,
+                high: prev * 1.001,
+                low: flush_px * 0.998,
+                close: flush_px,
+                volume: 150_000.0,
+                funding_rate: -0.00005,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+            (bars, flush_px)
+        };
+
+        let (b1, p1) = mk_flush_bars(1, 0.985);
+        let (b2, p2) = mk_flush_bars(2, 0.985);
+        let (b3, p3) = mk_flush_bars(3, 0.985);
+        let t0 = base_ts + 24 * 14_400_000;
+
+        // Asset 1: flush <= -1.8, OI dropped -15% in 1h, negative funding -> forced selling triggers!
+        let mut a1 = test_asset(1, "FORCED", -0.00005, p1, true);
+        a1.open_interest_usdc = 10_000_000.0;
+        a1.updated_at_ms = t0;
+        // Asset 2: identical flush & negative funding, flat OI -> no forced selling!
+        let mut a2 = test_asset(2, "FLATOI", -0.00005, p2, true);
+        a2.open_interest_usdc = 10_000_000.0;
+        a2.updated_at_ms = t0;
+        // Asset 3: identical flush & -15% OI drop, POSITIVE funding -> no forced selling!
+        let mut a3 = test_asset(3, "POSF", 0.00005, p3, true);
+        a3.open_interest_usdc = 10_000_000.0;
+        a3.updated_at_ms = t0;
+
+        let mut map = HashMap::new();
+        map.insert(1, b1);
+        map.insert(2, b2);
+        map.insert(3, b3);
+
+        // Seed OI at t0, then advance 1h with -15% OI drop on assets 1 and 3
+        let mut cache = BarCloseCache::new();
+        let _ = CycleFeatureCache::build(&[a1.clone(), a2.clone(), a3.clone()], &map, &mut cache);
+        a1.updated_at_ms = t0 + 3_600_000;
+        a1.open_interest_usdc = 8_500_000.0; // -15%
+        a2.updated_at_ms = t0 + 3_600_000;
+        a2.open_interest_usdc = 9_800_000.0; // -2%
+        a3.updated_at_ms = t0 + 3_600_000;
+        a3.open_interest_usdc = 8_500_000.0; // -15%
+
+        let assets = vec![a1.clone(), a2.clone(), a3.clone()];
+        let features = CycleFeatureCache::build(&assets, &map, &mut cache);
+        let flush1 = compute_flush_atr_multiple(&a1, &map[&1]);
+        assert!(
+            flush1 <= -1.8 && flush1 > -2.0,
+            "Test setup requires flush_atr in (-2.0, -1.8], got {flush1}"
+        );
+
+        let out = evaluate_sleeve_s3_with_features(
+            &assets,
+            &map,
+            &features,
+            &RegimeGateState::default(),
+            0.10,
+            true,
+        );
+        assert_eq!(
+            out[&1].event_trigger.as_deref(),
+            Some(TRIGGER_CAPITULATION_FLUSH)
+        );
+        assert!(out[&1].w_s3_event_reversion > 0.0);
+        assert_eq!(out[&2].event_trigger, None);
+        assert_eq!(out[&2].w_s3_event_reversion, 0.0);
+        assert_eq!(out[&3].event_trigger, None);
+        assert_eq!(out[&3].w_s3_event_reversion, 0.0);
+
+        // Deeper flush (<= -2.2 ATR) on BOTH assets 1 and 2: OI-drop forced selling gets strictly boosted weight!
+        let (bd1, pd1) = mk_flush_bars(1, 0.945);
+        let (bd2, pd2) = mk_flush_bars(2, 0.945);
+        let mut d1 = a1;
+        d1.mark_price = pd1;
+        let mut d2 = a2;
+        d2.mark_price = pd2;
+        let mut dmap = HashMap::new();
+        dmap.insert(1, bd1);
+        dmap.insert(2, bd2);
+        let dfeatures = CycleFeatureCache::build(&[d1.clone(), d2.clone()], &dmap, &mut cache);
+        let dout = evaluate_sleeve_s3_with_features(
+            &[d1, d2],
+            &dmap,
+            &dfeatures,
+            &RegimeGateState::default(),
+            0.10,
+            true,
+        );
+        assert_eq!(
+            dout[&1].event_trigger.as_deref(),
+            Some(TRIGGER_CAPITULATION_FLUSH)
+        );
+        assert_eq!(
+            dout[&2].event_trigger.as_deref(),
+            Some(TRIGGER_CAPITULATION_FLUSH)
+        );
+        assert!(
+            dout[&1].w_s3_event_reversion > dout[&2].w_s3_event_reversion,
+            "OI-drop forced selling ({}) must receive strictly higher contrarian weight than plain flush ({})",
+            dout[&1].w_s3_event_reversion,
+            dout[&2].w_s3_event_reversion
         );
     }
 }
