@@ -24,7 +24,48 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+struct NoopSometimesSubscriber;
+
+impl tracing::Subscriber for NoopSometimesSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn ensure_global_tracing_interest() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(NoopSometimesSubscriber);
+    });
+}
+
 fn fresh_isolated_db() -> DatabaseManager {
+    ensure_global_tracing_interest();
     let db = DatabaseManager::new_isolated_test(None).unwrap();
     db.init_schema().unwrap();
     db
@@ -2287,6 +2328,7 @@ fn test_l2book_passive_clamp_and_bad_alo_rejection_recovery_to_fill() {
     let warn_count = Arc::new(AtomicUsize::new(0));
     let sub = WarnCapture(warn_count.clone());
 
+    ensure_global_tracing_interest();
     tracing::subscriber::with_default(sub, || {
         let db = fresh_isolated_db();
         let engine = ExecutionEngine::new(db.clone());
