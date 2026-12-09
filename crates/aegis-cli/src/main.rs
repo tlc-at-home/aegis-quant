@@ -6,9 +6,13 @@
 
 use aegis_alerts::{send_test_alert, AlertDispatchResult};
 use aegis_backtest::dataset::{assemble_db_dataset, slice_dataset_window, HistoricalDataset};
-use aegis_backtest::{BacktestEngine, BacktestReport, SensitivityGridReport, WalkForwardReport};
+use aegis_backtest::{
+    BacktestEngine, BacktestReport, BetaModeComparisonReport, CapacityCurvePoint,
+    CarryComparisonReport, CostStressSuiteReport, SensitivityGridReport, WalkForwardReport,
+};
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
+    default_v2_system_config_seeds, is_immutable_security_config_key, is_sensitive_config_key,
     now_ms, resolve_project_root, AegisError, AlertQueueRecord, ConfigMap, Result, RiskTier,
     PLATFORM_VERSION,
 };
@@ -63,11 +67,45 @@ impl BacktestTimeframe {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum BacktestBetaMode {
+    #[value(name = "subspace_projection")]
+    SubspaceProjection,
+    #[value(name = "btc_hedge_leg")]
+    BtcHedgeLeg,
+    #[value(name = "beta_tilt")]
+    BetaTilt,
+}
+
+impl BacktestBetaMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SubspaceProjection => "subspace_projection",
+            Self::BtcHedgeLeg => "btc_hedge_leg",
+            Self::BetaTilt => "beta_tilt",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ConfigCommand {
+    /// Compare or sync non-secret strategy keys in `system_config` against v2.2 defaults (defaults to --dry-run)
+    SyncRoadmap {
+        /// Show diff of changed strategy keys without writing to MariaDB (default when neither flag is passed)
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Apply changed non-secret strategy keys to MariaDB `system_config`
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "aegis-quant",
     version = PLATFORM_VERSION,
-    about = "Aegis Quant v2.1 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
+    about = "Aegis Quant v2.2 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
 )]
 struct Cli {
     /// Path anchor for .aegis_master_key and optional legacy SQLite migration; MariaDB DSN is configured via AEGIS_DB_URL
@@ -158,9 +196,15 @@ enum Commands {
         test: bool,
     },
 
-    /// Run Multi-Sleeve (S1 Carry-Mom, S2 Trend-Breakout, S3 Event-Reversion) walk-forward backtest
+    /// Inspect or sync non-secret v2.2 strategy configuration defaults in MariaDB `system_config`
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+
+    /// Run Multi-Sleeve (S1 Carry-Mom, S2 Trend-Breakout, S3 Event-Reversion, S4 Carry) walk-forward backtest
     Backtest {
-        /// Historical simulation window in days
+        /// Historical simulation window in days (1-1460)
         #[arg(long, default_value_t = 30)]
         days: usize,
 
@@ -283,6 +327,30 @@ enum Commands {
         /// Max same-direction 72h range-extreme extension allowed for fresh non-S3 entries (`0.0..=0.50`)
         #[arg(long)]
         max_entry_72h_ext: Option<f64>,
+
+        /// Run the 1x / 2x / 3x execution cost-stress suite (fees + depth-based walk-cost slippage)
+        #[arg(long)]
+        cost_stress_suite: bool,
+
+        /// Run the multi-equity market-impact capacity curve ($10k -> $5M)
+        #[arg(long)]
+        capacity_curve: bool,
+
+        /// Compare strategy performance with Sleeve 4 delta-neutral carry enabled vs disabled
+        #[arg(long)]
+        compare_carry: bool,
+
+        /// Override portfolio beta neutralization mode (`subspace_projection`, `btc_hedge_leg`, or `beta_tilt`)
+        #[arg(long, value_enum)]
+        beta_mode: Option<BacktestBetaMode>,
+
+        /// Run all 3 portfolio beta neutralization modes head-to-head (`subspace_projection` vs `btc_hedge_leg` vs `beta_tilt`)
+        #[arg(long)]
+        compare_beta_modes: bool,
+
+        /// Number of independent strategy trials evaluated for Deflated Sharpe Ratio adjustment (`1..=10000`)
+        #[arg(long, default_value_t = 1)]
+        trials: usize,
     },
 
     /// Print live MariaDB 13.0 health, 7 SQL Views summary, risk tier, and portfolio snapshot status
@@ -617,6 +685,231 @@ fn execute_alert_command(db: &DatabaseManager, test: bool) -> Result<AlertComman
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncRoadmapDiffItem {
+    key: String,
+    value_type: String,
+    current_value: Option<String>,
+    target_value: String,
+    description: String,
+    action: &'static str,
+}
+
+#[derive(Debug, Clone)]
+struct SyncRoadmapReport {
+    dry_run: bool,
+    applied: bool,
+    total_seed_keys: usize,
+    protected_keys_skipped: usize,
+    unchanged_keys: usize,
+    changes: Vec<SyncRoadmapDiffItem>,
+    applied_count: usize,
+}
+
+/// Strictly protects secrets, credentials, operator routing/vault/cap/mode controls,
+/// and live exchange/runtime telemetry keys from `config sync-roadmap` overwrites (`v2.2`).
+fn is_sync_roadmap_protected_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if is_sensitive_config_key(&k) || is_immutable_security_config_key(&k) {
+        return true;
+    }
+    matches!(
+        k.as_str(),
+        "wallet_address"
+            | "private_key"
+            | "execution_mode"
+            | "web_api_token"
+            | "alert_provider"
+            | "drawdown_high_watermark_usdc"
+            | "initial_paper_equity_usdc"
+    ) || k.starts_with("telegram_")
+        || k.starts_with("discord_")
+        || k.starts_with("hyperliquid_")
+        || k.starts_with("vault_")
+        || k.starts_with("risk_capital_cap_")
+        || k.starts_with("trading_run_mode")
+        || k.starts_with("live_exchange_")
+        || k.starts_with("web_")
+}
+
+fn values_semantically_equal(value_type: &str, current: &str, target: &str) -> bool {
+    let cur = current.trim();
+    let tgt = target.trim();
+    if cur == tgt {
+        return true;
+    }
+    match value_type.trim().to_ascii_lowercase().as_str() {
+        "float" => match (cur.parse::<f64>(), tgt.parse::<f64>()) {
+            (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => (a - b).abs() <= 1e-12,
+            _ => false,
+        },
+        "int" => match (cur.parse::<i64>(), tgt.parse::<i64>()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+        "bool" => {
+            let parse_b = |s: &str| match s.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            };
+            matches!((parse_b(cur), parse_b(tgt)), (Some(a), Some(b)) if a == b)
+        }
+        _ => cur.eq_ignore_ascii_case(tgt),
+    }
+}
+
+fn validate_sync_roadmap_flags(dry_run: bool, apply: bool) -> Result<bool> {
+    if dry_run && apply {
+        return Err(AegisError::Validation(
+            "Cannot combine --dry-run and --apply; choose one mode".to_string(),
+        ));
+    }
+    Ok(apply)
+}
+
+fn compute_sync_roadmap_diff(current: &ConfigMap, apply: bool) -> SyncRoadmapReport {
+    let seeds = default_v2_system_config_seeds();
+    let total_seed_keys = seeds.len();
+    let mut protected_keys_skipped = 0usize;
+    let mut unchanged_keys = 0usize;
+    let mut changes = Vec::new();
+
+    for (key, target_val, value_type, description) in seeds {
+        if is_sync_roadmap_protected_key(key) {
+            protected_keys_skipped += 1;
+            continue;
+        }
+        match current.get(key) {
+            Some(cur_val) if values_semantically_equal(value_type, cur_val, target_val) => {
+                unchanged_keys += 1;
+            }
+            Some(cur_val) => {
+                changes.push(SyncRoadmapDiffItem {
+                    key: key.to_string(),
+                    value_type: value_type.to_string(),
+                    current_value: Some(cur_val.trim().to_string()),
+                    target_value: target_val.to_string(),
+                    description: description.to_string(),
+                    action: "UPDATE",
+                });
+            }
+            None => {
+                changes.push(SyncRoadmapDiffItem {
+                    key: key.to_string(),
+                    value_type: value_type.to_string(),
+                    current_value: None,
+                    target_value: target_val.to_string(),
+                    description: description.to_string(),
+                    action: "ADD",
+                });
+            }
+        }
+    }
+
+    SyncRoadmapReport {
+        dry_run: !apply,
+        applied: apply,
+        total_seed_keys,
+        protected_keys_skipped,
+        unchanged_keys,
+        changes,
+        applied_count: 0,
+    }
+}
+
+fn execute_sync_roadmap_command(
+    db: &DatabaseManager,
+    dry_run: bool,
+    apply: bool,
+) -> Result<SyncRoadmapReport> {
+    let do_apply = validate_sync_roadmap_flags(dry_run, apply)?;
+    let current = db.load_config()?;
+    let mut report = compute_sync_roadmap_diff(&current, do_apply);
+    if do_apply {
+        for item in &report.changes {
+            if is_sync_roadmap_protected_key(&item.key) {
+                continue;
+            }
+            db.set_config_value(&item.key, &item.target_value, Some(&item.description))?;
+            report.applied_count += 1;
+        }
+    }
+    Ok(report)
+}
+
+fn print_sync_roadmap_report(report: &SyncRoadmapReport, json_mode: bool) -> anyhow::Result<()> {
+    if json_mode {
+        let diff_rows: Vec<serde_json::Value> = report
+            .changes
+            .iter()
+            .map(|c| {
+                json!({
+                    "action": c.action,
+                    "key": c.key,
+                    "value_type": c.value_type,
+                    "current_value": c.current_value,
+                    "target_value": c.target_value,
+                    "description": c.description,
+                })
+            })
+            .collect();
+        let out = json!({
+            "status": "ok",
+            "command": "config sync-roadmap",
+            "platform_version": PLATFORM_VERSION,
+            "dry_run": report.dry_run,
+            "applied": report.applied,
+            "total_seed_keys": report.total_seed_keys,
+            "protected_keys_skipped": report.protected_keys_skipped,
+            "unchanged_keys": report.unchanged_keys,
+            "changed_count": report.changes.len(),
+            "applied_count": report.applied_count,
+            "changes": diff_rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    let mode_label = if report.applied { "APPLIED" } else { "DRY-RUN" };
+    println!(
+        "AEGIS QUANT v{} // CONFIG SYNC-ROADMAP ({} | changes={} | unchanged={} | protected_skipped={})",
+        PLATFORM_VERSION,
+        mode_label,
+        report.changes.len(),
+        report.unchanged_keys,
+        report.protected_keys_skipped
+    );
+    if report.changes.is_empty() {
+        println!(
+            "All non-secret strategy keys already match v{PLATFORM_VERSION} roadmap defaults."
+        );
+        return Ok(());
+    }
+    println!(
+        "  {:<6} | {:<40} | {:<22} | {:<22}",
+        "Action", "Key", "Current", "Target"
+    );
+    for item in &report.changes {
+        let cur_disp = item.current_value.as_deref().unwrap_or("<missing>");
+        println!(
+            "  {:<6} | {:<40} | {:<22} | {:<22}",
+            item.action, item.key, cur_disp, item.target_value
+        );
+    }
+    if report.applied {
+        println!(
+            "Applied {} non-secret strategy key updates to MariaDB `system_config`.",
+            report.applied_count
+        );
+    } else {
+        println!(
+            "Dry-run only (0 keys written). Re-run with `aegis-quant config sync-roadmap --apply` to update."
+        );
+    }
+    Ok(())
+}
+
 struct BacktestRunOptions {
     days: usize,
     source: BacktestSource,
@@ -649,18 +942,47 @@ struct BacktestRunOptions {
     chop_short_exit_breadth: Option<f64>,
     regime_confirm_bars: Option<usize>,
     max_entry_72h_ext: Option<f64>,
+    cost_stress_suite: bool,
+    capacity_curve: bool,
+    compare_carry: bool,
+    beta_mode: Option<BacktestBetaMode>,
+    compare_beta_modes: bool,
+    trials: usize,
 }
 
 enum BacktestCommandOutcome {
     Single(Box<BacktestReport>),
     WalkForward(WalkForwardReport),
     SensitivityGrid(SensitivityGridReport),
+    CostStressSuite(Box<CostStressSuiteReport>),
+    CapacityCurve(Vec<CapacityCurvePoint>),
+    CarryComparison(Box<CarryComparisonReport>),
+    BetaModeComparison(Box<BetaModeComparisonReport>),
 }
 
 fn validate_backtest_run_options(opts: &BacktestRunOptions) -> Result<()> {
-    if opts.sensitivity_grid && opts.walk_forward_folds.is_some() {
+    if !(1..=1460).contains(&opts.days) {
+        return Err(AegisError::Validation(format!(
+            "Invalid --days '{}': must be within 1..=1460",
+            opts.days
+        )));
+    }
+    if !(1..=10_000).contains(&opts.trials) {
+        return Err(AegisError::Validation(format!(
+            "Invalid --trials '{}': must be within 1..=10000",
+            opts.trials
+        )));
+    }
+    let active_modes = (opts.sensitivity_grid as usize)
+        + (opts.walk_forward_folds.is_some() as usize)
+        + (opts.cost_stress_suite as usize)
+        + (opts.capacity_curve as usize)
+        + (opts.compare_carry as usize)
+        + (opts.compare_beta_modes as usize);
+    if active_modes > 1 {
         return Err(AegisError::Validation(
-            "Cannot combine --sensitivity-grid with --walk-forward-folds in one run".to_string(),
+            "Cannot combine multiple multi-run backtest modes (--sensitivity-grid, --walk-forward-folds, --cost-stress-suite, --capacity-curve, --compare-carry, --compare-beta-modes) in one run"
+                .to_string(),
         ));
     }
     if let (Some(start), Some(end)) = (opts.eval_start_ms, opts.eval_end_ms) {
@@ -846,6 +1168,11 @@ fn apply_backtest_config_overrides(cfg: &mut ConfigMap, opts: &BacktestRunOption
         }
         cfg.insert("max_entry_72h_extension_pct", format!("{v}"));
     }
+    cfg.insert("backtest_num_trials", opts.trials.to_string());
+    if let Some(mode) = opts.beta_mode {
+        cfg.insert("enable_beta_neutralization", "true");
+        cfg.insert("beta_neutralization_mode", mode.as_str());
+    }
     Ok(())
 }
 
@@ -963,6 +1290,26 @@ fn run_backtest_command_with_options(
             bt.run_sensitivity_grid(&dataset)?,
         ));
     }
+    if opts.cost_stress_suite {
+        return Ok(BacktestCommandOutcome::CostStressSuite(Box::new(
+            bt.run_cost_stress_suite(&dataset)?,
+        )));
+    }
+    if opts.capacity_curve {
+        return Ok(BacktestCommandOutcome::CapacityCurve(
+            bt.run_capacity_curve(&dataset, &[])?,
+        ));
+    }
+    if opts.compare_carry {
+        return Ok(BacktestCommandOutcome::CarryComparison(Box::new(
+            bt.run_carry_comparison(&dataset)?,
+        )));
+    }
+    if opts.compare_beta_modes {
+        return Ok(BacktestCommandOutcome::BetaModeComparison(Box::new(
+            bt.run_beta_mode_comparison(&dataset)?,
+        )));
+    }
     if let Some(folds) = opts.walk_forward_folds {
         return Ok(BacktestCommandOutcome::WalkForward(
             bt.run_walk_forward_folds(&dataset, folds, opts.train_days, opts.test_days)?,
@@ -989,9 +1336,14 @@ fn run_backtest_with_options(
 ) -> Result<BacktestReport> {
     match run_backtest_command_with_options(db_opt, opts)? {
         BacktestCommandOutcome::Single(rep) => Ok(*rep),
-        BacktestCommandOutcome::WalkForward(_) | BacktestCommandOutcome::SensitivityGrid(_) => Err(
-            AegisError::Validation("Expected single BacktestReport outcome".to_string()),
-        ),
+        BacktestCommandOutcome::WalkForward(_)
+        | BacktestCommandOutcome::SensitivityGrid(_)
+        | BacktestCommandOutcome::CostStressSuite(_)
+        | BacktestCommandOutcome::CapacityCurve(_)
+        | BacktestCommandOutcome::CarryComparison(_)
+        | BacktestCommandOutcome::BetaModeComparison(_) => Err(AegisError::Validation(
+            "Expected single BacktestReport outcome".to_string(),
+        )),
     }
 }
 
@@ -1036,6 +1388,12 @@ fn run_backtest_blocking(
             chop_short_exit_breadth: None,
             regime_confirm_bars: None,
             max_entry_72h_ext: None,
+            cost_stress_suite: false,
+            capacity_curve: false,
+            compare_carry: false,
+            beta_mode: None,
+            compare_beta_modes: false,
+            trials: 1,
         },
     )
 }
@@ -1271,7 +1629,7 @@ async fn wait_for_shutdown_signal() {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                tracing::info!("Received SIGINT/Ctrl-C; shutting down Aegis Quant v2.1 daemon...");
+                tracing::info!("Received SIGINT/Ctrl-C; shutting down Aegis Quant v2.2 daemon...");
             }
             _ = async {
                 if let Some(ref mut s) = sigterm {
@@ -1280,14 +1638,14 @@ async fn wait_for_shutdown_signal() {
                     std::future::pending::<()>().await;
                 }
             } => {
-                tracing::info!("Received SIGTERM; shutting down Aegis Quant v2.1 daemon...");
+                tracing::info!("Received SIGTERM; shutting down Aegis Quant v2.2 daemon...");
             }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("Received Ctrl-C; shutting down Aegis Quant v2.1 daemon...");
+        tracing::info!("Received Ctrl-C; shutting down Aegis Quant v2.2 daemon...");
     }
 }
 
@@ -1405,7 +1763,7 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         "INFO",
         "aegis-cli.daemon",
         &format!(
-            "Aegis Quant v2.1 daemon started (1s Priority / 3s Scanner | web=http://{}:{})",
+            "Aegis Quant v2.2 daemon started (1s Priority / 3s Scanner | web=http://{}:{})",
             bind_host, cli.port
         ),
         None,
@@ -1472,7 +1830,7 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         let _ = tel_end.log_sync(
             "INFO",
             "aegis-cli.daemon",
-            "Aegis Quant v2.1 daemon shut down cleanly",
+            "Aegis Quant v2.2 daemon shut down cleanly",
             None,
         );
         tel_end.shutdown_and_flush(Duration::from_secs(5));
@@ -1565,6 +1923,12 @@ async fn main() -> anyhow::Result<()> {
         chop_short_exit_breadth,
         regime_confirm_bars,
         max_entry_72h_ext,
+        cost_stress_suite,
+        capacity_curve,
+        compare_carry,
+        beta_mode,
+        compare_beta_modes,
+        trials,
     }) = cli.command.clone()
     {
         let anchor_clone = cli.db.clone();
@@ -1613,6 +1977,12 @@ async fn main() -> anyhow::Result<()> {
                         chop_short_exit_breadth,
                         regime_confirm_bars,
                         max_entry_72h_ext,
+                        cost_stress_suite,
+                        capacity_curve,
+                        compare_carry,
+                        beta_mode,
+                        compare_beta_modes,
+                        trials,
                     },
                 )?;
                 Ok(outcome)
@@ -1625,13 +1995,14 @@ async fn main() -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
                     println!(
-                        "AEGIS QUANT v{} // MULTI-SLEEVE WALK-FORWARD BACKTEST ({} days | tf={} | src={} | Tier={} {:.2}x)",
+                        "AEGIS QUANT v{} // MULTI-SLEEVE WALK-FORWARD BACKTEST ({} days | tf={} | src={} | Tier={} {:.2}x | Beta={})",
                         PLATFORM_VERSION,
                         report.days_evaluated,
                         report.timeframe,
                         source.as_str(),
                         report.risk_tier,
-                        report.leverage_multiplier
+                        report.leverage_multiplier,
+                        report.beta_neutralization_mode
                     );
                     println!(
                         "Equity  : ${:.2} -> ${:.2} USDC ({:+.2}%)",
@@ -1640,8 +2011,9 @@ async fn main() -> anyhow::Result<()> {
                         report.total_return_pct
                     );
                     println!(
-                        "Metrics : Sharpe {:.2} | Sortino {:.2} | MaxDD {:.2}% | WinRate {:.1}% | PF {:.2} | Trades {}",
+                        "Metrics : Sharpe {:.2} | DSR {:.3} | Sortino {:.2} | MaxDD {:.2}% | WinRate {:.1}% | PF {:.2} | Trades {}",
                         report.sharpe_ratio,
+                        report.deflated_sharpe_ratio,
                         report.sortino_ratio,
                         report.max_drawdown_pct,
                         report.win_rate_pct,
@@ -1658,20 +2030,38 @@ async fn main() -> anyhow::Result<()> {
                         report.short_pnl_usdc
                     );
                     println!(
-                        "Sleeves : S1 Carry ${:+.2} | S2 Trend ${:+.2} | S3 Event ${:+.2}",
+                        "Sleeves : S1 Carry-Mom ${:+.2} | S2 Trend ${:+.2} | S3 Event ${:+.2} | S4 Carry ${:+.2}",
                         report.s1_attribution_usdc,
                         report.s2_attribution_usdc,
-                        report.s3_attribution_usdc
+                        report.s3_attribution_usdc,
+                        report.s4_attribution_usdc
                     );
                     println!(
-                        "Costs   : Fees ${:.2} | Funding ${:+.2} | Stops {} | Stag {} | Assets {} | Bars {}",
+                        "Costs   : Fees ${:.2} | Funding ${:+.2} | AvgWalk {:.2}bps | PartialFills {} | Stops {} | Stag {} | Assets {} | Bars {}",
                         report.total_fees_usdc,
                         report.total_funding_usdc,
+                        report.avg_walk_cost_bps,
+                        report.partial_fill_count,
                         report.stop_out_count,
                         report.stagnation_stop_count,
                         report.assets_evaluated,
                         report.bars_evaluated
                     );
+                    if !report.sleeve_breakdown.is_empty() {
+                        println!("Sleeve Attribution:");
+                        for (label, s) in &report.sleeve_breakdown {
+                            println!(
+                                "  {:<4} trades={:<4} WR={:>5.1}% Gross=${:>+9.2} Fees=${:>7.2} Fund=${:>+8.2} Net=${:>+9.2}",
+                                label,
+                                s.trade_count,
+                                s.win_rate_pct,
+                                s.gross_pnl_usdc,
+                                s.fees_usdc,
+                                s.funding_usdc,
+                                s.net_pnl_usdc
+                            );
+                        }
+                    }
                     if !report.regime_breakdown.is_empty() {
                         println!("Regimes :");
                         for (label, attr) in &report.regime_breakdown {
@@ -1699,6 +2089,9 @@ async fn main() -> anyhow::Result<()> {
                                 summary.net_pnl_usdc
                             );
                         }
+                    }
+                    if let Some(ref warning) = report.survivorship_bias_warning {
+                        println!("Notice  : {warning}");
                     }
                 }
             }
@@ -1774,6 +2167,138 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            BacktestCommandOutcome::CostStressSuite(suite) => {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&suite)?);
+                } else {
+                    println!(
+                        "AEGIS QUANT v{} // COST-STRESS SUITE (1x / 2x / 3x | src={})",
+                        PLATFORM_VERSION,
+                        source.as_str()
+                    );
+                    println!(
+                        "  {:<6} | {:>8} | {:>6} | {:>6} | {:>7} | {:>5} | {:>5} | {:>6} | {:>8} | {:>8}",
+                        "Stress", "Ret(%)", "Sharpe", "DSR", "MaxDD%", "PF", "WR%", "Trades", "Fees$", "Walk(bp)"
+                    );
+                    for (label, rep) in [
+                        ("1.0x", &suite.base_1x),
+                        ("2.0x", &suite.stress_2x),
+                        ("3.0x", &suite.stress_3x),
+                    ] {
+                        println!(
+                            "  {:<6} | {:>+7.2}% | {:>6.2} | {:>6.3} | {:>6.2}% | {:>5.2} | {:>4.1}% | {:>6} | {:>8.2} | {:>8.2}",
+                            label,
+                            rep.total_return_pct,
+                            rep.sharpe_ratio,
+                            rep.deflated_sharpe_ratio,
+                            rep.max_drawdown_pct,
+                            rep.profit_factor,
+                            rep.win_rate_pct,
+                            rep.total_trades,
+                            rep.total_fees_usdc,
+                            rep.avg_walk_cost_bps
+                        );
+                    }
+                }
+            }
+            BacktestCommandOutcome::CapacityCurve(points) => {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&points)?);
+                } else {
+                    println!(
+                        "AEGIS QUANT v{} // CAPACITY CURVE ANALYSIS (src={})",
+                        PLATFORM_VERSION,
+                        source.as_str()
+                    );
+                    println!(
+                        "  {:>12} | {:>10} | {:>8} | {:>6} | {:>12} | {:>7}",
+                        "Equity($)", "DepthRatio", "Ret(%)", "Sharpe", "NetPnL($)", "MaxDD%"
+                    );
+                    for pt in &points {
+                        println!(
+                            "  {:>12.0} | {:>10.4} | {:>+7.2}% | {:>6.2} | {:>+12.2} | {:>6.2}%",
+                            pt.initial_equity_usdc,
+                            pt.avg_order_depth_ratio,
+                            pt.total_return_pct,
+                            pt.sharpe_ratio,
+                            pt.net_pnl_usdc,
+                            pt.max_drawdown_pct
+                        );
+                    }
+                }
+            }
+            BacktestCommandOutcome::CarryComparison(cmp) => {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cmp)?);
+                } else {
+                    println!(
+                        "AEGIS QUANT v{} // SLEEVE 4 CARRY ABLATION COMPARISON (src={})",
+                        PLATFORM_VERSION,
+                        source.as_str()
+                    );
+                    println!(
+                        "  {:<14} | {:>8} | {:>6} | {:>6} | {:>7} | {:>5} | {:>6} | {:>9}",
+                        "Mode", "Ret(%)", "Sharpe", "DSR", "MaxDD%", "PF", "Trades", "S4 PnL$"
+                    );
+                    for (label, rep) in [
+                        ("With Carry", &cmp.with_carry),
+                        ("Without Carry", &cmp.without_carry),
+                    ] {
+                        println!(
+                            "  {:<14} | {:>+7.2}% | {:>6.2} | {:>6.3} | {:>6.2}% | {:>5.2} | {:>6} | {:>+9.2}",
+                            label,
+                            rep.total_return_pct,
+                            rep.sharpe_ratio,
+                            rep.deflated_sharpe_ratio,
+                            rep.max_drawdown_pct,
+                            rep.profit_factor,
+                            rep.total_trades,
+                            rep.s4_attribution_usdc
+                        );
+                    }
+                    println!(
+                        "Carry Delta : Sharpe {:+.2} | Return {:+.2}% | MaxDD {:+.2}%",
+                        cmp.carry_delta_sharpe,
+                        cmp.carry_delta_return_pct,
+                        cmp.carry_delta_max_dd_pct
+                    );
+                }
+            }
+            BacktestCommandOutcome::BetaModeComparison(cmp) => {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cmp)?);
+                } else {
+                    println!(
+                        "AEGIS QUANT v{} // BETA NEUTRALIZATION MODE COMPARISON (src={})",
+                        PLATFORM_VERSION,
+                        source.as_str()
+                    );
+                    println!(
+                        "  {:<20} | {:>8} | {:>6} | {:>7} | {:>6} | {:>7} | {:>5} | {:>5} | {:>6} | {:>9} | {:>9}",
+                        "Beta Mode", "Ret(%)", "Sharpe", "Sortino", "DSR", "MaxDD%", "PF", "WR%", "Trades", "Long$", "Short$"
+                    );
+                    for (label, rep) in [
+                        ("subspace_projection", &cmp.subspace_projection),
+                        ("btc_hedge_leg", &cmp.btc_hedge_leg),
+                        ("beta_tilt", &cmp.beta_tilt),
+                    ] {
+                        println!(
+                            "  {:<20} | {:>+7.2}% | {:>6.2} | {:>7.2} | {:>6.3} | {:>6.2}% | {:>5.2} | {:>4.1}% | {:>6} | {:>+9.2} | {:>+9.2}",
+                            label,
+                            rep.total_return_pct,
+                            rep.sharpe_ratio,
+                            rep.sortino_ratio,
+                            rep.deflated_sharpe_ratio,
+                            rep.max_drawdown_pct,
+                            rep.profit_factor,
+                            rep.win_rate_pct,
+                            rep.total_trades,
+                            rep.long_pnl_usdc,
+                            rep.short_pnl_usdc
+                        );
+                    }
+                }
+            }
         }
         return Ok(());
     }
@@ -1786,6 +2311,18 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command.clone().unwrap_or(Commands::Run) {
         Commands::Db { .. } | Commands::Backtest { .. } => Ok(()),
+
+        Commands::Config { action } => match action {
+            ConfigCommand::SyncRoadmap { dry_run, apply } => {
+                validate_sync_roadmap_flags(dry_run, apply)?;
+                let db_clone = db.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    execute_sync_roadmap_command(&db_clone, dry_run, apply)
+                })
+                .await??;
+                print_sync_roadmap_report(&report, cli.json)
+            }
+        },
 
         Commands::Cutover { close_legacy } => {
             let db_clone = db.clone();
@@ -1994,6 +2531,12 @@ mod tests {
                 chop_short_exit_breadth: None,
                 regime_confirm_bars: None,
                 max_entry_72h_ext: None,
+                cost_stress_suite: false,
+                capacity_curve: false,
+                compare_carry: false,
+                beta_mode: None,
+                compare_beta_modes: false,
+                trials: 1,
             })
         ));
 
@@ -2104,6 +2647,12 @@ mod tests {
                 chop_short_exit_breadth: _,
                 regime_confirm_bars: _,
                 max_entry_72h_ext: _,
+                cost_stress_suite: _,
+                capacity_curve: _,
+                compare_carry: _,
+                beta_mode: _,
+                compare_beta_modes: _,
+                trials: _,
             }) => {
                 assert_eq!(days, 7);
                 assert_eq!(source, BacktestSource::Mainnet);
@@ -2202,6 +2751,12 @@ mod tests {
             chop_short_exit_breadth: None,
             regime_confirm_bars: None,
             max_entry_72h_ext: None,
+            cost_stress_suite: false,
+            capacity_curve: false,
+            compare_carry: false,
+            beta_mode: None,
+            compare_beta_modes: false,
+            trials: 1,
         };
 
         let mut cfg = ConfigMap::from_defaults();
@@ -2831,5 +3386,367 @@ mod tests {
             "super-secret-token-xyz"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_v22_cli_backtest_flags_and_config_sync_roadmap_parsing() {
+        // 1. config sync-roadmap defaults to dry-run (neither flag set), parses --dry-run and --apply
+        let cli_default = Cli::try_parse_from(["aegis-quant", "config", "sync-roadmap"]).unwrap();
+        assert!(matches!(
+            cli_default.command,
+            Some(Commands::Config {
+                action: ConfigCommand::SyncRoadmap {
+                    dry_run: false,
+                    apply: false,
+                }
+            })
+        ));
+        assert!(!validate_sync_roadmap_flags(false, false).unwrap());
+        assert!(!validate_sync_roadmap_flags(true, false).unwrap());
+        assert!(validate_sync_roadmap_flags(false, true).unwrap());
+        assert!(matches!(
+            validate_sync_roadmap_flags(true, true),
+            Err(AegisError::Validation(_))
+        ));
+
+        let cli_apply =
+            Cli::try_parse_from(["aegis-quant", "config", "sync-roadmap", "--apply"]).unwrap();
+        assert!(matches!(
+            cli_apply.command,
+            Some(Commands::Config {
+                action: ConfigCommand::SyncRoadmap {
+                    dry_run: false,
+                    apply: true,
+                }
+            })
+        ));
+
+        // 2. Backtest v2.2 flags: --days 1460, --trials, --beta-mode, and 4 suite modes
+        let cli_1460 = Cli::try_parse_from([
+            "aegis-quant",
+            "backtest",
+            "--days",
+            "1460",
+            "--trials",
+            "25",
+            "--beta-mode",
+            "btc_hedge_leg",
+            "--cost-stress-suite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_1460.command,
+            Some(Commands::Backtest {
+                days: 1460,
+                trials: 25,
+                beta_mode: Some(BacktestBetaMode::BtcHedgeLeg),
+                cost_stress_suite: true,
+                capacity_curve: false,
+                compare_carry: false,
+                compare_beta_modes: false,
+                ..
+            })
+        ));
+
+        for (flag, mode_name) in [
+            ("subspace_projection", BacktestBetaMode::SubspaceProjection),
+            ("btc_hedge_leg", BacktestBetaMode::BtcHedgeLeg),
+            ("beta_tilt", BacktestBetaMode::BetaTilt),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["aegis-quant", "backtest", "--beta-mode", flag]).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Commands::Backtest { beta_mode: Some(m), .. }) if m == mode_name
+            ));
+        }
+        assert!(
+            Cli::try_parse_from(["aegis-quant", "backtest", "--beta-mode", "unknown_mode"])
+                .is_err()
+        );
+
+        let cli_cap = Cli::try_parse_from(["aegis-quant", "backtest", "--capacity-curve"]).unwrap();
+        assert!(matches!(
+            cli_cap.command,
+            Some(Commands::Backtest {
+                capacity_curve: true,
+                ..
+            })
+        ));
+        let cli_carry =
+            Cli::try_parse_from(["aegis-quant", "backtest", "--compare-carry"]).unwrap();
+        assert!(matches!(
+            cli_carry.command,
+            Some(Commands::Backtest {
+                compare_carry: true,
+                ..
+            })
+        ));
+        let cli_beta_cmp =
+            Cli::try_parse_from(["aegis-quant", "backtest", "--compare-beta-modes"]).unwrap();
+        assert!(matches!(
+            cli_beta_cmp.command,
+            Some(Commands::Backtest {
+                compare_beta_modes: true,
+                ..
+            })
+        ));
+
+        // 3. Validation bounds (--days 1..=1460, --trials 1..=10000, mutual exclusivity)
+        let base = || BacktestRunOptions {
+            days: 10,
+            source: BacktestSource::Synthetic,
+            timeframe: BacktestTimeframe::H4,
+            max_assets: 30,
+            warmup_bars: 20,
+            risk_tier: None,
+            equity: None,
+            profit_gate: None,
+            max_open_positions: None,
+            min_entry_interval_sec: None,
+            stagnation_hours: None,
+            risk_per_trade_pct: None,
+            save_dataset: None,
+            load_dataset: None,
+            eval_start_ms: None,
+            eval_end_ms: None,
+            walk_forward_folds: None,
+            train_days: 14,
+            test_days: 7,
+            sensitivity_grid: false,
+            regime_budget_mult: None,
+            exit_confirm_bars: None,
+            suppress_flips: None,
+            net_exposure_cap: None,
+            maker_first_entries: None,
+            funding_timing: None,
+            max_entries_per_bar: None,
+            chop_exit_counter_breadth: None,
+            chop_short_exit_breadth: None,
+            regime_confirm_bars: None,
+            max_entry_72h_ext: None,
+            cost_stress_suite: false,
+            capacity_curve: false,
+            compare_carry: false,
+            beta_mode: None,
+            compare_beta_modes: false,
+            trials: 1,
+        };
+
+        let mut cfg_ok = ConfigMap::from_defaults();
+        let ok_1460 = BacktestRunOptions {
+            days: 1460,
+            trials: 50,
+            beta_mode: Some(BacktestBetaMode::BetaTilt),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_ok, &ok_1460).unwrap();
+        assert_eq!(cfg_ok.get_usize("backtest_num_trials", 0), 50);
+        assert_eq!(cfg_ok.get_str("beta_neutralization_mode", ""), "beta_tilt");
+        assert!(cfg_ok.get_bool("enable_beta_neutralization", false));
+
+        for bad in [
+            BacktestRunOptions { days: 0, ..base() },
+            BacktestRunOptions {
+                days: 1461,
+                ..base()
+            },
+            BacktestRunOptions {
+                trials: 0,
+                ..base()
+            },
+            BacktestRunOptions {
+                trials: 10_001,
+                ..base()
+            },
+            BacktestRunOptions {
+                cost_stress_suite: true,
+                compare_carry: true,
+                ..base()
+            },
+            BacktestRunOptions {
+                capacity_curve: true,
+                compare_beta_modes: true,
+                ..base()
+            },
+        ] {
+            let mut c = ConfigMap::from_defaults();
+            assert!(matches!(
+                apply_backtest_config_overrides(&mut c, &bad),
+                Err(AegisError::Validation(_))
+            ));
+        }
+
+        // 4. End-to-end non-DB execution of all 4 new CLI backtest modes
+        let stress_out = run_backtest_command_with_options(
+            None,
+            BacktestRunOptions {
+                cost_stress_suite: true,
+                ..base()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            stress_out,
+            BacktestCommandOutcome::CostStressSuite(_)
+        ));
+
+        let cap_out = run_backtest_command_with_options(
+            None,
+            BacktestRunOptions {
+                capacity_curve: true,
+                ..base()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            cap_out,
+            BacktestCommandOutcome::CapacityCurve(ref pts) if pts.len() == 5
+        ));
+
+        let carry_out = run_backtest_command_with_options(
+            None,
+            BacktestRunOptions {
+                compare_carry: true,
+                ..base()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            carry_out,
+            BacktestCommandOutcome::CarryComparison(_)
+        ));
+
+        let beta_out = run_backtest_command_with_options(
+            None,
+            BacktestRunOptions {
+                compare_beta_modes: true,
+                ..base()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            beta_out,
+            BacktestCommandOutcome::BetaModeComparison(_)
+        ));
+    }
+
+    #[test]
+    fn test_v22_config_sync_roadmap_key_filter_safety_and_diff() {
+        // Every protected key class MUST be strictly skipped even when customized
+        let protected_keys = [
+            "wallet_address",
+            "private_key",
+            "telegram_bot_token",
+            "telegram_chat_id",
+            "telegram_api_base_url",
+            "discord_webhook_url",
+            "execution_mode",
+            "hyperliquid_testnet",
+            "hyperliquid_mainnet_url",
+            "hyperliquid_testnet_url",
+            "hyperliquid_allowed_hosts",
+            "hyperliquid_vault_address",
+            "vault_role",
+            "vault_target_allocation_pct",
+            "vault_profit_sweep_threshold_usdc",
+            "vault_notes",
+            "risk_capital_cap_usdc",
+            "risk_capital_cap_updated_at_ms",
+            "trading_run_mode",
+            "trading_run_mode_reason",
+            "trading_run_mode_updated_at_ms",
+            "web_api_token",
+            "web_bind_host",
+            "web_server_port",
+            "live_exchange_equity_usdc",
+            "live_exchange_margin_used_usdc",
+            "live_exchange_maintenance_margin_usdc",
+            "live_exchange_spot_usdc",
+            "drawdown_high_watermark_usdc",
+            "enforce_master_key",
+            "platform_version",
+        ];
+        for k in protected_keys {
+            assert!(
+                is_sync_roadmap_protected_key(k),
+                "Key '{k}' MUST be protected from config sync-roadmap overwrites"
+            );
+        }
+
+        // Simulate a customized v2.1 DB config with real credentials, live state, and drifted strategy keys
+        let mut db_cfg = ConfigMap::from_defaults();
+        db_cfg.insert(
+            "wallet_address",
+            "0x1111111111111111111111111111111111111111",
+        );
+        db_cfg.insert("private_key", "super_secret_pk");
+        db_cfg.insert("telegram_bot_token", "123456:ABC-DEF");
+        db_cfg.insert("telegram_chat_id", "-100999888777");
+        db_cfg.insert(
+            "discord_webhook_url",
+            "https://discord.com/api/webhooks/1/2",
+        );
+        db_cfg.insert("execution_mode", "LIVE");
+        db_cfg.insert("hyperliquid_testnet", "false");
+        db_cfg.insert("vault_role", "operator");
+        db_cfg.insert("risk_capital_cap_usdc", "2500.0");
+        db_cfg.insert("trading_run_mode", "PAUSED");
+        db_cfg.insert("web_api_token", "prod_bearer_token");
+        db_cfg.insert("live_exchange_equity_usdc", "14321.50");
+        db_cfg.insert("live_exchange_maintenance_margin_usdc", "850.25");
+        db_cfg.insert("drawdown_high_watermark_usdc", "15000.0");
+
+        // Drift 4 strategy keys + remove 1 new v2.2 strategy key + use equivalent float format on 1 key
+        db_cfg.insert("s1_carry_mom_budget", "0.50");
+        db_cfg.insert("s4_carry_budget", "0.05");
+        db_cfg.insert("carry_min_spread_bps", "5.0");
+        db_cfg.insert("beta_neutralization_mode", "beta_tilt");
+        db_cfg.insert("s2_trend_breakout_budget", "0.3500"); // semantically equal to "0.35"
+        db_cfg.0.remove("partial_tp_1r_enabled");
+
+        let dry = compute_sync_roadmap_diff(&db_cfg, false);
+        assert!(dry.dry_run && !dry.applied);
+        assert_eq!(dry.applied_count, 0);
+        assert!(dry.protected_keys_skipped >= 20);
+
+        // None of the protected keys may ever appear in changes!
+        for change in &dry.changes {
+            assert!(
+                !is_sync_roadmap_protected_key(&change.key),
+                "Protected key '{}' leaked into sync-roadmap diff!",
+                change.key
+            );
+        }
+
+        // Exactly the 4 drifted keys (UPDATE) + 1 missing key (ADD) should appear; "0.3500" must NOT diff!
+        let by_key: BTreeMap<&str, &SyncRoadmapDiffItem> =
+            dry.changes.iter().map(|c| (c.key.as_str(), c)).collect();
+        assert_eq!(by_key.len(), 5, "Unexpected diff keys: {:?}", by_key.keys());
+        assert_eq!(by_key["s1_carry_mom_budget"].action, "UPDATE");
+        assert_eq!(by_key["s1_carry_mom_budget"].target_value, "0.40");
+        assert_eq!(by_key["s4_carry_budget"].target_value, "0.15");
+        assert_eq!(by_key["carry_min_spread_bps"].target_value, "0.75");
+        assert_eq!(
+            by_key["beta_neutralization_mode"].target_value,
+            "subspace_projection"
+        );
+        assert_eq!(by_key["partial_tp_1r_enabled"].action, "ADD");
+        assert_eq!(by_key["partial_tp_1r_enabled"].target_value, "true");
+        assert!(!by_key.contains_key("s2_trend_breakout_budget"));
+
+        // Verify Appendix A defaults stay intact in roadmap sync targets
+        db_cfg.insert("risk_tier", "standard");
+        db_cfg.insert("take_profit_atr_mult", "2.0");
+        db_cfg.insert("breakeven_trigger_r", "0.75");
+        let app_a = compute_sync_roadmap_diff(&db_cfg, false);
+        let app_map: BTreeMap<&str, &str> = app_a
+            .changes
+            .iter()
+            .map(|c| (c.key.as_str(), c.target_value.as_str()))
+            .collect();
+        assert_eq!(app_map["risk_tier"], "extreme");
+        assert_eq!(app_map["take_profit_atr_mult"], "2.8");
+        assert_eq!(app_map["breakeven_trigger_r"], "0.40");
     }
 }
