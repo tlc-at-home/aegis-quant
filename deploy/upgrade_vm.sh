@@ -39,6 +39,7 @@ done
 REF="${REF:-v2.2}"
 
 AEGIS_ROOT="${AEGIS_ROOT:-/home/fedora/aegis}"
+export CARGO_TARGET_DIR="${AEGIS_ROOT}/target"
 DATA_DIR="${AEGIS_ROOT}/data"
 BIN_DIR="${AEGIS_ROOT}/bin"
 ENV_FILE="${AEGIS_ENV_FILE:-/etc/aegis-quant.env}"
@@ -72,8 +73,13 @@ git -C "${AEGIS_ROOT}" fetch --all --prune
 git -C "${AEGIS_ROOT}" checkout "${REF}"
 git -C "${AEGIS_ROOT}" pull --ff-only
 
-echo "[2/6] Running workspace library unit tests"
-"${CARGO}" test --workspace --lib --manifest-path "${AEGIS_ROOT}/Cargo.toml"
+if [[ -n "${AEGIS_TEST_DB_URL:-}" ]]; then
+  echo "[2/6] Running full workspace library unit tests (AEGIS_TEST_DB_URL set)"
+  "${CARGO}" test --workspace --lib --manifest-path "${AEGIS_ROOT}/Cargo.toml"
+else
+  echo "[2/6] Running non-DB workspace library unit tests (set AEGIS_TEST_DB_URL to run DB-backed tests)"
+  "${CARGO}" test -p aegis-core -p aegis-db -p aegis-signals -p aegis-risk -p aegis-backtest -p aegis-web --lib --manifest-path "${AEGIS_ROOT}/Cargo.toml"
+fi
 
 echo "[3/6] Building release binary"
 "${CARGO}" build --release --workspace --manifest-path "${AEGIS_ROOT}/Cargo.toml"
