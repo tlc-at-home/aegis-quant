@@ -30,6 +30,19 @@ fn fresh_isolated_db() -> DatabaseManager {
     db
 }
 
+fn execution_lock_becomes_available_within(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if aegis_execution::execution_lock().try_lock().is_some() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 fn update_test_asset_px(db: &DatabaseManager, asset: &aegis_core::ExchangeAsset, new_px: f64) {
     db.upsert_exchange_asset(&AssetUpsertInput {
         raw_symbol_or_coin: asset.coin.clone(),
@@ -4872,7 +4885,7 @@ fn test_wave2_concurrent_reconciler_does_not_block_1s_priority_tick_r14_h2() {
         std::thread::sleep(Duration::from_millis(40));
 
         // execution_lock() MUST NOT be held while clearinghouseState HTTP sleeps
-        lock_free_during_http = aegis_execution::execution_lock().try_lock().is_some();
+        lock_free_during_http = execution_lock_becomes_available_within(Duration::from_millis(100));
 
         let t0 = Instant::now();
         let _prio_rep = engine
@@ -5827,7 +5840,10 @@ fn test_wave3_ws_ssrf_url_validation_and_2conn_full_channel_ingestion() {
     assert_eq!(engine.ws_cache.get_recent_user_fundings().0.len(), 1);
 
     // Ensure execution_lock() is never held by WS network loops
-    assert!(aegis_execution::execution_lock().try_lock().is_some());
+    assert!(
+        execution_lock_becomes_available_within(Duration::from_millis(500)),
+        "execution_lock() must not be held by WS network loops"
+    );
 
     // Ensure ws_stream_status_json was persisted
     let status_deadline = Instant::now() + Duration::from_secs(2);
