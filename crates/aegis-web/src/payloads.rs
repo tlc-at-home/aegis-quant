@@ -5,14 +5,15 @@ use aegis_core::{
     compute_equity_basis_summary, is_sensitive_config_key, mask_identifier, now_iso8601_utc,
     now_ms, partition_cap_epoch_holdings, round_dp, sanitize_telemetry_message,
     synthesize_fallback_snapshot, validate_core_config_key_value, AegisError, ClosedPositionView,
-    ConfigMap, CooldownAssetView, DrawdownBreakerStatus, EquityBasisSummary, ExchangeAsset,
-    HeldAssetView, OrderAuditRecord, OrderedAssetView, PnlSummary, PortfolioSnapshot,
-    PriorityMonitorHealth, PriorityWatchView, Result, RiskTier, SleeveS1AssetView,
-    SleeveS2AssetView, SleeveS3AssetView, SleeveS4AssetView, SystemConfigRow, TelemetryLogRecord,
-    TradingRunMode, VaultInfoPayload, VaultPositionInfo, IMMUTABLE_SECURITY_CONFIG_KEYS,
-    PLATFORM_VERSION,
+    ConfigMap, CooldownAssetView, DrawdownBreakerStatus as CoreDrawdownBreakerStatus,
+    EquityBasisSummary, ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderedAssetView,
+    PnlSummary, PortfolioSnapshot, PriorityMonitorHealth, PriorityWatchView, Result, RiskTier,
+    SleeveS1AssetView, SleeveS2AssetView, SleeveS3AssetView, SleeveS4AssetView, SystemConfigRow,
+    TelemetryLogRecord, TradingRunMode, VaultInfoPayload, VaultPositionInfo,
+    IMMUTABLE_SECURITY_CONFIG_KEYS, PLATFORM_VERSION,
 };
 use aegis_db::DatabaseManager;
+use aegis_risk::{evaluate_graduated_drawdown, DrawdownTier};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -40,8 +41,203 @@ pub const CRITICAL_DASHBOARD_SECTIONS: &[&str] = &[
     "v_assets_ordered",
 ];
 
+/// Additional v2.2 internal telemetry keys marked read-only in the Web UI (matching
+/// `live_exchange_margin_used_usdc`) while remaining validatable by `validate_config_key_value`.
+pub const UI_READONLY_TELEMETRY_CONFIG_KEYS: &[&str] = &[
+    "live_exchange_maintenance_margin_usdc",
+    "drawdown_high_watermark_usdc",
+];
+
 fn default_true() -> bool {
     true
+}
+
+fn default_drawdown_tier() -> String {
+    DrawdownTier::Normal.as_str().to_string()
+}
+
+fn default_gross_multiplier() -> f64 {
+    DrawdownTier::Normal.gross_multiplier()
+}
+
+fn default_beta_neutralization_mode() -> String {
+    "subspace_projection".to_string()
+}
+
+/// 24-hour peak-to-trough portfolio drawdown, minimum-equity ruin circuit-breaker,
+/// and v2.2 graduated drawdown tier telemetry (`aegis-web::payloads`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrawdownBreakerStatus {
+    #[serde(default)]
+    pub tripped: bool,
+    #[serde(default)]
+    pub drawdown_pct: f64,
+    #[serde(default)]
+    pub max_daily_drawdown_pct: f64,
+    #[serde(default)]
+    pub peak_24h_equity_usdc: f64,
+    #[serde(default)]
+    pub latest_equity_usdc: f64,
+    #[serde(default)]
+    pub window_start_ms: i64,
+    #[serde(default)]
+    pub basis: String,
+    #[serde(default)]
+    pub ruin_halt_tripped: bool,
+    #[serde(default)]
+    pub min_equity_halt_usdc: f64,
+    #[serde(default = "default_drawdown_tier")]
+    pub drawdown_tier: String,
+    #[serde(default = "default_gross_multiplier")]
+    pub gross_multiplier: f64,
+    #[serde(default)]
+    pub high_watermark_usdc: f64,
+}
+
+impl Default for DrawdownBreakerStatus {
+    fn default() -> Self {
+        Self {
+            tripped: false,
+            drawdown_pct: 0.0,
+            max_daily_drawdown_pct: 0.0,
+            peak_24h_equity_usdc: 0.0,
+            latest_equity_usdc: 0.0,
+            window_start_ms: 0,
+            basis: String::new(),
+            ruin_halt_tripped: false,
+            min_equity_halt_usdc: 0.0,
+            drawdown_tier: default_drawdown_tier(),
+            gross_multiplier: default_gross_multiplier(),
+            high_watermark_usdc: 0.0,
+        }
+    }
+}
+
+impl From<CoreDrawdownBreakerStatus> for DrawdownBreakerStatus {
+    fn from(core: CoreDrawdownBreakerStatus) -> Self {
+        Self {
+            tripped: core.tripped,
+            drawdown_pct: core.drawdown_pct,
+            max_daily_drawdown_pct: core.max_daily_drawdown_pct,
+            peak_24h_equity_usdc: core.peak_24h_equity_usdc,
+            latest_equity_usdc: core.latest_equity_usdc,
+            window_start_ms: core.window_start_ms,
+            basis: core.basis,
+            ruin_halt_tripped: core.ruin_halt_tripped,
+            min_equity_halt_usdc: core.min_equity_halt_usdc,
+            drawdown_tier: default_drawdown_tier(),
+            gross_multiplier: default_gross_multiplier(),
+            high_watermark_usdc: 0.0,
+        }
+    }
+}
+
+/// Enriches a 24h [`aegis_core::DrawdownBreakerStatus`] with v2.2 graduated drawdown tier
+/// telemetry (`drawdown_tier`, `gross_multiplier`, `high_watermark_usdc`) via
+/// [`aegis_risk::evaluate_graduated_drawdown`].
+pub fn build_graduated_drawdown_breaker_status(
+    core: CoreDrawdownBreakerStatus,
+    cfg: &ConfigMap,
+    uncapped_equity_usdc: f64,
+) -> DrawdownBreakerStatus {
+    let tier1_pct = cfg.get_f64("drawdown_tier1_pct", 0.05).clamp(0.01, 0.50);
+    let tier2_pct = cfg.get_f64("drawdown_tier2_pct", 0.10).clamp(0.02, 0.75);
+    let tier3_pct = cfg
+        .get_f64("max_daily_drawdown_pct", 0.15)
+        .clamp(0.01, 0.95);
+
+    let effective_eq = if uncapped_equity_usdc.is_finite() && uncapped_equity_usdc > 0.0 {
+        uncapped_equity_usdc
+    } else if core.latest_equity_usdc.is_finite() && core.latest_equity_usdc > 0.0 {
+        core.latest_equity_usdc
+    } else {
+        0.0
+    };
+
+    let persisted_wm = {
+        let raw = cfg.get_f64("drawdown_high_watermark_usdc", 0.0);
+        if raw.is_finite() && raw > 0.0 {
+            raw
+        } else {
+            0.0
+        }
+    };
+    let peak_24h = if core.peak_24h_equity_usdc.is_finite() && core.peak_24h_equity_usdc > 0.0 {
+        core.peak_24h_equity_usdc
+    } else {
+        0.0
+    };
+    let seed_wm = persisted_wm.max(peak_24h);
+
+    let (tier, effective_wm) = evaluate_graduated_drawdown(
+        effective_eq,
+        seed_wm,
+        DrawdownTier::Normal,
+        tier1_pct,
+        tier2_pct,
+        tier3_pct,
+    );
+
+    let mut status = DrawdownBreakerStatus::from(core);
+    status.drawdown_tier = tier.as_str().to_string();
+    status.gross_multiplier = tier.gross_multiplier();
+    status.high_watermark_usdc = if effective_wm.is_finite() && effective_wm > 0.0 {
+        round_dp(effective_wm, 2)
+    } else {
+        0.0
+    };
+    status
+}
+
+/// Computes `(maintenance_margin_usdc, maintenance_margin_buffer_x)` from `system_config`
+/// (`live_exchange_maintenance_margin_usdc`) and uncapped equity.
+pub fn compute_maintenance_margin_telemetry(
+    cfg: &ConfigMap,
+    uncapped_equity_usdc: f64,
+) -> (f64, f64) {
+    let raw_mm = cfg.get_f64("live_exchange_maintenance_margin_usdc", 0.0);
+    let maintenance_margin_usdc = if raw_mm.is_finite() && raw_mm > 0.0 {
+        round_dp(raw_mm, 2)
+    } else {
+        0.0
+    };
+    let maintenance_margin_buffer_x = if maintenance_margin_usdc > 0.0
+        && uncapped_equity_usdc.is_finite()
+        && uncapped_equity_usdc > 0.0
+    {
+        round_dp(uncapped_equity_usdc / maintenance_margin_usdc, 4)
+    } else {
+        0.0
+    };
+    (maintenance_margin_usdc, maintenance_margin_buffer_x)
+}
+
+/// Resolves the canonical `beta_neutralization_mode` string from `system_config`.
+pub fn resolve_beta_neutralization_mode(cfg: &ConfigMap) -> String {
+    match cfg
+        .get_str("beta_neutralization_mode", "subspace_projection")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "btc_hedge_leg" => "btc_hedge_leg".to_string(),
+        "beta_tilt" => "beta_tilt".to_string(),
+        _ => "subspace_projection".to_string(),
+    }
+}
+
+/// Builds the deduplicated list of config keys advertised as read-only / immutable to the Web UI.
+pub fn build_immutable_config_keys() -> Vec<String> {
+    let mut keys: Vec<String> = IMMUTABLE_SECURITY_CONFIG_KEYS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for extra in UI_READONLY_TELEMETRY_CONFIG_KEYS {
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(extra)) {
+            keys.push((*extra).to_string());
+        }
+    }
+    keys
 }
 
 /// Returns the monotonic server boot identifier for frontend restart detection (`R14-M24`).
@@ -137,6 +333,12 @@ pub struct DashboardPayload {
     pub equity_basis: EquityBasisSummary,
     #[serde(default)]
     pub drawdown_breaker: DrawdownBreakerStatus,
+    #[serde(default)]
+    pub maintenance_margin_usdc: f64,
+    #[serde(default)]
+    pub maintenance_margin_buffer_x: f64,
+    #[serde(default = "default_beta_neutralization_mode")]
+    pub beta_neutralization_mode: String,
     #[serde(default)]
     pub attached_tpsl_order_count: usize,
     #[serde(default)]
@@ -727,13 +929,37 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         &mut degraded_sections,
         &mut degraded_errors,
     );
-    let drawdown_breaker = compute_drawdown_breaker_status(
+    let core_drawdown_breaker = compute_drawdown_breaker_status(
         dd_peak_latest,
         max_dd_frac,
         min_halt,
         dd_basis,
         dd_window_start,
     );
+    let uncapped_equity_usdc = if is_live_or_testnet {
+        if let Some(live_eq) = cfg.synced_live_equity_usdc() {
+            live_eq
+        } else if snapshot.uncapped_equity_usdc.is_finite() && snapshot.uncapped_equity_usdc > 0.0 {
+            snapshot.uncapped_equity_usdc
+        } else if core_drawdown_breaker.latest_equity_usdc.is_finite()
+            && core_drawdown_breaker.latest_equity_usdc > 0.0
+        {
+            core_drawdown_breaker.latest_equity_usdc
+        } else {
+            equity_basis.perp_wallet_equity_usdc.max(0.0)
+        }
+    } else if equity_basis.perp_wallet_equity_usdc.is_finite()
+        && equity_basis.perp_wallet_equity_usdc > 0.0
+    {
+        equity_basis.perp_wallet_equity_usdc
+    } else {
+        core_drawdown_breaker.latest_equity_usdc.max(0.0)
+    };
+    let drawdown_breaker =
+        build_graduated_drawdown_breaker_status(core_drawdown_breaker, &cfg, uncapped_equity_usdc);
+    let (maintenance_margin_usdc, maintenance_margin_buffer_x) =
+        compute_maintenance_margin_telemetry(&cfg, uncapped_equity_usdc);
+    let beta_neutralization_mode = resolve_beta_neutralization_mode(&cfg);
 
     let attached_tpsl_order_count: usize = v_assets_held
         .iter()
@@ -793,10 +1019,7 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         }
     }
 
-    let immutable_config_keys: Vec<String> = IMMUTABLE_SECURITY_CONFIG_KEYS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let immutable_config_keys = build_immutable_config_keys();
     let degraded = !degraded_sections.is_empty();
     let loop_cadence = if run_mode.suspends_background_loops() {
         "STANDBY (Loops Paused)".to_string()
@@ -825,6 +1048,9 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         vault_info,
         equity_basis,
         drawdown_breaker,
+        maintenance_margin_usdc,
+        maintenance_margin_buffer_x,
+        beta_neutralization_mode,
         attached_tpsl_order_count,
         exchange_open_orders_count,
         snapshot,
@@ -1281,5 +1507,305 @@ mod tests {
         assert!(validate_config_key_value("scale_in_reduce_cooldown_sec", "90000").is_err());
         assert!(validate_config_key_value("reduce_min_net_edge_bps", "8.0").is_ok());
         assert!(validate_config_key_value("reduce_min_net_edge_bps", "600.0").is_err());
+    }
+
+    #[test]
+    fn test_validate_all_38_v22_config_keys() {
+        let mut tested: HashSet<&'static str> = HashSet::new();
+
+        // Updated v2.2 carry keys
+        assert!(validate_config_key_value("carry_min_spread_bps", "0.75").is_ok());
+        assert!(validate_config_key_value("carry_min_spread_bps", "0.1").is_ok());
+        assert!(validate_config_key_value("carry_min_spread_bps", "200.0").is_ok());
+        assert!(validate_config_key_value("carry_min_spread_bps", "0.09").is_err());
+        assert!(validate_config_key_value("carry_max_pairs", "3").is_ok());
+        assert!(validate_config_key_value("carry_max_pairs", "0").is_err());
+
+        // 26 numeric v2.2 keys
+        for (key, default_val, bad_low, bad_high) in [
+            ("carry_min_hold_edge_mult", "2.0", "0.49", "10.01"),
+            ("carry_spread_compress_exit_ratio", "0.50", "0.09", "0.96"),
+            ("carry_flip_exit_hours", "2.0", "0.49", "24.01"),
+            ("carry_sl_pct", "0.018", "0.0049", "0.101"),
+            ("carry_unhedged_max_hold_hours", "2.0", "-0.1", "72.1"),
+            ("expected_directional_hold_hours", "8.0", "0.9", "168.1"),
+            ("funding_exit_defer_window_sec", "900", "-1", "3601"),
+            ("s1_momentum_weight", "0.55", "-0.01", "1.01"),
+            ("s1_carry_weight", "0.45", "-0.01", "1.01"),
+            ("max_portfolio_sigma_pct", "0.10", "0.019", "0.501"),
+            ("partial_tp_1r_trigger_r", "1.0", "0.49", "3.01"),
+            ("partial_tp_1r_fraction", "0.45", "0.09", "0.76"),
+            ("dynamic_sleeve_lookback_days", "90", "13", "366"),
+            ("dynamic_sleeve_shrinkage", "0.50", "-0.01", "1.01"),
+            ("drawdown_tier1_pct", "0.05", "0.009", "0.501"),
+            ("drawdown_tier2_pct", "0.10", "0.019", "0.751"),
+            ("drawdown_high_watermark_usdc", "0.0", "-1.0", "1.1e12"),
+            (
+                "live_exchange_maintenance_margin_usdc",
+                "0.0",
+                "-1.0",
+                "1.1e12",
+            ),
+            ("min_maintenance_margin_buffer_mult", "3.0", "1.49", "10.01"),
+            ("twap_min_notional_usdc", "50000.0", "99.9", "1.1e9"),
+            ("twap_min_depth_fraction", "0.05", "0.0049", "1.01"),
+            ("twap_duration_minutes", "15", "4", "10081"),
+            ("walk_cost_impact_coeff_bps", "8.0", "-0.1", "100.1"),
+            ("backtest_half_spread_bps", "1.5", "-0.1", "50.1"),
+            ("backtest_impact_coeff_bps", "8.0", "-0.1", "100.1"),
+            ("backtest_simulated_latency_ms", "200", "-1", "5001"),
+        ] {
+            tested.insert(key);
+            assert!(
+                validate_config_key_value(key, default_val).is_ok(),
+                "{key}={default_val} must be accepted"
+            );
+            assert!(
+                validate_config_key_value(key, bad_low).is_err(),
+                "{key}={bad_low} must be rejected"
+            );
+            assert!(
+                validate_config_key_value(key, bad_high).is_err(),
+                "{key}={bad_high} must be rejected"
+            );
+        }
+
+        // 11 boolean v2.2 keys
+        for bool_key in [
+            "enable_funding_hold_cost_gate",
+            "funding_exit_timing_enabled",
+            "s1_residual_momentum_enabled",
+            "s2_continuous_scoring_enabled",
+            "enable_funding_forecast_model",
+            "partial_tp_1r_enabled",
+            "enable_dynamic_sleeve_allocation",
+            "enable_twap_execution",
+            "twap_randomize",
+            "enable_scale_order_entries",
+            "backtest_enable_queue_partial_fills",
+        ] {
+            tested.insert(bool_key);
+            assert!(
+                validate_config_key_value(bool_key, "true").is_ok(),
+                "{bool_key}=true must be accepted"
+            );
+            assert!(
+                validate_config_key_value(bool_key, "false").is_ok(),
+                "{bool_key}=false must be accepted"
+            );
+            assert!(
+                validate_config_key_value(bool_key, "maybe").is_err(),
+                "{bool_key}=maybe must be rejected"
+            );
+        }
+
+        // 1 enum v2.2 key: beta_neutralization_mode
+        tested.insert("beta_neutralization_mode");
+        for mode in [
+            "subspace_projection",
+            "btc_hedge_leg",
+            "beta_tilt",
+            "BTC_HEDGE_LEG",
+        ] {
+            assert!(
+                validate_config_key_value("beta_neutralization_mode", mode).is_ok(),
+                "beta_neutralization_mode={mode} must be accepted"
+            );
+        }
+        assert!(validate_config_key_value("beta_neutralization_mode", "invalid_mode").is_err());
+
+        assert_eq!(tested.len(), 38, "Expected all 38 new v2.2 config keys");
+    }
+
+    #[test]
+    fn test_graduated_drawdown_breaker_status_all_tiers_and_serde_backward_compat() {
+        let mut cfg = ConfigMap::from_defaults();
+        cfg.insert("drawdown_tier1_pct".to_string(), "0.05".to_string());
+        cfg.insert("drawdown_tier2_pct".to_string(), "0.10".to_string());
+        cfg.insert("max_daily_drawdown_pct".to_string(), "0.15".to_string());
+        cfg.insert(
+            "drawdown_high_watermark_usdc".to_string(),
+            "1000.0".to_string(),
+        );
+
+        let make_core = |peak: f64, latest: f64| {
+            compute_drawdown_breaker_status(
+                Some((peak, latest)),
+                0.15,
+                50.0,
+                "UNCAPPED_WALLET_EQUITY",
+                1_700_000_000_000,
+            )
+        };
+
+        // NORMAL (< 5% drawdown)
+        let normal = build_graduated_drawdown_breaker_status(make_core(1000.0, 970.0), &cfg, 970.0);
+        assert_eq!(normal.drawdown_tier, "NORMAL");
+        assert!((normal.gross_multiplier - 1.0).abs() < 1e-12);
+        assert!((normal.high_watermark_usdc - 1000.0).abs() < 1e-12);
+        assert!(!normal.tripped);
+
+        // TIER1_HALF_GROSS (-6% drawdown)
+        let t1 = build_graduated_drawdown_breaker_status(make_core(1000.0, 940.0), &cfg, 940.0);
+        assert_eq!(t1.drawdown_tier, "TIER1_HALF_GROSS");
+        assert!((t1.gross_multiplier - 0.50).abs() < 1e-12);
+        assert!((t1.high_watermark_usdc - 1000.0).abs() < 1e-12);
+
+        // TIER2_QUARTER_GROSS_FREEZE_WEAKEST (-12% drawdown)
+        let t2 = build_graduated_drawdown_breaker_status(make_core(1000.0, 880.0), &cfg, 880.0);
+        assert_eq!(t2.drawdown_tier, "TIER2_QUARTER_GROSS_FREEZE_WEAKEST");
+        assert!((t2.gross_multiplier - 0.25).abs() < 1e-12);
+        assert!((t2.high_watermark_usdc - 1000.0).abs() < 1e-12);
+
+        // TIER3_HALTED (-18% drawdown)
+        let t3 = build_graduated_drawdown_breaker_status(make_core(1000.0, 820.0), &cfg, 820.0);
+        assert_eq!(t3.drawdown_tier, "TIER3_HALTED");
+        assert!((t3.gross_multiplier - 0.0).abs() < 1e-12);
+        assert!((t3.high_watermark_usdc - 1000.0).abs() < 1e-12);
+        assert!(t3.tripped);
+
+        // Watermark advances when uncapped equity exceeds persisted watermark -> resets to NORMAL
+        let new_high =
+            build_graduated_drawdown_breaker_status(make_core(1000.0, 1125.5), &cfg, 1125.5);
+        assert_eq!(new_high.drawdown_tier, "NORMAL");
+        assert!((new_high.gross_multiplier - 1.0).abs() < 1e-12);
+        assert!((new_high.high_watermark_usdc - 1125.5).abs() < 1e-12);
+
+        // Fallback to 24h peak when persisted watermark is 0.0
+        cfg.insert(
+            "drawdown_high_watermark_usdc".to_string(),
+            "0.0".to_string(),
+        );
+        let from_peak =
+            build_graduated_drawdown_breaker_status(make_core(1000.0, 676.0), &cfg, 676.0);
+        assert_eq!(from_peak.drawdown_tier, "TIER3_HALTED");
+        assert!((from_peak.gross_multiplier - 0.0).abs() < 1e-12);
+        assert!((from_peak.high_watermark_usdc - 1000.0).abs() < 1e-12);
+
+        // JSON serialization keeps legacy flat shape + adds v2.2 fields
+        let serialized = serde_json::to_value(&t2).unwrap();
+        assert_eq!(serialized["basis"], "UNCAPPED_WALLET_EQUITY");
+        assert_eq!(
+            serialized["drawdown_tier"],
+            "TIER2_QUARTER_GROSS_FREEZE_WEAKEST"
+        );
+        assert!((serialized["gross_multiplier"].as_f64().unwrap() - 0.25).abs() < 1e-12);
+        assert!((serialized["high_watermark_usdc"].as_f64().unwrap() - 1000.0).abs() < 1e-12);
+
+        // Backward-compatible deserialization from legacy pre-v2.2 JSON (missing 3 new fields)
+        let legacy_json = json!({
+            "tripped": false,
+            "drawdown_pct": 2.5,
+            "max_daily_drawdown_pct": 15.0,
+            "peak_24h_equity_usdc": 1000.0,
+            "latest_equity_usdc": 975.0,
+            "window_start_ms": 1700000000000_i64,
+            "basis": "UNCAPPED_WALLET_EQUITY",
+            "ruin_halt_tripped": false,
+            "min_equity_halt_usdc": 50.0
+        });
+        let parsed: DrawdownBreakerStatus = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.drawdown_tier, "NORMAL");
+        assert!((parsed.gross_multiplier - 1.0).abs() < 1e-12);
+        assert!((parsed.high_watermark_usdc - 0.0).abs() < 1e-12);
+        assert!((parsed.drawdown_pct - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_maintenance_margin_beta_mode_and_dashboard_serde_compat() {
+        let mut cfg = ConfigMap::from_defaults();
+
+        // Default zero maintenance margin -> (0.0, 0.0) without division by zero
+        assert_eq!(
+            compute_maintenance_margin_telemetry(&cfg, 1000.0),
+            (0.0, 0.0)
+        );
+
+        // Positive maintenance margin -> uncapped_equity / maintenance_margin_usdc
+        cfg.insert(
+            "live_exchange_maintenance_margin_usdc".to_string(),
+            "250.0".to_string(),
+        );
+        let (mm, buf) = compute_maintenance_margin_telemetry(&cfg, 1000.0);
+        assert!((mm - 250.0).abs() < 1e-9);
+        assert!((buf - 4.0).abs() < 1e-9);
+
+        // Non-positive equity yields 0.0 buffer
+        let (mm_zero_eq, buf_zero_eq) = compute_maintenance_margin_telemetry(&cfg, 0.0);
+        assert!((mm_zero_eq - 250.0).abs() < 1e-9);
+        assert_eq!(buf_zero_eq, 0.0);
+
+        // Beta neutralization mode resolution
+        assert_eq!(
+            resolve_beta_neutralization_mode(&cfg),
+            "subspace_projection"
+        );
+        cfg.insert(
+            "beta_neutralization_mode".to_string(),
+            "BTC_HEDGE_LEG".to_string(),
+        );
+        assert_eq!(resolve_beta_neutralization_mode(&cfg), "btc_hedge_leg");
+        cfg.insert(
+            "beta_neutralization_mode".to_string(),
+            "beta_tilt".to_string(),
+        );
+        assert_eq!(resolve_beta_neutralization_mode(&cfg), "beta_tilt");
+        cfg.insert(
+            "beta_neutralization_mode".to_string(),
+            "unexpected".to_string(),
+        );
+        assert_eq!(
+            resolve_beta_neutralization_mode(&cfg),
+            "subspace_projection"
+        );
+
+        // Read-only UI telemetry keys included alongside IMMUTABLE_SECURITY_CONFIG_KEYS
+        let immut = build_immutable_config_keys();
+        assert!(immut.iter().any(|k| k == "live_exchange_margin_used_usdc"));
+        assert!(immut
+            .iter()
+            .any(|k| k == "live_exchange_maintenance_margin_usdc"));
+        assert!(immut.iter().any(|k| k == "drawdown_high_watermark_usdc"));
+
+        // DashboardPayload backward-compatible deserialization when new v2.2 fields are absent
+        let legacy_dash = json!({
+            "platform_version": "2.1.0",
+            "mariadb_version": "13.0",
+            "views_healthy_count": 7,
+            "execution_mode": "PAPER",
+            "risk_tier": "extreme",
+            "target_leverage_multiplier": 1.85,
+            "risk_tier_badge": "EXTREME (1.85x)",
+            "loop_cadence": "1s Priority / 3s Scanner",
+            "risk_capital_cap_updated_at_ms": 0,
+            "max_open_positions": 6,
+            "active_cap_open_count": 0,
+            "pre_cap_open_count": 0,
+            "pnl_summary": PnlSummary::default(),
+            "vault_info": VaultInfoPayload::default(),
+            "snapshot": synthesize_fallback_snapshot(&cfg, &[], &[], &[], 1_700_000_000_000),
+            "snapshots_history": [],
+            "v_assets_held": [],
+            "v_assets_ordered": [],
+            "recent_closed_positions": [],
+            "v_assets_in_cooldown": [],
+            "v_assets_sleeve_s1": [],
+            "v_assets_sleeve_s2": [],
+            "v_assets_sleeve_s3": [],
+            "v_priority_watchlist": [],
+            "exchange_assets": [],
+            "order_audit": [],
+            "telemetry_logs": [],
+            "system_config": [],
+            "timestamp_ms": 1700000000000_i64
+        });
+        let parsed: DashboardPayload = serde_json::from_value(legacy_dash).unwrap();
+        assert_eq!(parsed.views_healthy_count, 7);
+        assert_eq!(parsed.maintenance_margin_usdc, 0.0);
+        assert_eq!(parsed.maintenance_margin_buffer_x, 0.0);
+        assert_eq!(parsed.beta_neutralization_mode, "subspace_projection");
+        assert_eq!(parsed.drawdown_breaker.drawdown_tier, "NORMAL");
+        assert!((parsed.drawdown_breaker.gross_multiplier - 1.0).abs() < 1e-12);
+        assert_eq!(parsed.drawdown_breaker.high_watermark_usdc, 0.0);
     }
 }

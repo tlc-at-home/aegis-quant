@@ -197,7 +197,7 @@ fn normalize_pending_config_write(
     let clean_k = key.trim().to_ascii_lowercase();
     let norm_val = if clean_k == "execution_mode" || clean_k == "trading_run_mode" {
         raw_val.trim().to_ascii_uppercase()
-    } else if clean_k == "vault_role" {
+    } else if clean_k == "vault_role" || clean_k == "beta_neutralization_mode" {
         raw_val.trim().to_ascii_lowercase()
     } else {
         raw_val
