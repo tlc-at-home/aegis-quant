@@ -42,35 +42,38 @@ Replace the legacy **Aegis Quant `v0.3.0-rc1` PP-50 Two-Book (`Pit` + `Pond` + `
 
 ```mermaid
 flowchart LR
-    subgraph HL["Hyperliquid L1 DEX (All 150+ Perps)"]
-        INFO["POST /info (Free, 1200 wt/min)\nmetaAndAssetCtxs + allMids\nl2Book + clearinghouseState"]
-        EXCH["POST /exchange\nEIP-712 Signed Alo Maker Chaser\n& Protective Trigger Stops"]
+    subgraph HL["Hyperliquid L1 DEX (150+ Perps & WS)"]
+        INFO["POST /info + 2-Conn WS\nmetaAndAssetCtxs, allMids, l2Book\nfundingHistory & predictedFundings"]
+        EXCH["POST /exchange\nEIP-712 Signed Alo Chaser, Scale Orders,\ntwapOrder & Stop/TP Triggers"]
     end
 
-    subgraph ENGINE["Aegis Quant v2.0 Modular Rust Engine"]
-        SCAN["3s Full-Exchange Watcher\nmarket_watcher.rs"]
-        PRIO["1s Priority Order & Holding Monitor\npriority_monitor.rs\nQueries v_priority_watchlist"]
+    subgraph ENGINE["Aegis Quant v2.2 Four-Sleeve Engine"]
+        SCAN["3s Watcher & 15m Funding Backfill\nmarket_watcher.rs + funding_forecast.rs"]
+        PRIO["1s Priority Monitor & 1R Partial TP\npriority_monitor.rs\nQueries v_priority_watchlist"]
         subgraph SLEEVES["Alpha Sleeves (aegis-signals::engine)"]
-            S1["carry_momentum.rs (S1)\nv_assets_sleeve_s1"]
-            S2["trend_breakout.rs (S2)\nv_assets_sleeve_s2"]
-            S3["event_reversion.rs (S3)\nv_assets_sleeve_s3"]
+            S1["carry_momentum.rs (S1 40%)\nv_assets_sleeve_s1"]
+            S2["trend_breakout.rs (S2 35%)\nv_assets_sleeve_s2"]
+            S3["event_reversion.rs + chop_carry_rv.rs (S3 10%)\nv_assets_sleeve_s3"]
+            S4["carry_sleeve.rs (S4 15% Carry Pairs)\nDerived v_assets_sleeve_s4"]
         end
-        ALLOC["allocator.rs\nw_net = (w_s1 + w_s2 + w_s3) * L_tier\nSeeded at Extreme (1.85x)"]
-        CHASER["order_chaser.rs\nWORKING (Reserved) -> OPEN (Spent)"]
+        ALLOC["allocator.rs\n90d Sharpe Budgets, EWMA Vol Target,\nSwitchable Beta Mode (Ext 1.85x)"]
+        RISK["aegis-risk & Execution Gates\n30d Covariance Cap, Graduated DD,\n3x MM Buffer & Hold-Cost Gate"]
+        CHASER["order_chaser.rs + Walk-Cost / TWAP\nWORKING (Reserved) -> OPEN (Spent)"]
     end
 
-    subgraph STATE["Tuned MariaDB 12.3 LTS / 13.0 Rolling + Showcase Web UI + Telegram"]
-        DB[("MariaDB 12.3 LTS / 13.0 (InnoDB)\n11 Tables (id PK + FKs + CHECKs)\n7 SQL Views (v_assets_*)")]
-        WEB["Marketing-Grade Web UI (:8000)\nAnimated Glassmorphic Terminal,\nLive Charts, Icons & SSE Stream"]
+    subgraph STATE["MariaDB 12.3 LTS / 13.0 + Web UI + Telegram"]
+        DB[("MariaDB (InnoDB)\n11 Tables (id PK + FKs + CHECKs)\n7 SQL Views + S4 Derived Query")]
+        WEB["Obsidian Web UI (:8000)\nS1-S4 Tabs, DD Tier, MM Buffer,\nBeta Mode Selector & SSE Stream"]
         TG["Telegram HTML Alerts\n(Config-Switchable to Discord)"]
     end
 
-    INFO -->|3s Scan| SCAN
-    INFO -->|1s Priority| PRIO
+    INFO -->|3s Scan + WS| SCAN
+    INFO -->|1s Priority + WS| PRIO
     SCAN --> DB
-    SCAN --> S1 & S2 & S3
-    S1 & S2 & S3 --> ALLOC
-    ALLOC --> CHASER
+    SCAN --> S1 & S2 & S3 & S4
+    S1 & S2 & S3 & S4 --> ALLOC
+    ALLOC --> RISK
+    RISK --> CHASER
     CHASER --> PRIO
     PRIO --> EXCH
     PRIO --> DB
@@ -663,16 +666,38 @@ Modularized backend (`server.rs`, `routes.rs`, `handlers.rs`, `payloads.rs`, `au
 
 ---
 
+### v2.2 Architecture Evolution (Four-Sleeve Allocator, Funding Engine, Portfolio Risk & Execution Realism)
+
+1. **Four-Sleeve Rebalanced Allocator & Derived `v_assets_sleeve_s4` (Zero SQL DDL)**:
+   - Rebalanced sleeve priors to `0.40 / 0.35 / 0.10 / 0.15` (`S1` orthogonal pure carry `0.45` + BTC-residual momentum `0.55`, `S2` continuous ATR-normalized trend scoring, `S3` `-10%` 1h OI-drop forced-selling boost via `AssetOiHistory` + `RotationalChop` pairs, `S4` delta-neutral `CARRY_PAIR` funding carry).
+   - Preserves the **7 MariaDB SQL Views** zero-DDL invariant (`views_healthy_count == 7`, with `v_assets_sleeve_s3` excluding `CARRY_PAIR`), while `views_repo::get_sleeve_s4_view()` serves parameterized `v_assets_sleeve_s4` (`carry_min_oi_usdc`, `carry_min_day_volume_usdc`) and `s4_gross_weight` to the Web UI S4 tab.
+   - Adds trailing 90-day Sharpe dynamic sleeve budgets (`dynamic_sleeve_shrinkage = 0.50`), realized EWMA portfolio volatility targeting (`0.30` target clamped to `0.40x–1.40x`), and parameter-driven `beta_neutralization_mode` (`subspace_projection`, `btc_hedge_leg`, `beta_tilt`).
+2. **Funding Data Pipeline, Predictive Forecast & Carry-Aware Gates**:
+   - `bars_repo::upsert_ohlcv_bars` preserves non-zero `funding_rate` across candle refreshes; `MarketWatcher` runs throttled 15-minute `fundingHistory` backfills, stamps live funding on open candles, and ingests `premium` + `predictedFundings`.
+   - `funding_forecast.rs` blends non-zero funding EWMA, venue-predicted/premium funding, spot rate, and OI pressure (`forecast_hourly_funding`, verified with `compute_spearman_rank_ic`).
+   - Live execution enforces `passes_funding_hold_cost_gate` (`expected_directional_hold_hours = 4.0`) and `funding_exit_timing_enabled` (defer before favorable `:00 UTC` settlement, accelerate adverse closes to IOC).
+3. **Portfolio Risk, Covariance Ceiling, Graduated Drawdown & 1R Partial TP**:
+   - `compute_covariance_matrix_30d` computes trailing 30-day Ledoit-Wolf-shrunk covariance filtering corrupt single-bar price discontinuities (`|ln(r)| > 1.10`), enforced by `apply_covariance_sigma_gate` (`max_portfolio_sigma_pct = 0.55`).
+   - Uncapped equity drives `DrawdownTier` (`-5%` `0.50x`, `-10%` `0.25x` + weakest-sleeve freeze, `-15%` halt) via persisted `drawdown_high_watermark_usdc`.
+   - `extract_perp_maintenance_margin` enforces a `3.0x` maintenance-margin liquidation buffer (`AUTO_DELEVERAGE_LIQ_BUFFER`), and `PriorityMonitor` executes `45%` `PARTIAL_TP_1R` trims at `+1.0R` before ratcheting to breakeven.
+4. **Execution Realism, Native TWAP / Scale Orders & Backtest Parity**:
+   - Walk-cost L2 capping (`cap_order_notional_by_walk_cost`), native Hyperliquid `twapOrder`/`twapCancel` wires (`twap_min_notional_usdc = 50000.0`, `twap_min_depth_fraction = 0.05`), and optional passive ALO scale orders.
+   - `aegis-backtest` and `aegis-cli` add depth-impact slippage, latency drift, queue partial fills, live parity gates, Deflated Sharpe Ratio (`compute_deflated_sharpe_ratio`), S1–S4 attribution, `config sync-roadmap`, `--cost-stress-suite`, `--capacity-curve`, `--compare-carry`, and `--compare-beta-modes`.
+
+---
+
 ## Verification Plan
 
-1. **GitHub Archive & Branch Check**: Verify `archive/rust-v0.3.0-rc1` and `v2.0` branches on `origin`.
-2. **Latest Official MariaDB (`12.3.4 LTS` / `13.0.2 Rolling`) Service & Schema Verification**:
-   - Install from the GPG-verified official MariaDB repo, apply `deploy/99-aegis-mariadb.cnf`, enable/start `mariadb.service`, apply `sql/schema_v2_mariadb.sql`, and verify all 11 tables, Foreign Keys, CHECK constraints, Indexes, and all 7 `v_assets_*` SQL Views.
-3. **Rust Workspace Build, Lint & Tests**:
+1. **GitHub Branch Check**: Verify `v2.2` and annotated tag `v2.2.0` on `origin` (keeping `archive/rust-v0.3.0-rc1` and `main` intact).
+2. **MariaDB Service, Zero-DDL Upgrade & Schema Verification**:
+   - Apply `deploy/99-aegis-mariadb.cnf`, verify MariaDB 13.0 / 12.3 via `sql/schema_v2_mariadb.sql` (`11` tables and `7` SQL Views healthy), or run `sudo deploy/upgrade_vm.sh v2.2 --sync-config` / deploy the locked release binary on runtime-only VMs.
+3. **Rust Workspace Build, Lint, JS & Tests**:
    ```bash
-   cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
+   CARGO_TARGET_DIR="$PWD/target" cargo fmt --all -- --check
+   CARGO_TARGET_DIR="$PWD/target" cargo clippy --workspace --all-targets --locked -- -D warnings
+   CARGO_TARGET_DIR="$PWD/target" cargo test --workspace --locked -- --test-threads=4
+   bash -n deploy/bootstrap_vm.sh && bash -n deploy/upgrade_vm.sh
+   node --check web/static/app.js && for f in web/static/js/*.js; do node --input-type=module --check < "$f"; done
    ```
-4. **Live Cutover, Rich Telegram Test Alert & Showroom UI Verification**:
-   - Reconcile live Hyperliquid Testnet orders/positions dynamically, start `aegis-quant.service` (`v2.0`), trigger a formatted HTML Telegram test alert, and verify the new animated Web Dashboard on port `8000`.
+4. **Live Cutover, Rich Telegram Test Alert & Web Dashboard Verification**:
+   - Verify `/api/v1/health` (`platform_version = "2.2.0"`, `views_healthy_count = 7`), confirm `v_assets_sleeve_s4`, `drawdown_breaker`, maintenance-margin telemetry, and `beta_neutralization_mode` in `/api/v1/dashboard` on port `8000`, and verify Telegram/Discord alerts.
