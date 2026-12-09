@@ -64,6 +64,24 @@ pub struct BacktestConfig {
     pub funding_entry_defer_min_rate_hourly: f64,
     #[serde(default = "default_funding_entry_defer_window_sec")]
     pub funding_entry_defer_window_sec: i64,
+    #[serde(default = "default_half_spread_bps")]
+    pub half_spread_bps: f64,
+    #[serde(default = "default_impact_coeff_bps")]
+    pub impact_coeff_bps: f64,
+    #[serde(default = "default_simulated_latency_ms")]
+    pub simulated_latency_ms: i64,
+    #[serde(default = "default_true")]
+    pub enable_queue_partial_fills: bool,
+    #[serde(default = "default_true")]
+    pub enable_funding_hold_cost_gate: bool,
+    #[serde(default = "default_expected_directional_hold_hours")]
+    pub expected_directional_hold_hours: f64,
+    #[serde(default = "default_true")]
+    pub funding_exit_timing_enabled: bool,
+    #[serde(default = "default_funding_exit_defer_window_sec")]
+    pub funding_exit_defer_window_sec: i64,
+    #[serde(default = "default_num_trials")]
+    pub num_trials: usize,
     #[serde(default = "ConfigMap::from_defaults")]
     pub raw_config: ConfigMap,
 }
@@ -128,6 +146,30 @@ fn default_funding_entry_defer_window_sec() -> i64 {
     900
 }
 
+fn default_half_spread_bps() -> f64 {
+    1.5
+}
+
+fn default_impact_coeff_bps() -> f64 {
+    8.0
+}
+
+fn default_simulated_latency_ms() -> i64 {
+    200
+}
+
+fn default_expected_directional_hold_hours() -> f64 {
+    8.0
+}
+
+fn default_funding_exit_defer_window_sec() -> i64 {
+    900
+}
+
+fn default_num_trials() -> usize {
+    1
+}
+
 impl Default for BacktestConfig {
     fn default() -> Self {
         Self {
@@ -163,12 +205,26 @@ impl Default for BacktestConfig {
             funding_entry_timing_enabled: false,
             funding_entry_defer_min_rate_hourly: 0.0001,
             funding_entry_defer_window_sec: 900,
+            half_spread_bps: default_half_spread_bps(),
+            impact_coeff_bps: default_impact_coeff_bps(),
+            simulated_latency_ms: default_simulated_latency_ms(),
+            enable_queue_partial_fills: true,
+            enable_funding_hold_cost_gate: true,
+            expected_directional_hold_hours: default_expected_directional_hold_hours(),
+            funding_exit_timing_enabled: true,
+            funding_exit_defer_window_sec: default_funding_exit_defer_window_sec(),
+            num_trials: default_num_trials(),
             raw_config: ConfigMap::from_defaults(),
         }
     }
 }
 
 impl BacktestConfig {
+    /// Constructs a [`BacktestConfig`] hydrated with full v2.2 production seed defaults.
+    pub fn production_defaults(days: usize) -> Self {
+        Self::from_config_map(&ConfigMap::from_defaults(), days)
+    }
+
     pub fn from_config_map(cfg: &ConfigMap, days: usize) -> Self {
         let allocator = AllocatorConfig::from_config_map(cfg);
         let risk_limits = RiskLimitsConfig::from_config_map(cfg);
@@ -226,6 +282,36 @@ impl BacktestConfig {
             funding_entry_defer_window_sec: cfg
                 .get_i64("funding_entry_defer_window_sec", 900)
                 .clamp(0, 3_600),
+            half_spread_bps: cfg
+                .get_f64("backtest_half_spread_bps", default_half_spread_bps())
+                .clamp(0.0, 50.0),
+            impact_coeff_bps: cfg
+                .get_f64("backtest_impact_coeff_bps", default_impact_coeff_bps())
+                .clamp(0.0, 100.0),
+            simulated_latency_ms: cfg
+                .get_i64(
+                    "backtest_simulated_latency_ms",
+                    default_simulated_latency_ms(),
+                )
+                .clamp(0, 5_000),
+            enable_queue_partial_fills: cfg.get_bool("backtest_enable_queue_partial_fills", true),
+            enable_funding_hold_cost_gate: cfg.get_bool("enable_funding_hold_cost_gate", true),
+            expected_directional_hold_hours: cfg
+                .get_f64(
+                    "expected_directional_hold_hours",
+                    default_expected_directional_hold_hours(),
+                )
+                .clamp(1.0, 168.0),
+            funding_exit_timing_enabled: cfg.get_bool("funding_exit_timing_enabled", true),
+            funding_exit_defer_window_sec: cfg
+                .get_i64(
+                    "funding_exit_defer_window_sec",
+                    default_funding_exit_defer_window_sec(),
+                )
+                .clamp(0, 3_600),
+            num_trials: cfg
+                .get_usize("backtest_num_trials", default_num_trials())
+                .clamp(1, 10_000),
             raw_config: cfg.clone(),
         }
     }
@@ -253,6 +339,22 @@ pub struct ExitReasonSummary {
     pub win_rate_pct: f64,
     pub net_pnl_usdc: f64,
 }
+
+/// Per-sleeve (S1/S2/S3/S4) performance, fee, and funding attribution breakdown (`v2.2`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SleeveAttributionBreakdown {
+    pub net_pnl_usdc: f64,
+    pub gross_pnl_usdc: f64,
+    pub fees_usdc: f64,
+    pub funding_usdc: f64,
+    pub trade_count: usize,
+    pub winning_trades: usize,
+    pub win_rate_pct: f64,
+}
+
+/// Canonical default starting equities for capacity curve scaling analysis (`v2.2`).
+pub const CAPACITY_CURVE_EQUITIES_USDC: [f64; 5] =
+    [10_000.0, 50_000.0, 250_000.0, 1_000_000.0, 5_000_000.0];
 
 /// Comprehensive multi-sleeve walk-forward backtest tear sheet & performance report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +390,20 @@ pub struct BacktestReport {
     pub s1_attribution_usdc: f64,
     pub s2_attribution_usdc: f64,
     pub s3_attribution_usdc: f64,
+    #[serde(default)]
+    pub s4_attribution_usdc: f64,
+    #[serde(default)]
+    pub sleeve_breakdown: BTreeMap<String, SleeveAttributionBreakdown>,
+    #[serde(default)]
+    pub deflated_sharpe_ratio: f64,
+    #[serde(default)]
+    pub survivorship_bias_warning: Option<String>,
+    #[serde(default)]
+    pub partial_fill_count: usize,
+    #[serde(default)]
+    pub avg_walk_cost_bps: f64,
+    #[serde(default)]
+    pub beta_neutralization_mode: String,
     pub total_fees_usdc: f64,
     pub total_funding_usdc: f64,
     pub bars_evaluated: usize,
@@ -321,6 +437,43 @@ pub struct BacktestReport {
 }
 
 pub type BacktestTearSheet = BacktestReport;
+
+/// 1x / 2x / 3x execution cost-stress suite output (`v2.2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostStressSuiteReport {
+    pub base_1x: BacktestReport,
+    pub stress_2x: BacktestReport,
+    pub stress_3x: BacktestReport,
+}
+
+/// Single point on the strategy equity capacity curve (`v2.2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapacityCurvePoint {
+    pub initial_equity_usdc: f64,
+    pub avg_order_depth_ratio: f64,
+    pub total_return_pct: f64,
+    pub sharpe_ratio: f64,
+    pub net_pnl_usdc: f64,
+    pub max_drawdown_pct: f64,
+}
+
+/// Head-to-head Sleeve 4 delta-neutral carry sleeve ablation report (`v2.2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarryComparisonReport {
+    pub with_carry: BacktestReport,
+    pub without_carry: BacktestReport,
+    pub carry_delta_sharpe: f64,
+    pub carry_delta_return_pct: f64,
+    pub carry_delta_max_dd_pct: f64,
+}
+
+/// Head-to-head comparison of all 3 switchable portfolio beta neutralization modes (`v2.2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BetaModeComparisonReport {
+    pub subspace_projection: BacktestReport,
+    pub btc_hedge_leg: BacktestReport,
+    pub beta_tilt: BacktestReport,
+}
 
 /// Single rolling walk-forward fold containing in-sample train and out-of-sample test reports.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,5 +600,81 @@ mod tests {
 
         cfg.insert("backtest_warmup_bars", "900");
         assert_eq!(BacktestConfig::from_config_map(&cfg, 30).warmup_bars, 500);
+    }
+
+    #[test]
+    fn test_production_defaults_v22_realism_fields_and_serde_compat() {
+        let prod = BacktestConfig::production_defaults(90);
+        assert_eq!(prod.days, 90);
+        // Appendix A defaults preserved
+        assert_eq!(prod.risk_tier, RiskTier::Extreme);
+        assert!((prod.risk_limits.take_profit_atr_mult - 2.8).abs() < 1e-9);
+        assert!((prod.risk_limits.breakeven_trigger_r - 0.40).abs() < 1e-9);
+        // v2.2 production seed defaults hydrated
+        assert!((prod.half_spread_bps - 1.5).abs() < 1e-9);
+        assert!((prod.impact_coeff_bps - 8.0).abs() < 1e-9);
+        assert_eq!(prod.simulated_latency_ms, 200);
+        assert!(prod.enable_queue_partial_fills);
+        assert!(prod.enable_funding_hold_cost_gate);
+        assert!((prod.expected_directional_hold_hours - 8.0).abs() < 1e-9);
+        assert!(prod.funding_exit_timing_enabled);
+        assert_eq!(prod.funding_exit_defer_window_sec, 900);
+        assert_eq!(prod.num_trials, 1);
+        assert!(prod.maker_first_low_urgency_entries);
+        assert!(prod.funding_entry_timing_enabled);
+        assert!(prod.allocator.enable_beta_neutralization);
+        assert_eq!(
+            prod.allocator.beta_neutralization_mode,
+            aegis_signals::BetaNeutralizationMode::SubspaceProjection
+        );
+
+        // Custom clamping checks
+        let mut custom = ConfigMap::new();
+        custom.insert("backtest_half_spread_bps", "999.0");
+        custom.insert("backtest_impact_coeff_bps", "-5.0");
+        custom.insert("backtest_simulated_latency_ms", "99999");
+        custom.insert("backtest_enable_queue_partial_fills", "false");
+        custom.insert("enable_funding_hold_cost_gate", "false");
+        custom.insert("expected_directional_hold_hours", "0.25");
+        custom.insert("funding_exit_timing_enabled", "false");
+        custom.insert("funding_exit_defer_window_sec", "9999");
+        custom.insert("backtest_num_trials", "25");
+        let parsed = BacktestConfig::from_config_map(&custom, 30);
+        assert!((parsed.half_spread_bps - 50.0).abs() < 1e-9);
+        assert!((parsed.impact_coeff_bps - 0.0).abs() < 1e-9);
+        assert_eq!(parsed.simulated_latency_ms, 5_000);
+        assert!(!parsed.enable_queue_partial_fills);
+        assert!(!parsed.enable_funding_hold_cost_gate);
+        assert!((parsed.expected_directional_hold_hours - 1.0).abs() < 1e-9);
+        assert!(!parsed.funding_exit_timing_enabled);
+        assert_eq!(parsed.funding_exit_defer_window_sec, 3_600);
+        assert_eq!(parsed.num_trials, 25);
+
+        // Serde backward compatibility when v2.2 fields are omitted from persisted JSON
+        let mut val = serde_json::to_value(&prod).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        for k in [
+            "half_spread_bps",
+            "impact_coeff_bps",
+            "simulated_latency_ms",
+            "enable_queue_partial_fills",
+            "enable_funding_hold_cost_gate",
+            "expected_directional_hold_hours",
+            "funding_exit_timing_enabled",
+            "funding_exit_defer_window_sec",
+            "num_trials",
+        ] {
+            obj.remove(k);
+        }
+        let roundtripped: BacktestConfig = serde_json::from_value(val).unwrap();
+        assert!((roundtripped.half_spread_bps - 1.5).abs() < 1e-9);
+        assert!((roundtripped.impact_coeff_bps - 8.0).abs() < 1e-9);
+        assert_eq!(roundtripped.simulated_latency_ms, 200);
+        assert!(roundtripped.enable_queue_partial_fills);
+        assert!(roundtripped.enable_funding_hold_cost_gate);
+        assert!((roundtripped.expected_directional_hold_hours - 8.0).abs() < 1e-9);
+        assert!(roundtripped.funding_exit_timing_enabled);
+        assert_eq!(roundtripped.funding_exit_defer_window_sec, 900);
+        assert_eq!(roundtripped.num_trials, 1);
     }
 }

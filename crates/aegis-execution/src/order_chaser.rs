@@ -33,7 +33,7 @@ use aegis_db::{DatabaseManager, WorkingOrderInput};
 use aegis_risk::{
     compute_initial_protective_stop, compute_initial_take_profit, RiskEngine, RiskLimitsConfig,
 };
-use aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR;
+use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -486,6 +486,7 @@ pub struct OrderChaser {
     working_initial_limits: Arc<Mutex<HashMap<i64, f64>>>,
     working_entry_urgencies: Arc<Mutex<HashMap<i64, EntryUrgency>>>,
     working_chop_positions: Arc<Mutex<HashSet<i64>>>,
+    working_carry_positions: Arc<Mutex<HashSet<i64>>>,
     asset_failure_counters: Arc<Mutex<HashMap<i64, AssetFailureCounters>>>,
     scale_in_anchors: Arc<Mutex<HashMap<i64, (f64, i64)>>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
@@ -501,6 +502,7 @@ impl OrderChaser {
             working_initial_limits: Arc::new(Mutex::new(HashMap::new())),
             working_entry_urgencies: Arc::new(Mutex::new(HashMap::new())),
             working_chop_positions: Arc::new(Mutex::new(HashSet::new())),
+            working_carry_positions: Arc::new(Mutex::new(HashSet::new())),
             asset_failure_counters: Arc::new(Mutex::new(HashMap::new())),
             scale_in_anchors: Arc::new(Mutex::new(HashMap::new())),
             alert_wakeup_tx: None,
@@ -520,10 +522,23 @@ impl OrderChaser {
                 == Some(TRIGGER_CHOP_CARRY_RV_PAIR)
     }
 
+    fn is_carry_position(&self, position_id: i64, reason_hint: Option<&str>) -> bool {
+        reason_hint == Some(TRIGGER_CARRY_PAIR)
+            || self.working_carry_positions.lock().contains(&position_id)
+            || self
+                .db
+                .get_position_entry_reason(position_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(TRIGGER_CARRY_PAIR)
+    }
+
     fn clear_working_tracking_state(&self, position_id: i64) {
         self.working_initial_limits.lock().remove(&position_id);
         self.working_entry_urgencies.lock().remove(&position_id);
         self.working_chop_positions.lock().remove(&position_id);
+        self.working_carry_positions.lock().remove(&position_id);
     }
 
     /// Returns the latest in-memory `(fill_price, ts_ms)` recorded when a `WORKING` scale-in merged into `open_position_id` (`R14-W2`).
@@ -568,7 +583,7 @@ impl OrderChaser {
         {
             return urg;
         }
-        if cfg.get_bool("maker_first_low_urgency_entries", false) {
+        if cfg.get_bool("maker_first_low_urgency_entries", true) {
             if let Ok(Some(reason)) = self
                 .db
                 .get_working_order_initial_reason(ordered.position_id)
@@ -700,6 +715,16 @@ impl OrderChaser {
         } else if self.is_chop_position(ordered.position_id, None) {
             let chop_limits = risk.limits.for_chop_carry_rv();
             compute_initial_protective_stop(side, est_fill_px, None, eff_tick, &chop_limits)
+        } else if self.is_carry_position(ordered.position_id, None) {
+            let carry_limits = risk.limits.for_carry_pair();
+            let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
+                &self.db,
+                asset.id,
+                cfg,
+                est_fill_px,
+                carry_limits.protective_stop_default_pct,
+            );
+            compute_initial_protective_stop(side, est_fill_px, atr_opt, eff_tick, &carry_limits)
         } else {
             let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
                 &self.db,
@@ -742,6 +767,9 @@ impl OrderChaser {
             .lock()
             .retain(|pid, _| active_working_ids.contains(pid));
         self.working_chop_positions
+            .lock()
+            .retain(|pid| active_working_ids.contains(pid));
+        self.working_carry_positions
             .lock()
             .retain(|pid| active_working_ids.contains(pid));
 
@@ -965,6 +993,8 @@ impl OrderChaser {
             let base_limits = RiskLimitsConfig::from_config_map(&cfg);
             let limits = if req.reason == TRIGGER_CHOP_CARRY_RV_PAIR {
                 base_limits.for_chop_carry_rv()
+            } else if req.reason == TRIGGER_CARRY_PAIR {
+                base_limits.for_carry_pair()
             } else {
                 base_limits
             };
@@ -1287,6 +1317,8 @@ impl OrderChaser {
                 .insert(pos_id, req.entry_urgency);
             if is_chop_entry {
                 self.working_chop_positions.lock().insert(pos_id);
+            } else if req.reason == TRIGGER_CARRY_PAIR {
+                self.working_carry_positions.lock().insert(pos_id);
             }
             let _ = self.db.record_position_entry_timestamp_ms(now_ms());
             let _ = self.db.set_asset_priority_watch(req.asset.id, true);
@@ -3467,9 +3499,12 @@ impl OrderChaser {
         cfg: &ConfigMap,
     ) -> Result<(f64, f64)> {
         let is_chop_entry = self.is_chop_position(position_id, Some(reason));
+        let is_carry_entry = !is_chop_entry && self.is_carry_position(position_id, Some(reason));
         let base_limits = RiskLimitsConfig::from_config_map(cfg);
         let limits = if is_chop_entry {
             base_limits.for_chop_carry_rv()
+        } else if is_carry_entry {
+            base_limits.for_carry_pair()
         } else {
             base_limits
         };
