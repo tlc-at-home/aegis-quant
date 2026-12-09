@@ -38,6 +38,8 @@ pub struct StopRatchetEvaluation {
     pub unrealized_pnl_usdc: f64,
     pub exit_reason: Option<String>,
     pub cooldown_duration_ms: i64,
+    #[serde(default)]
+    pub partial_tp_1r_triggered: bool,
 }
 
 #[inline]
@@ -317,10 +319,22 @@ pub fn evaluate_1s_position_tpsl(
 /// 1. Protective stop breach (`PROTECTIVE_STOP_LONG` | `PROTECTIVE_STOP_SHORT`)
 /// 2. Take-profit hit (`TAKE_PROFIT_LONG` | `TAKE_PROFIT_SHORT`)
 /// 3. Stagnation time-stop (`STAGNATION_TIME_STOP_LONG` | `STAGNATION_TIME_STOP_SHORT`, 600s cooldown)
-/// 4. Monotonic Chandelier / breakeven stop ratchet
+/// 4. Monotonic Chandelier / breakeven stop ratchet (and 1R partial TP trigger check)
 pub fn evaluate_1s_position_lifecycle(
     input: &StopEvaluationInput,
     limits: &RiskLimitsConfig,
+) -> StopRatchetEvaluation {
+    evaluate_1s_position_lifecycle_with_partial(*input, limits, false)
+}
+
+/// Single-source 1-second position lifecycle evaluation with explicit 1R partial take-profit state.
+///
+/// Sets `partial_tp_1r_triggered = true` when `limits.partial_tp_1r_enabled && !partial_tp_1r_taken && !triggered`
+/// and favourable excursion has reached `limits.partial_tp_1r_trigger_r * r0` (where `r0 = entry_r0.unwrap_or(stop_dist)`).
+pub fn evaluate_1s_position_lifecycle_with_partial(
+    input: StopEvaluationInput,
+    limits: &RiskLimitsConfig,
+    partial_tp_1r_taken: bool,
 ) -> StopRatchetEvaluation {
     let side = input.side;
     let entry_price = input.entry_price;
@@ -367,6 +381,7 @@ pub fn evaluate_1s_position_lifecycle(
             unrealized_pnl_usdc: 0.0,
             exit_reason: None,
             cooldown_duration_ms: 0,
+            partial_tp_1r_triggered: false,
         };
     }
 
@@ -432,6 +447,7 @@ pub fn evaluate_1s_position_lifecycle(
             unrealized_pnl_usdc,
             exit_reason: Some(reason.to_string()),
             cooldown_duration_ms: limits.stop_out_cooldown_sec * 1000,
+            partial_tp_1r_triggered: false,
         };
     }
 
@@ -459,6 +475,7 @@ pub fn evaluate_1s_position_lifecycle(
             unrealized_pnl_usdc,
             exit_reason: Some(reason.to_string()),
             cooldown_duration_ms: 0,
+            partial_tp_1r_triggered: false,
         };
     }
 
@@ -517,6 +534,7 @@ pub fn evaluate_1s_position_lifecycle(
                     unrealized_pnl_usdc,
                     exit_reason: Some(reason.to_string()),
                     cooldown_duration_ms: 600_000,
+                    partial_tp_1r_triggered: false,
                 };
             }
         }
@@ -623,6 +641,17 @@ pub fn evaluate_1s_position_lifecycle(
         2,
     );
 
+    let partial_trigger_r = if limits.partial_tp_1r_trigger_r.is_finite() {
+        limits.partial_tp_1r_trigger_r.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let partial_tp_1r_triggered = limits.partial_tp_1r_enabled
+        && !partial_tp_1r_taken
+        && r0.is_finite()
+        && r0 > 0.0
+        && excursion + r0 * 1e-9 >= partial_trigger_r * r0;
+
     StopRatchetEvaluation {
         triggered: false,
         new_protective_stop_px: ratcheted_stop,
@@ -635,6 +664,7 @@ pub fn evaluate_1s_position_lifecycle(
         unrealized_pnl_usdc,
         exit_reason: None,
         cooldown_duration_ms: 0,
+        partial_tp_1r_triggered,
     }
 }
 
@@ -1848,5 +1878,284 @@ mod tests {
             &tiered_limits,
         );
         assert!((disabled_long.new_protective_stop_px - 100.35).abs() < 1e-9);
+    }
+
+    fn partial_input(
+        side: OrderSide,
+        mark_price: f64,
+        highest_price_seen: f64,
+        lowest_price_seen: f64,
+    ) -> StopEvaluationInput {
+        let (current_stop_px, current_tp_px) = match side {
+            OrderSide::Long => (95.60, 120.0),
+            OrderSide::Short => (104.40, 80.0),
+        };
+        StopEvaluationInput {
+            side,
+            entry_price: 100.0,
+            mark_price,
+            quantity: 2.0,
+            current_stop_px,
+            current_tp_px,
+            highest_price_seen,
+            lowest_price_seen,
+            atr_opt: Some(2.0),
+            tick_size: 0.01,
+            check_tp: true,
+            held_duration_ms: Some(3_600_000),
+            entry_r0: Some(4.40),
+        }
+    }
+
+    #[test]
+    fn test_partial_tp_1r_trigger_long_short_and_taken_state() {
+        let limits = RiskLimitsConfig::default();
+        assert!(limits.partial_tp_1r_enabled);
+        // entry=100, entry_r0=4.40 -> 1R excursion = 4.40 (LONG 104.40 / SHORT 95.60)
+
+        // 1. LONG below 1R (0.91R) -> no partial
+        let below = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 104.00, 104.00, 99.80),
+            &limits,
+            false,
+        );
+        assert!(!below.triggered);
+        assert!(!below.partial_tp_1r_triggered);
+
+        // 2. LONG exactly at 1R -> partial fires without a full exit
+        let at_1r = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 104.40, 104.40, 99.80),
+            &limits,
+            false,
+        );
+        assert!(!at_1r.triggered);
+        assert!(at_1r.exit_reason.is_none());
+        assert!(at_1r.partial_tp_1r_triggered);
+        assert!(at_1r.stop_ratcheted);
+
+        // 3. Already taken -> never re-fires
+        let taken = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 106.00, 106.00, 99.80),
+            &limits,
+            true,
+        );
+        assert!(!taken.triggered);
+        assert!(!taken.partial_tp_1r_triggered);
+        // Taken flag does not alter the stop ratchet path
+        let not_taken = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 106.00, 106.00, 99.80),
+            &limits,
+            false,
+        );
+        assert!(not_taken.partial_tp_1r_triggered);
+        assert_eq!(
+            taken.new_protective_stop_px,
+            not_taken.new_protective_stop_px
+        );
+
+        // 4. MFE-based: high reached 1R, mark pulled back above stop -> still fires if not yet taken
+        let pulled_back = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 103.00, 104.50, 99.80),
+            &limits,
+            false,
+        );
+        assert!(!pulled_back.triggered);
+        assert!(pulled_back.partial_tp_1r_triggered);
+
+        // 5. SHORT below and at 1R
+        let short_below = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Short, 96.00, 100.20, 96.00),
+            &limits,
+            false,
+        );
+        assert!(!short_below.partial_tp_1r_triggered);
+        let short_at_1r = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Short, 95.60, 100.20, 95.60),
+            &limits,
+            false,
+        );
+        assert!(!short_at_1r.triggered);
+        assert!(short_at_1r.partial_tp_1r_triggered);
+
+        // 6. Legacy entrypoint keeps signature and behaves as `partial_tp_1r_taken = false`
+        let legacy = evaluate_1s_position_lifecycle(
+            &partial_input(OrderSide::Long, 104.40, 104.40, 99.80),
+            &limits,
+        );
+        assert!(legacy.partial_tp_1r_triggered);
+        assert_eq!(legacy.new_protective_stop_px, at_1r.new_protective_stop_px);
+        assert_eq!(legacy.take_profit_px, at_1r.take_profit_px);
+
+        // 7. Legacy positional wrappers (no entry_r0) still detect 1R via live stop distance (4.40)
+        let tpsl = evaluate_1s_position_tpsl(
+            OrderSide::Long,
+            100.0,
+            104.40,
+            2.0,
+            95.60,
+            120.0,
+            104.40,
+            99.80,
+            Some(2.0),
+            0.01,
+            &limits,
+        );
+        assert!(tpsl.partial_tp_1r_triggered);
+    }
+
+    #[test]
+    fn test_partial_tp_1r_suppressed_on_full_exits_disabled_and_custom_trigger() {
+        let limits = RiskLimitsConfig::default();
+
+        // Protective stop breach after a 1R+ excursion -> full exit, no partial
+        let sl_exit = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 95.00, 105.00, 95.00),
+            &limits,
+            false,
+        );
+        assert!(sl_exit.triggered);
+        assert_eq!(sl_exit.exit_reason.as_deref(), Some("PROTECTIVE_STOP_LONG"));
+        assert!(!sl_exit.partial_tp_1r_triggered);
+
+        // Full take-profit hit -> full exit, no partial
+        let mut tp_input = partial_input(OrderSide::Long, 105.60, 105.60, 99.80);
+        tp_input.current_tp_px = 105.60;
+        let tp_exit = evaluate_1s_position_lifecycle_with_partial(tp_input, &limits, false);
+        assert!(tp_exit.triggered);
+        assert_eq!(tp_exit.exit_reason.as_deref(), Some("TAKE_PROFIT_LONG"));
+        assert!(!tp_exit.partial_tp_1r_triggered);
+
+        // Non-finite mark guard -> no partial
+        let bad_mark = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, f64::NAN, 106.0, 99.80),
+            &limits,
+            false,
+        );
+        assert!(!bad_mark.triggered);
+        assert!(!bad_mark.partial_tp_1r_triggered);
+
+        // Disabled via config
+        let disabled = RiskLimitsConfig {
+            partial_tp_1r_enabled: false,
+            ..limits.clone()
+        };
+        let off = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 106.00, 106.00, 99.80),
+            &disabled,
+            false,
+        );
+        assert!(!off.partial_tp_1r_triggered);
+
+        // Carry-pair scoped limits never take a 1R partial
+        let carry = limits.for_carry_pair();
+        let carry_eval = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 102.50, 102.50, 99.80),
+            &carry,
+            false,
+        );
+        assert!(!carry_eval.partial_tp_1r_triggered);
+
+        // Custom 1.5R trigger: 1.0R does not fire, 1.5R (106.60) does
+        let custom = RiskLimitsConfig {
+            partial_tp_1r_trigger_r: 1.5,
+            ..limits.clone()
+        };
+        let at_1r = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 104.40, 104.40, 99.80),
+            &custom,
+            false,
+        );
+        assert!(!at_1r.partial_tp_1r_triggered);
+        let at_1_5r = evaluate_1s_position_lifecycle_with_partial(
+            partial_input(OrderSide::Long, 106.60, 106.60, 99.80),
+            &custom,
+            false,
+        );
+        assert!(!at_1_5r.triggered);
+        assert!(at_1_5r.partial_tp_1r_triggered);
+
+        // Serde: older payloads without the new flag deserialize as `false`
+        let mut value = serde_json::to_value(&at_1_5r).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_tp_1r_triggered");
+        let parsed: StopRatchetEvaluation = serde_json::from_value(value).unwrap();
+        assert!(!parsed.partial_tp_1r_triggered);
+    }
+
+    #[test]
+    fn test_for_carry_pair_basis_stop_distance_and_no_stagnation_exit() {
+        let carry = RiskLimitsConfig::default().for_carry_pair();
+        // Basis stop capped at carry_sl_pct (1.8%) regardless of wide ATR, 2.0x ATR when tighter
+        let wide = resolve_stop_distance(100.0, Some(5.0), 0.01, &carry);
+        assert!((wide - 1.80).abs() < 1e-9, "got {wide}");
+        let no_atr = resolve_stop_distance(100.0, None, 0.01, &carry);
+        assert!((no_atr - 1.80).abs() < 1e-9, "got {no_atr}");
+        let mid_atr = resolve_stop_distance(100.0, Some(0.6), 0.01, &carry);
+        assert!((mid_atr - 1.20).abs() < 1e-9, "got {mid_atr}");
+        let tiny_atr = resolve_stop_distance(100.0, Some(0.1), 0.01, &carry);
+        assert!((tiny_atr - 0.80).abs() < 1e-9, "got {tiny_atr}");
+        assert!(
+            (compute_initial_protective_stop(OrderSide::Long, 100.0, Some(5.0), 0.01, &carry)
+                - 98.20)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (compute_initial_protective_stop(OrderSide::Short, 100.0, Some(5.0), 0.01, &carry)
+                - 101.80)
+                .abs()
+                < 1e-9
+        );
+
+        // Stagnation time-stop disabled: a flat carry leg held 5 days is NOT closed by the stop engine
+        let flat_carry = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.05,
+                quantity: 1.0,
+                current_stop_px: 98.20,
+                current_tp_px: 0.0,
+                highest_price_seen: 100.30,
+                lowest_price_seen: 99.70,
+                atr_opt: Some(5.0),
+                tick_size: 0.01,
+                check_tp: false,
+                held_duration_ms: Some(120 * 3_600_000),
+                entry_r0: Some(1.80),
+            },
+            &carry,
+            false,
+        );
+        assert!(!flat_carry.triggered);
+        assert!(!flat_carry.partial_tp_1r_triggered);
+
+        // The same flat position under base limits IS stagnation-stopped after 12h
+        let base_flat = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.05,
+                quantity: 1.0,
+                current_stop_px: 95.60,
+                current_tp_px: 0.0,
+                highest_price_seen: 100.30,
+                lowest_price_seen: 99.70,
+                atr_opt: Some(2.0),
+                tick_size: 0.01,
+                check_tp: false,
+                held_duration_ms: Some(120 * 3_600_000),
+                entry_r0: Some(4.40),
+            },
+            &RiskLimitsConfig::default(),
+            false,
+        );
+        assert!(base_flat.triggered);
+        assert_eq!(
+            base_flat.exit_reason.as_deref(),
+            Some("STAGNATION_TIME_STOP_LONG")
+        );
     }
 }
