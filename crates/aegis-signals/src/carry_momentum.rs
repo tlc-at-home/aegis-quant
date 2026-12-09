@@ -142,10 +142,18 @@ fn compute_s1_momentum_score_with_rsi(
     (0.0, 0.0)
 }
 
-/// Computes funding carry score in `[-1.0, +1.0]`.
+/// Computes funding carry score in `[-1.0, +1.0]` from the venue's spot rate.
 pub fn compute_s1_carry_score(funding_rate_hourly: f64, mom_score: f64) -> f64 {
+    compute_s1_carry_score_with_expected(funding_rate_hourly, mom_score)
+}
+
+/// Computes funding carry score from an expected (forecast) funding rate.
+///
+/// The caller may blend the spot rate with a causal EWMA of realised funding so a
+/// multi-hour hold is not sized off a single noisy hourly print.
+pub fn compute_s1_carry_score_with_expected(expected_funding_hourly: f64, mom_score: f64) -> f64 {
     let baseline = 0.0000125;
-    let excess_funding = funding_rate_hourly - baseline;
+    let excess_funding = expected_funding_hourly - baseline;
     let carry_raw = (-excess_funding / 0.00015).tanh();
     let blended =
         (0.70 * carry_raw + 0.30 * mom_score * (1.0 - carry_raw.abs() * 0.5)).clamp(-1.0, 1.0);
@@ -273,7 +281,12 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             short_guard_mode,
             is_bear_contraction,
         );
-        let s1_carry_score = compute_s1_carry_score(asset.funding_rate_hourly, s1_mom_score);
+        let expected_funding = feat_opt
+            .map(|f| f.funding_ewma_hourly)
+            .filter(|v| v.is_finite())
+            .unwrap_or(asset.funding_rate_hourly);
+        let blended_funding = 0.25 * asset.funding_rate_hourly + 0.75 * expected_funding;
+        let s1_carry_score = compute_s1_carry_score_with_expected(blended_funding, s1_mom_score);
 
         let last_px = feat_opt.map(|f| f.live_px).unwrap_or_else(|| {
             if asset.mark_price.is_finite() && asset.mark_price > 0.0 {
@@ -315,7 +328,7 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             && !regime_gate.block_new_shorts
             && inv_vol_score.abs() <= 1e-6
         {
-            let raw_carry = compute_s1_carry_score(asset.funding_rate_hourly, raw_s1_mom_score);
+            let raw_carry = compute_s1_carry_score_with_expected(blended_funding, raw_s1_mom_score);
             let raw_composite = 0.65 * raw_s1_mom_score + 0.35 * raw_carry;
             if raw_composite.is_finite() && raw_composite <= -0.05 {
                 if let Some(ref mut vetoed) = range_bottom_vetoed {
@@ -424,6 +437,16 @@ mod tests {
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
         }
+    }
+
+    #[test]
+    fn test_expected_funding_lowers_carry_score_when_funding_rises() {
+        let spot = compute_s1_carry_score(0.00001, 0.0);
+        let elevated = compute_s1_carry_score_with_expected(0.00050, 0.0);
+        assert!(
+            elevated < spot,
+            "higher expected funding must reduce the carry score: {elevated} vs {spot}"
+        );
     }
 
     #[test]

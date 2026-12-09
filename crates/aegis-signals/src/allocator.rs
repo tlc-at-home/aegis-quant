@@ -7,6 +7,7 @@
 
 use crate::breadth::{MarketRegime, RegimeGateConfig, RegimeGateState, MIN_REGIME_GATE_COINS};
 use crate::carry_momentum::CarryMomentumMetrics;
+use crate::carry_sleeve::{CarrySleeveConfig, TRIGGER_CARRY_PAIR};
 use crate::chop_carry_rv::{ChopCarryRvConfig, TRIGGER_CHOP_CARRY_RV_PAIR};
 use crate::event_reversion::EventReversionMetrics;
 use crate::features::ExitConfirmState;
@@ -284,10 +285,32 @@ pub struct AllocatorConfig {
     pub chop_carry_rv: ChopCarryRvConfig,
     #[serde(default)]
     pub short_bottom_guard_mode: ShortBottomGuardMode,
+    #[serde(default = "default_true")]
+    pub enable_beta_neutralization: bool,
+    #[serde(default = "default_portfolio_vol_target")]
+    pub portfolio_vol_target: f64,
+    #[serde(default = "default_vol_target_min_mult")]
+    pub vol_target_min_mult: f64,
+    #[serde(default = "default_vol_target_max_mult")]
+    pub vol_target_max_mult: f64,
+    #[serde(default)]
+    pub carry_sleeve: CarrySleeveConfig,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_portfolio_vol_target() -> f64 {
+    0.30
+}
+
+fn default_vol_target_min_mult() -> f64 {
+    0.40
+}
+
+fn default_vol_target_max_mult() -> f64 {
+    1.40
 }
 
 fn default_max_open_positions() -> usize {
@@ -366,6 +389,11 @@ impl Default for AllocatorConfig {
             hysteresis: HysteresisConfig::default(),
             chop_carry_rv: ChopCarryRvConfig::default(),
             short_bottom_guard_mode: ShortBottomGuardMode::default(),
+            enable_beta_neutralization: false,
+            portfolio_vol_target: 0.0,
+            vol_target_min_mult: 0.40,
+            vol_target_max_mult: 1.40,
+            carry_sleeve: CarrySleeveConfig::default(),
         }
     }
 }
@@ -457,6 +485,11 @@ impl AllocatorConfig {
             short_bottom_guard_mode: ShortBottomGuardMode::parse(
                 &cfg.get_str("short_bottom_guard_mode", "disjunctive"),
             ),
+            enable_beta_neutralization: cfg.get_bool("enable_beta_neutralization", false),
+            portfolio_vol_target: cfg.get_f64("portfolio_vol_target", 0.0).clamp(0.0, 2.0),
+            vol_target_min_mult: cfg.get_f64("vol_target_min_mult", 0.40).clamp(0.10, 1.00),
+            vol_target_max_mult: cfg.get_f64("vol_target_max_mult", 1.40).clamp(1.00, 3.00),
+            carry_sleeve: CarrySleeveConfig::from_config_map(cfg),
         }
     }
 
@@ -987,6 +1020,49 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
 
     let mut drafts = Vec::with_capacity(assets.len());
 
+    // Pre-pass: portfolio beta and volatility estimates for beta-aware scaling and vol targeting.
+    let mut beta_num = 0.0;
+    let mut beta_den = 0.0;
+    let mut vol_num = 0.0;
+    let mut vol_den = 0.0;
+    for asset in assets {
+        let s1 = s1_map.get(&asset.id);
+        let raw = s1.map(|x| x.w_s1_carry_mom).unwrap_or(0.0)
+            + s2_map
+                .get(&asset.id)
+                .map(|x| x.w_s2_trend_breakout)
+                .unwrap_or(0.0)
+            + s3_map
+                .get(&asset.id)
+                .map(|x| x.w_s3_event_reversion)
+                .unwrap_or(0.0);
+        if raw.abs() <= 1e-9 {
+            continue;
+        }
+        let beta = s1.map(|x| x.market_beta).unwrap_or(1.0);
+        let vol = s1.map(|x| x.annualized_vol).unwrap_or(0.65).max(0.05);
+        beta_num += raw.abs() * beta;
+        beta_den += raw.abs();
+        vol_num += raw.abs() * vol;
+        vol_den += raw.abs();
+    }
+    let avg_beta = if beta_den > 1e-9 {
+        beta_num / beta_den
+    } else {
+        1.0
+    };
+    let realized_vol = if vol_den > 1e-9 {
+        vol_num / vol_den
+    } else {
+        0.65
+    };
+    let vol_mult = if cfg.portfolio_vol_target > 1e-6 {
+        (cfg.portfolio_vol_target / realized_vol.max(0.05))
+            .clamp(cfg.vol_target_min_mult, cfg.vol_target_max_mult)
+    } else {
+        1.0
+    };
+
     for asset in assets {
         let s1 = s1_map.get(&asset.id);
         let s2 = s2_map.get(&asset.id);
@@ -1016,9 +1092,23 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
                 .is_some_and(|bps| bps <= MAX_ONE_TICK_BPS);
         let quality_ok = sleeve_quality_ok && tick_ok;
 
-        let w_s1 = if quality_ok { raw_w_s1 } else { 0.0 };
-        let w_s2 = if quality_ok { raw_w_s2 } else { 0.0 };
-        let w_s3 = if quality_ok { raw_w_s3 } else { 0.0 };
+        let mut w_s1 = if quality_ok { raw_w_s1 } else { 0.0 };
+        let mut w_s2 = if quality_ok { raw_w_s2 } else { 0.0 };
+        let mut w_s3 = if quality_ok { raw_w_s3 } else { 0.0 };
+
+        // Beta-aware scaling: tilt exposure from high-beta names toward the portfolio average.
+        // This reduces concentration in high-beta alts without flipping positions or zeroing a
+        // long-only book; full neutrality would require an explicit BTC hedge leg.
+        let raw_pre = w_s1 + w_s2 + w_s3;
+        if cfg.enable_beta_neutralization && raw_pre.abs() > 1e-9 {
+            let beta = s1.map(|x| x.market_beta).unwrap_or(1.0);
+            if beta > 1e-9 && avg_beta > 1e-9 {
+                let factor = (avg_beta / beta).clamp(0.50, 2.00);
+                w_s1 *= factor;
+                w_s2 *= factor;
+                w_s3 *= factor;
+            }
+        }
 
         let is_downward_flush = (w_s3 > 0.0
             && s3_flush_atr_mult < 0.0
@@ -1040,6 +1130,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
         } else {
             None
         };
+        let is_carry_pair = s3_event_trigger == Some(TRIGGER_CARRY_PAIR);
         let event_trigger = if quality_ok {
             s3.and_then(|x| x.event_trigger.clone())
                 .or_else(|| s2.and_then(|x| x.event_trigger.clone()))
@@ -1048,6 +1139,19 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
         };
 
         let ctx = held_contexts.get(&asset.id).copied().unwrap_or_default();
+        // Carry pairs are market-neutral and must not be aged out by the directional regime
+        // multipliers; they are recycled on their own max-hold clock instead.
+        let w_s3 = if is_carry_pair && ctx.opened_at_ms > 0 {
+            let now_ms = bar_ts_by_asset.get(&asset.id).copied().unwrap_or(0);
+            let age_hours = (now_ms.saturating_sub(ctx.opened_at_ms)) as f64 / 3_600_000.0;
+            if now_ms > 0 && age_hours >= cfg.carry_sleeve.max_hold_hours {
+                0.0
+            } else {
+                w_s3
+            }
+        } else {
+            w_s3
+        };
         let is_chop_leg = ctx.is_chop_pair || s3_event_trigger == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
         let cur_w = round_dp(ctx.current_weight, 4);
         let loser_thresh = effective_early_loser_threshold(
@@ -1111,12 +1215,18 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
         };
         let total_regime_mult = eff_side_mult * solo_s1_chop_mult;
 
-        let w_s1 = w_s1 * total_regime_mult;
-        let w_s2 = w_s2 * total_regime_mult;
-        let w_s3 = w_s3 * total_regime_mult;
+        let (w_s1, w_s2, w_s3) = if is_carry_pair {
+            (w_s1, w_s2, w_s3)
+        } else {
+            (
+                w_s1 * total_regime_mult,
+                w_s2 * total_regime_mult,
+                w_s3 * total_regime_mult,
+            )
+        };
 
         let raw_combined_weight = round_dp(w_s1 + w_s2 + w_s3, 4);
-        let unblocked_scaled_weight = round_dp(raw_combined_weight * lev_mult, 4);
+        let unblocked_scaled_weight = round_dp(raw_combined_weight * lev_mult * vol_mult, 4);
 
         let in_cooldown = cooldown_ids.contains(&asset.id)
             || cooldown_symbols.contains(&asset.symbol.to_ascii_uppercase());
@@ -1196,11 +1306,14 @@ pub(crate) fn allocate_multi_sleeve_weights_full(
             }
         };
         let mut post_regime_weight = effective_desired_weight;
-        if regime_gate.block_new_shorts || (w_s3.abs() < 1e-6 && unconfirmed_regime_bias < 0) {
-            post_regime_weight = apply_side_block(post_regime_weight, -1.0, &mut regime_blocked);
-        }
-        if regime_gate.block_new_longs || (w_s3.abs() < 1e-6 && unconfirmed_regime_bias > 0) {
-            post_regime_weight = apply_side_block(post_regime_weight, 1.0, &mut regime_blocked);
+        if !is_carry_pair {
+            if regime_gate.block_new_shorts || (w_s3.abs() < 1e-6 && unconfirmed_regime_bias < 0) {
+                post_regime_weight =
+                    apply_side_block(post_regime_weight, -1.0, &mut regime_blocked);
+            }
+            if regime_gate.block_new_longs || (w_s3.abs() < 1e-6 && unconfirmed_regime_bias > 0) {
+                post_regime_weight = apply_side_block(post_regime_weight, 1.0, &mut regime_blocked);
+            }
         }
 
         // Block new entries or position increases when the asset is in active cooldown
@@ -4322,7 +4435,11 @@ mod tests {
         };
         let mut confirm = HashMap::new();
         let out_chop = allocate_multi_sleeve_weights_full(
-            &[a_dir_short.clone(), a_chop_short.clone(), a_dir_long.clone()],
+            &[
+                a_dir_short.clone(),
+                a_chop_short.clone(),
+                a_dir_long.clone(),
+            ],
             &s1_support,
             &HashMap::new(),
             &s3_chop,

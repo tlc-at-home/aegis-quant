@@ -9,8 +9,11 @@ use crate::allocator::{
 };
 use crate::breadth::{compute_regime_gate_state_with_chop, MarketBreadthSnapshot, MarketRegime};
 use crate::carry_momentum::evaluate_sleeve_s1_with_features;
+use crate::carry_sleeve::{evaluate_carry_sleeve, TRIGGER_CARRY_PAIR};
 use crate::chop_carry_rv::evaluate_chop_carry_rv_pairs;
-use crate::event_reversion::{evaluate_sleeve_s3_with_features, TRIGGER_CAPITULATION_FLUSH};
+use crate::event_reversion::{
+    evaluate_sleeve_s3_with_features, EventReversionMetrics, TRIGGER_CAPITULATION_FLUSH,
+};
 use crate::features::{BarCloseCache, CycleFeatureCache};
 use crate::trend_breakout::evaluate_sleeve_s2_with_features;
 use aegis_core::{
@@ -252,6 +255,71 @@ impl SignalEngine {
                     s3_map.insert(aid, chop_m);
                 }
             }
+        }
+
+        // Sleeve 4: dedicated delta-neutral funding carry pairs. Weights are merged into the
+        // existing S3 channel to avoid a schema migration; the CARRY_PAIR trigger preserves
+        // attribution and lets the allocator bypass directional regime gates for these legs.
+        let beta_by_asset: HashMap<i64, f64> = s1_map
+            .iter()
+            .map(|(&aid, m)| (aid, m.market_beta))
+            .collect();
+        let carry_pairs = evaluate_carry_sleeve(
+            assets,
+            held_contexts,
+            &self.config.carry_sleeve,
+            &beta_by_asset,
+        );
+        for pair in carry_pairs {
+            let conflict = s3_map
+                .get(&pair.long_asset_id)
+                .or_else(|| s3_map.get(&pair.short_asset_id))
+                .is_some_and(|m| m.w_s3_event_reversion.abs() > 1e-9);
+            if conflict {
+                continue;
+            }
+            let long_symbol = assets
+                .iter()
+                .find(|a| a.id == pair.long_asset_id)
+                .map(|a| a.symbol.clone())
+                .unwrap_or_default();
+            let short_symbol = assets
+                .iter()
+                .find(|a| a.id == pair.short_asset_id)
+                .map(|a| a.symbol.clone())
+                .unwrap_or_default();
+            let long_m =
+                s3_map
+                    .entry(pair.long_asset_id)
+                    .or_insert_with(|| EventReversionMetrics {
+                        asset_id: pair.long_asset_id,
+                        symbol: long_symbol.clone(),
+                        s3_funding_zscore: 0.0,
+                        s3_flush_atr_mult: 0.0,
+                        w_s3_event_reversion: 0.0,
+                        event_trigger: None,
+                        passes_quality: true,
+                    });
+            long_m.w_s3_event_reversion =
+                round_dp(long_m.w_s3_event_reversion + pair.long_weight, 6);
+            long_m.event_trigger = Some(TRIGGER_CARRY_PAIR.to_string());
+            long_m.passes_quality = true;
+            let short_m =
+                s3_map
+                    .entry(pair.short_asset_id)
+                    .or_insert_with(|| EventReversionMetrics {
+                        asset_id: pair.short_asset_id,
+                        symbol: short_symbol.clone(),
+                        s3_funding_zscore: 0.0,
+                        s3_flush_atr_mult: 0.0,
+                        w_s3_event_reversion: 0.0,
+                        event_trigger: None,
+                        passes_quality: true,
+                    });
+            short_m.w_s3_event_reversion =
+                round_dp(short_m.w_s3_event_reversion + pair.short_weight, 6);
+            short_m.event_trigger = Some(TRIGGER_CARRY_PAIR.to_string());
+            short_m.passes_quality = true;
         }
 
         let bar_ts_by_asset: HashMap<i64, i64> = features
@@ -2316,7 +2384,11 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, &c)| {
-                let open = if i == 0 { c * 1.004 } else { flag_closes[i - 1] };
+                let open = if i == 0 {
+                    c * 1.004
+                } else {
+                    flag_closes[i - 1]
+                };
                 OhlcvBar {
                     id: (i + 1) as i64,
                     asset_id: 1,
@@ -2339,7 +2411,14 @@ mod tests {
         for id in 2..=4_i64 {
             let b = build_trend_bars(id, 130.0, -0.008, 42, 1.0);
             let p = b.last().unwrap().close;
-            assets.push(sample_asset(id, &format!("BR{id}"), p, 120.0, 0.0, 20_000_000.0));
+            assets.push(sample_asset(
+                id,
+                &format!("BR{id}"),
+                p,
+                120.0,
+                0.0,
+                20_000_000.0,
+            ));
             bars_by_asset.insert(id, b);
         }
 

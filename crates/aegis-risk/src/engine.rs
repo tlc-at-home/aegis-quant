@@ -528,15 +528,32 @@ impl RiskEngine {
         open_notional_usdc: f64,
         open_stop_risk_usdc: f64,
     ) -> Result<()> {
+        self.check_portfolio_heat_and_gross_at_fill_with_risks(
+            equity_usdc,
+            open_notional_usdc,
+            &[open_stop_risk_usdc],
+        )
+    }
+
+    /// Correlation-aware portfolio heat check.
+    ///
+    /// `risks` holds the stop-risk USDC of every open or working position. The effective heat is
+    /// `sqrt(rho * (sum r)^2 + (1 - rho) * sum r^2) / equity`, which equals the sum-of-stops
+    /// measure when `rho = 1` and the independent-bets measure when `rho = 0`.
+    pub fn check_portfolio_heat_and_gross_at_fill_with_risks(
+        &self,
+        equity_usdc: f64,
+        open_notional_usdc: f64,
+        risks: &[f64],
+    ) -> Result<()> {
         if !equity_usdc.is_finite()
             || equity_usdc <= 0.0
             || !open_notional_usdc.is_finite()
             || open_notional_usdc < 0.0
-            || !open_stop_risk_usdc.is_finite()
-            || open_stop_risk_usdc < 0.0
+            || risks.iter().any(|r| !r.is_finite() || *r < 0.0)
         {
             return Err(AegisError::Validation(format!(
-                "Invalid portfolio heat/gross check inputs: equity={equity_usdc}, open_notional={open_notional_usdc}, open_stop_risk={open_stop_risk_usdc}"
+                "Invalid portfolio heat/gross check inputs: equity={equity_usdc}, open_notional={open_notional_usdc}, risks={risks:?}"
             )));
         }
 
@@ -554,7 +571,11 @@ impl RiskEngine {
             )));
         }
 
-        let heat_pct = open_stop_risk_usdc / equity_usdc;
+        let sum_risk: f64 = risks.iter().sum();
+        let sum_sq: f64 = risks.iter().map(|r| r * r).sum();
+        let rho = self.limits.portfolio_risk_correlation.clamp(0.0, 1.0);
+        let variance = rho * sum_risk * sum_risk + (1.0 - rho) * sum_sq;
+        let heat_pct = variance.sqrt() / equity_usdc;
         let max_heat = if self.limits.max_portfolio_heat_pct.is_finite()
             && self.limits.max_portfolio_heat_pct > 0.0
         {
@@ -942,10 +963,10 @@ mod tests {
 
     #[test]
     fn test_risk_parity_sizing_interacts_with_weight_and_gross_caps() {
-        // 1. Default Extreme tier: 25% single-asset cap, 2.0% per-trade risk budget
+        // 1. Default Extreme tier: 25% single-asset cap, 1.0% per-trade risk budget
         let extreme = RiskEngine::default();
         assert!((extreme.limits.max_single_asset_weight - 0.25).abs() < 1e-9);
-        assert!((extreme.limits.risk_per_trade_equity_pct - 0.02).abs() < 1e-9);
+        assert!((extreme.limits.risk_per_trade_equity_pct - 0.01).abs() < 1e-9);
 
         let mut asset = sample_sol_asset();
         asset.mark_price = 100.0;
@@ -955,7 +976,7 @@ mod tests {
         asset.lot_step_size = 0.01;
         let extreme_ledger = extreme.evaluate_ledger(1_000.0, &[]);
 
-        // On 4% stop (atr = None): risk-parity = $20 / 0.04 = $500, capped by max_single_asset_weight (0.25) to $250
+        // On 4% stop (atr = None): risk-parity = $10 / 0.04 = $250, equal to the 25% weight cap
         let ext_med = extreme.size_working_order_from_weights(
             &asset,
             0.25,
@@ -967,10 +988,10 @@ mod tests {
             None,
         );
         assert!(ext_med.approved);
-        assert!((ext_med.risk_budget_usdc - 20.0).abs() < 1e-6);
+        assert!((ext_med.risk_budget_usdc - 10.0).abs() < 1e-6);
         assert!((ext_med.target_notional_usdc - 250.0).abs() < 1.5);
 
-        // On 10% stop (atr = 10.0 / 2.2): risk-parity = $20 / 0.10 = $200 (< $250 weight cap)
+        // On 10% stop (atr = 10.0 / 2.2): risk-parity = $10 / 0.10 = $100 (< $250 weight cap)
         let ext_wide = extreme.size_working_order_from_weights(
             &asset,
             0.25,
@@ -982,18 +1003,18 @@ mod tests {
             Some(10.0 / 2.2),
         );
         assert!(ext_wide.approved);
-        assert!((ext_wide.target_notional_usdc - 200.0).abs() < 1.5);
+        assert!((ext_wide.target_notional_usdc - 100.0).abs() < 1.5);
 
-        // 2. Conservative tier (0.65x): 15% single-asset cap, 0.5% per-trade risk budget
+        // 2. Conservative tier (0.65x): 15% single-asset cap, 0.4% per-trade risk budget
         let mut cons_cfg = ConfigMap::new();
         cons_cfg.insert("risk_tier", "conservative");
         let risk = RiskEngine::from_config_map(&cons_cfg);
         assert!((risk.limits.max_single_asset_weight - 0.15).abs() < 1e-9);
-        assert!((risk.limits.risk_per_trade_equity_pct - 0.005).abs() < 1e-9);
+        assert!((risk.limits.risk_per_trade_equity_pct - 0.004).abs() < 1e-9);
         let ledger = risk.evaluate_ledger(1_000.0, &[]);
 
         // Tight 2% stop (stop_dist = 2.0 -> atr = 2.0 / 2.2):
-        // Risk-parity = $5 / 0.02 = $250, capped by max_single_asset_weight (0.15) to $150!
+        // Risk-parity = $4 / 0.02 = $200, capped by max_single_asset_weight (0.15) to $150!
         let tight = risk.size_working_order_from_weights(
             &asset,
             0.15,
@@ -1005,18 +1026,18 @@ mod tests {
             Some(2.0 / 2.2),
         );
         assert!(tight.approved);
-        assert!((tight.risk_budget_usdc - 5.0).abs() < 1e-6);
+        assert!((tight.risk_budget_usdc - 4.0).abs() < 1e-6);
         assert!((tight.target_notional_usdc - 150.0).abs() < 1.5);
 
         // Medium 4% stop (atr = None -> default 4%):
-        // Risk-parity = $5 / 0.04 = $125 (< $150 weight cap), exact 0.50% equity risk!
+        // Risk-parity = $4 / 0.04 = $100 (< $150 weight cap), exact 0.40% equity risk!
         let med =
             risk.size_working_order_from_weights(&asset, 0.15, 0.0, 0.15, 0.0, 0.0, &ledger, None);
         assert!(med.approved);
-        assert!((med.target_notional_usdc - 125.0).abs() < 1.5);
+        assert!((med.target_notional_usdc - 100.0).abs() < 1.5);
 
         // Wide 8% stop (atr = 8.0 / 2.2):
-        // Risk-parity = $5 / 0.08 = $62.50 (< $150 weight cap), exact 0.50% equity risk!
+        // Risk-parity = $4 / 0.08 = $50 (< $150 weight cap), exact 0.40% equity risk!
         let wide = risk.size_working_order_from_weights(
             &asset,
             0.15,
@@ -1028,18 +1049,33 @@ mod tests {
             Some(8.0 / 2.2),
         );
         assert!(wide.approved);
-        assert!((wide.target_notional_usdc - 62.5).abs() < 1.5);
+        assert!((wide.target_notional_usdc - 50.0).abs() < 1.5);
 
-        // ACTION_INCREASE with existing same-side weight 0.08 ($80) on 4% stop ($125 cap):
-        // Remaining add cap = $125 - $80 = $45!
+        // ACTION_INCREASE with existing same-side weight 0.08 ($80) on 4% stop ($100 cap):
+        // Remaining add cap = $100 - $80 = $20!
         let inc =
             risk.size_working_order_from_weights(&asset, 0.15, 0.08, 0.15, 0.0, 0.0, &ledger, None);
         assert!(inc.approved);
         assert!(
-            inc.target_notional_usdc <= 45.5 && inc.target_notional_usdc >= 43.0,
-            "ACTION_INCREASE must account for existing $80 notional against $125 risk-parity cap, got {}",
+            inc.target_notional_usdc <= 20.5 && inc.target_notional_usdc >= 18.0,
+            "ACTION_INCREASE must account for existing $80 notional against $100 risk-parity cap, got {}",
             inc.target_notional_usdc
         );
+    }
+
+    #[test]
+    fn test_correlation_aware_heat_diversifies_independent_bets() {
+        let risk = RiskEngine::from_config_map(&aegis_core::ConfigMap::new());
+        // Six 200 USDC stop risks: sum-of-stops heat is 12.0%, while the correlation-aware
+        // measure at rho=0.60 is about 9.8%, so a diversified book passes the 12% cap.
+        let risks = vec![200.0; 6];
+        risk.check_portfolio_heat_and_gross_at_fill_with_risks(10_000.0, 20_000.0, &risks)
+            .expect("diversified six-position book should pass the correlation-aware heat cap");
+        // A single 1,300 USDC risk is 13% of equity and must fail.
+        let single = vec![1_300.0];
+        assert!(risk
+            .check_portfolio_heat_and_gross_at_fill_with_risks(10_000.0, 20_000.0, &single)
+            .is_err());
     }
 
     #[test]

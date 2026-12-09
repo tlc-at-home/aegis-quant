@@ -2,9 +2,9 @@ name: Aegis Quant Rust CI Pipeline
 
 on:
   push:
-    branches: [ main, v2.0 ]
+    branches: [ main, v2.0, v2.1 ]
   pull_request:
-    branches: [ main, v2.0 ]
+    branches: [ main, v2.0, v2.1 ]
 
 permissions:
   contents: read

@@ -605,10 +605,12 @@ impl OrderChaser {
             compute_initial_protective_stop(side, est_fill_px, atr_opt, eff_tick, &risk.limits)
         };
         let prosp_stop_risk = (est_fill_px - prosp_stop_px).abs() * prosp_qty;
-        risk.check_portfolio_heat_and_gross_at_fill(
+        let mut heat_risks: Vec<f64> = exp.stop_risk_by_asset.values().copied().collect();
+        heat_risks.push(prosp_stop_risk);
+        risk.check_portfolio_heat_and_gross_at_fill_with_risks(
             eff_equity,
             exp.total_gross_notional_usdc + prosp_notional,
-            exp.total_stop_risk_usdc + prosp_stop_risk,
+            &heat_risks,
         )
     }
 

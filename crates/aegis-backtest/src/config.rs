@@ -18,6 +18,9 @@ pub struct BacktestConfig {
     pub maker_fee_bps: f64,
     pub taker_fee_bps: f64,
     pub slippage_bps: f64,
+    /// Multiplies maker fee, taker fee, and slippage for cost-stress testing (1.0 = base).
+    #[serde(default = "default_cost_stress_mult")]
+    pub cost_stress_mult: f64,
     pub stop_out_cooldown_bars: usize,
     #[serde(default)]
     pub stop_out_cooldown_override_bars: Option<usize>,
@@ -67,6 +70,10 @@ pub struct BacktestConfig {
 
 fn default_timeframe() -> String {
     "4h".to_string()
+}
+
+fn default_cost_stress_mult() -> f64 {
+    1.0
 }
 
 fn default_true() -> bool {
@@ -131,7 +138,8 @@ impl Default for BacktestConfig {
             timeframe: default_timeframe(),
             maker_fee_bps: 1.5,
             taker_fee_bps: 4.5,
-            slippage_bps: 2.0,
+            slippage_bps: 4.0,
+            cost_stress_mult: 1.0,
             stop_out_cooldown_bars: 4,
             stop_out_cooldown_override_bars: None,
             allocator: AllocatorConfig::default(),
@@ -164,6 +172,9 @@ impl BacktestConfig {
     pub fn from_config_map(cfg: &ConfigMap, days: usize) -> Self {
         let allocator = AllocatorConfig::from_config_map(cfg);
         let risk_limits = RiskLimitsConfig::from_config_map(cfg);
+        let cost_stress_mult = cfg
+            .get_f64("backtest_cost_stress_mult", 1.0)
+            .clamp(1.0, 5.0);
         Self {
             initial_equity_usdc: cfg
                 .get_f64("initial_paper_equity_usdc", 10_000.0)
@@ -172,9 +183,10 @@ impl BacktestConfig {
             days: days.max(5),
             warmup_bars: cfg.get_i64("backtest_warmup_bars", 24).clamp(1, 500) as usize,
             timeframe: cfg.get_str("signal_timeframe", "4h"),
-            maker_fee_bps: risk_limits.maker_fee_bps,
-            taker_fee_bps: risk_limits.taker_fee_bps,
-            slippage_bps: 2.0,
+            maker_fee_bps: risk_limits.maker_fee_bps * cost_stress_mult,
+            taker_fee_bps: risk_limits.taker_fee_bps * cost_stress_mult,
+            slippage_bps: 4.0 * cost_stress_mult,
+            cost_stress_mult,
             stop_out_cooldown_bars: 4,
             stop_out_cooldown_override_bars: None,
             allocator,
@@ -374,6 +386,16 @@ pub struct SensitivityGridReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cost_stress_multiplier_scales_fees_and_slippage() {
+        let mut cfg = ConfigMap::from_defaults();
+        cfg.insert("backtest_cost_stress_mult", "3.0");
+        let bt = BacktestConfig::from_config_map(&cfg, 30);
+        assert!((bt.maker_fee_bps - 4.5).abs() < 1e-9);
+        assert!((bt.taker_fee_bps - 13.5).abs() < 1e-9);
+        assert!((bt.slippage_bps - 12.0).abs() < 1e-9);
+    }
 
     #[test]
     fn test_backtest_config_warmup_bars_from_config_map_clamping() {

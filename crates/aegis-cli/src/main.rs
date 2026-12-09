@@ -2234,9 +2234,7 @@ mod tests {
         assert!(cfg.get_bool("funding_entry_timing_enabled", false));
         assert_eq!(cfg.get_usize("max_entries_per_bar", 0), 2);
         assert!(cfg.get_bool("chop_exit_counter_breadth_directional", false));
-        assert!(
-            (cfg.get_f64("chop_directional_short_exit_breadth", -1.0) - 0.58).abs() < 1e-9
-        );
+        assert!((cfg.get_f64("chop_directional_short_exit_breadth", -1.0) - 0.58).abs() < 1e-9);
         assert_eq!(cfg.get_i64("regime_entry_confirm_bars", 0), 2);
         assert!((cfg.get_f64("max_entry_72h_extension_pct", -1.0) - 0.12).abs() < 1e-9);
 

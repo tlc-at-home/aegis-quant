@@ -674,6 +674,7 @@ pub struct ActiveExposureAndHeat {
     pub total_stop_risk_usdc: f64,
     pub gross_by_asset_usdc: HashMap<i64, f64>,
     pub signed_notional_by_asset_usdc: HashMap<i64, f64>,
+    pub stop_risk_by_asset: HashMap<i64, f64>,
 }
 
 /// Computes active gross exposure, per-asset exposure, and portfolio stop-risk heat counting both
@@ -743,7 +744,9 @@ pub fn compute_active_exposure_and_heat_with_db(
         } else {
             h.entry_price.max(0.0) * eff_default_stop
         };
-        out.open_stop_risk_usdc += (risk_per_unit * h.quantity.max(0.0)).max(0.0);
+        let open_risk = (risk_per_unit * h.quantity.max(0.0)).max(0.0);
+        out.open_stop_risk_usdc += open_risk;
+        *out.stop_risk_by_asset.entry(h.asset_id).or_insert(0.0) += open_risk;
     }
 
     for o in ordered {
@@ -772,7 +775,9 @@ pub fn compute_active_exposure_and_heat_with_db(
         let stop_pct = stored_stop_pct
             .or_else(|| open_stop_pct_by_asset.get(&o.asset_id).copied())
             .unwrap_or(eff_default_stop);
-        out.working_stop_risk_usdc += (notional * stop_pct).max(0.0);
+        let working_risk = (notional * stop_pct).max(0.0);
+        out.working_stop_risk_usdc += working_risk;
+        *out.stop_risk_by_asset.entry(o.asset_id).or_insert(0.0) += working_risk;
     }
 
     out.total_gross_notional_usdc = out.open_notional_usdc + out.working_notional_usdc;
@@ -3138,9 +3143,7 @@ impl ExecutionEngine {
         let max_entry_oracle_deviation_pct = cfg
             .get_f64("max_entry_oracle_deviation_pct", 0.015)
             .clamp(0.001, 0.25);
-        let max_entry_mark_mid_bps = cfg
-            .get_f64("max_entry_mark_mid_bps", 0.0)
-            .clamp(0.0, 500.0);
+        let max_entry_mark_mid_bps = cfg.get_f64("max_entry_mark_mid_bps", 0.0).clamp(0.0, 500.0);
         let min_l2_depth_mult = cfg
             .get_f64("min_entry_l2_depth_mult", DEFAULT_MIN_L2_DEPTH_MULT)
             .max(0.0);
@@ -3383,11 +3386,14 @@ impl ExecutionEngine {
             } else {
                 plan.target_notional_usdc * eff_risk.limits.protective_stop_default_pct
             };
+            let mut heat_risks: Vec<f64> =
+                active_exp.stop_risk_by_asset.values().copied().collect();
+            heat_risks.push(prosp_stop_risk);
             if eff_risk
-                .check_portfolio_heat_and_gross_at_fill(
+                .check_portfolio_heat_and_gross_at_fill_with_risks(
                     sizing_equity,
                     active_exp.total_gross_notional_usdc + plan.target_notional_usdc,
-                    active_exp.total_stop_risk_usdc + prosp_stop_risk,
+                    &heat_risks,
                 )
                 .is_err()
             {

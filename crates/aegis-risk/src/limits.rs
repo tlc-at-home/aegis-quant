@@ -38,6 +38,8 @@ pub struct RiskLimitsConfig {
     pub risk_per_trade_equity_pct: f64,
     #[serde(default = "default_max_portfolio_heat_pct")]
     pub max_portfolio_heat_pct: f64,
+    #[serde(default = "default_portfolio_risk_correlation")]
+    pub portfolio_risk_correlation: f64,
     #[serde(default = "default_min_equity_halt_usdc")]
     pub min_equity_halt_usdc: f64,
     #[serde(default)]
@@ -94,6 +96,10 @@ fn default_max_portfolio_heat_pct() -> f64 {
     0.12
 }
 
+fn default_portfolio_risk_correlation() -> f64 {
+    0.60
+}
+
 fn default_min_equity_halt_usdc() -> f64 {
     50.0
 }
@@ -138,8 +144,9 @@ impl Default for RiskLimitsConfig {
             breakeven_lock_r: 0.05,
             stagnation_time_stop_hours: 12.0,
             stagnation_min_mfe_r: 0.35,
-            risk_per_trade_equity_pct: 0.02,
+            risk_per_trade_equity_pct: 0.01,
             max_portfolio_heat_pct: 0.12,
+            portfolio_risk_correlation: 0.60,
             min_equity_halt_usdc: 50.0,
             max_protective_stop_pct: 0.0,
             max_take_profit_pct: 0.0,
@@ -203,6 +210,9 @@ impl RiskLimitsConfig {
             max_portfolio_heat_pct: cfg
                 .get_f64("max_portfolio_heat_pct", 0.12)
                 .clamp(0.01, 1.00),
+            portfolio_risk_correlation: cfg
+                .get_f64("portfolio_risk_correlation", 0.60)
+                .clamp(0.0, 1.0),
             min_equity_halt_usdc: cfg
                 .get_f64("min_equity_halt_usdc", 50.0)
                 .clamp(1.0, 100_000.0),
@@ -230,7 +240,7 @@ impl RiskLimitsConfig {
             chop_carry_hold_min_rate_hourly: cfg
                 .get_f64("chop_max_adverse_funding_hourly", 0.00025)
                 .clamp(0.0, 0.01),
-            chop_exit_cooldown_sec: cfg.get_i64("chop_exit_cooldown_sec", 300).clamp(0, 86_400),
+            chop_exit_cooldown_sec: cfg.get_i64("chop_exit_cooldown_sec", 1800).clamp(0, 86_400),
             allow_sub_1r_tp: false,
         }
     }
@@ -619,7 +629,7 @@ mod tests {
         assert!((defaults.breakeven_lock_r - 0.05).abs() < 1e-9);
         assert!((defaults.stagnation_time_stop_hours - 12.0).abs() < 1e-9);
         assert!((defaults.stagnation_min_mfe_r - 0.35).abs() < 1e-9);
-        assert!((defaults.risk_per_trade_equity_pct - 0.02).abs() < 1e-9);
+        assert!((defaults.risk_per_trade_equity_pct - 0.01).abs() < 1e-9);
         assert!((defaults.max_portfolio_heat_pct - 0.12).abs() < 1e-9);
         assert!((defaults.min_equity_halt_usdc - 50.0).abs() < 1e-9);
         assert_eq!(defaults.max_protective_stop_pct, 0.0);
@@ -640,7 +650,7 @@ mod tests {
         let empty_cfg = ConfigMap::new();
         let from_empty = RiskLimitsConfig::from_config_map(&empty_cfg);
         assert!((from_empty.max_single_asset_weight - 0.25).abs() < 1e-9);
-        assert!((from_empty.risk_per_trade_equity_pct - 0.02).abs() < 1e-9);
+        assert!((from_empty.risk_per_trade_equity_pct - 0.01).abs() < 1e-9);
         assert!((from_empty.stagnation_time_stop_hours - 12.0).abs() < 1e-9);
         assert!((from_empty.max_portfolio_heat_pct - 0.12).abs() < 1e-9);
         assert!((from_empty.take_profit_atr_mult - 2.8).abs() < 1e-9);
@@ -652,10 +662,10 @@ mod tests {
 
         // Tier-aware fallback when risk_per_trade_equity_pct / max_single_asset_weight absent
         for (tier_str, exp_risk, exp_weight) in [
-            ("conservative", 0.005, 0.15),
-            ("standard", 0.010, 0.15),
-            ("aggressive", 0.015, 0.20),
-            ("extreme", 0.020, 0.25),
+            ("conservative", 0.004, 0.15),
+            ("standard", 0.006, 0.15),
+            ("aggressive", 0.008, 0.20),
+            ("extreme", 0.010, 0.25),
         ] {
             let mut tier_cfg = ConfigMap::new();
             tier_cfg.insert("risk_tier", tier_str);

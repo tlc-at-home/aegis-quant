@@ -22,6 +22,30 @@ use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Causal EWMA of hourly funding over the available bar history (span ~24 bars).
+/// Falls back to the venue's spot rate when no finite bar funding is available.
+fn compute_funding_ewma(bars: &[OhlcvBar], spot: f64) -> f64 {
+    let mut ewma = spot;
+    let mut have = false;
+    let alpha = 2.0 / 25.0;
+    for b in bars {
+        if !b.funding_rate.is_finite() {
+            continue;
+        }
+        if !have {
+            ewma = b.funding_rate;
+            have = true;
+        } else {
+            ewma += alpha * (b.funding_rate - ewma);
+        }
+    }
+    if ewma.is_finite() {
+        ewma
+    } else {
+        spot
+    }
+}
+
 /// Per-asset consecutive bar confirmation state for Lever N2 signal-exit hysteresis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitConfirmState {
@@ -769,6 +793,7 @@ pub struct PrecomputedAssetFeatures {
     pub unfloored_atr_1h: f64,
     pub er_12h: Option<f64>,
     pub er_24h: Option<f64>,
+    pub funding_ewma_hourly: f64,
 }
 
 /// Alias matching the v2 Mainnet-Hardened live per-asset feature bundle naming.
@@ -973,6 +998,8 @@ impl CycleFeatureCache {
                 }
             }
 
+            let funding_ewma_hourly = compute_funding_ewma(bars, asset.funding_rate_hourly);
+
             per_asset.insert(
                 asset.id,
                 PrecomputedAssetFeatures {
@@ -1009,6 +1036,7 @@ impl CycleFeatureCache {
                     unfloored_atr_1h,
                     er_12h,
                     er_24h,
+                    funding_ewma_hourly,
                 },
             );
         }

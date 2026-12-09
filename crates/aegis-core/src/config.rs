@@ -71,10 +71,10 @@ impl RiskTier {
 
     pub fn default_risk_per_trade_equity_pct(&self, custom_mult: Option<f64>) -> f64 {
         match self {
-            Self::Conservative => 0.005,
-            Self::Standard => 0.010,
-            Self::Aggressive => 0.015,
-            Self::Extreme => 0.020,
+            Self::Conservative => 0.004,
+            Self::Standard => 0.006,
+            Self::Aggressive => 0.008,
+            Self::Extreme => 0.010,
             Self::Custom => (0.010
                 * custom_mult
                     .filter(|v| v.is_finite() && *v > 0.0)
@@ -462,12 +462,12 @@ pub fn default_v2_system_config_seeds(
         ("signal_exit_min_net_profit_pct", "0.0025", "float", "Minimum estimated net profit fraction of entry notional (0.25% default) required before signal CLOSE may exit an open position when profit_gate_signal_exits=true"),
         ("max_entry_spread_bps", "10.0", "float", "Maximum allowed L2 bid-ask spread in basis points for new WORKING orders (10.0 bps default)"),
         ("max_entry_oracle_deviation_pct", "0.015", "float", "Maximum fractional divergence allowed between entry mid/mark price and oracle price (1.5% default)"),
-        ("max_entry_mark_mid_bps", "0.0", "float", "Maximum mark-vs-mid dislocation in basis points allowed for fresh non-chop entries (0.0 disables; 40.0 recommended)"),
+        ("max_entry_mark_mid_bps", "40.0", "float", "Maximum mark-vs-mid dislocation in basis points allowed for fresh non-chop entries (0.0 disables; 40.0 recommended)"),
         ("min_entry_l2_depth_mult", "1.5", "float", "Minimum 15bps L2 book depth multiplier relative to target order notional on both sides"),
         ("min_entry_l2_depth_usdc", "150.0", "float", "Minimum absolute 15bps L2 book depth floor in USDC on both bid and ask sides"),
         ("max_daily_drawdown_pct", "0.15", "float", "Maximum 24h peak-to-trough uncapped equity drawdown fraction before halting new entries"),
         ("min_equity_halt_usdc", "50.0", "float", "Minimum live equity floor in USDC below which ruin-halt blocks all new entries (R14-M12)"),
-        ("risk_per_trade_equity_pct", "0.02", "float", "Risk-parity per-trade equity risk budget fraction (2.0% extreme default; 0.0 disables risk-parity cap)"),
+        ("risk_per_trade_equity_pct", "0.01", "float", "Risk-parity per-trade equity risk budget fraction (1.0% extreme default; matches the 25% weight cap at a 4% stop; 0.0 disables the cap)"),
         ("max_portfolio_heat_pct", "0.12", "float", "Maximum aggregate open stop-loss risk as a fraction of equity (12% default)"),
         ("auto_deleverage_confirm_ticks", "2", "int", "Consecutive breach ticks required before AUTO_DELEVERAGE closes OPEN holdings (1-5)"),
         ("scanner_interval_ms", "3000", "int", "Full-exchange 150+ perp scanner cadence in milliseconds (3s)"),
@@ -486,6 +486,19 @@ pub fn default_v2_system_config_seeds(
         ("s1_carry_mom_budget", "0.45", "float", "Sleeve 1 (Cross-Sectional Carry-Momentum & Beta Hedge) base portfolio weight budget"),
         ("s2_trend_breakout_budget", "0.40", "float", "Sleeve 2 (Breadth-Confirmed Multi-Speed Trend & Live 3s Breakout) base portfolio weight budget"),
         ("s3_event_reversion_budget", "0.10", "float", "Sleeve 3 (Live Capitulation Flush & Funding Dislocation) base portfolio weight budget"),
+        ("enable_carry_sleeve", "true", "bool", "Enable the dedicated delta-neutral funding carry sleeve (Sleeve 4)"),
+        ("s4_carry_budget", "0.15", "float", "Sleeve 4 delta-neutral carry sleeve gross portfolio weight budget (0.15 default)"),
+        ("carry_max_pairs", "2", "int", "Maximum simultaneous delta-neutral carry pairs (1-4)"),
+        ("carry_min_spread_bps", "10.0", "float", "Minimum long/short hourly funding spread in bps required to open a carry pair"),
+        ("carry_max_pair_beta_gap", "0.25", "float", "Maximum absolute market-beta gap between the two legs of a carry pair"),
+        ("carry_min_oi_usdc", "15000000.0", "float", "Minimum open interest in USDC for carry-pair candidates ($15M)"),
+        ("carry_min_day_volume_usdc", "2000000.0", "float", "Minimum 24h USDC volume for carry-pair candidates ($2M)"),
+        ("carry_max_hold_hours", "120.0", "float", "Maximum hold hours before recycling a carry pair (5 days)"),
+        ("enable_beta_neutralization", "true", "bool", "Scale same-side exposure on high-beta names toward the portfolio beta-neutral projection"),
+        ("portfolio_vol_target", "0.30", "float", "Target annualised portfolio volatility for the gross multiplier (0 disables)"),
+        ("vol_target_min_mult", "0.40", "float", "Minimum volatility-target gross multiplier"),
+        ("vol_target_max_mult", "1.40", "float", "Maximum volatility-target gross multiplier"),
+        ("portfolio_risk_correlation", "0.60", "float", "Average pairwise correlation used for correlation-aware portfolio heat (0-1)"),
         ("enable_chop_carry_rv", "true", "bool", "Enable RotationalChop regime detection and Sleeve 3 market-neutral EMA24 dispersion + carry pairs"),
         ("chop_er_enter_threshold", "0.34", "float", "Universe 12h Kaufman Efficiency Ratio threshold at or below which RotationalChop activates"),
         ("chop_er_exit_threshold", "0.42", "float", "Universe 12h Kaufman Efficiency Ratio threshold above which RotationalChop exits (hysteresis)"),
@@ -505,9 +518,9 @@ pub fn default_v2_system_config_seeds(
         ("chop_testnet_min_oi_usdc", "50000.0", "float", "Minimum open interest in USDC required for TESTNET/PAPER chop pair candidates ($50k)"),
         ("chop_min_max_leverage", "10.0", "float", "Minimum exchange max_leverage required for Tier-1 chop pair candidates (10x)"),
         ("chop_max_hold_hours", "18.0", "float", "Maximum hold hours before recycling non-carry-earning CHOP_CARRY_RV_PAIR legs"),
-        ("chop_exit_cooldown_sec", "300", "int", "Minimum post-exit cooldown in seconds for CHOP_CARRY_RV_PAIR legs across TP, stop-out, signal close, and exchange-flat exits (1800 recommended)"),
-        ("chop_max_oracle_basis_bps", "0.0", "float", "Maximum mark-vs-oracle basis in bps permitted for CHOP_CARRY_RV_PAIR pool admission (0.0 falls back to max_entry_oracle_deviation_pct; 100.0 recommended)"),
-        ("chop_max_mark_mid_bps", "0.0", "float", "Maximum mark-vs-mid dislocation in bps permitted for CHOP_CARRY_RV_PAIR pool admission (0.0 disables; 40.0 recommended)"),
+        ("chop_exit_cooldown_sec", "1800", "int", "Minimum post-exit cooldown in seconds for CHOP_CARRY_RV_PAIR legs across TP, stop-out, signal close, and exchange-flat exits (1800 recommended)"),
+        ("chop_max_oracle_basis_bps", "100.0", "float", "Maximum mark-vs-oracle basis in bps permitted for CHOP_CARRY_RV_PAIR pool admission (0.0 falls back to max_entry_oracle_deviation_pct; 100.0 recommended)"),
+        ("chop_max_mark_mid_bps", "40.0", "float", "Maximum mark-vs-mid dislocation in bps permitted for CHOP_CARRY_RV_PAIR pool admission (0.0 disables; 40.0 recommended)"),
         ("chop_testnet_max_abs_funding_hourly", "0.0", "float", "Testnet/paper distress filter: max absolute hourly funding rate allowed on chop pair candidates (0.0 disables; 0.00060 recommended)"),
         ("chop_unhedged_max_hold_hours", "0.0", "float", "Maximum hold hours to retain an unhedged CHOP_CARRY_RV_PAIR leg when no opposite hedge exists (0.0 disables; 2.0 recommended)"),
         ("chop_suppress_in_bear_breadth", "false", "bool", "Suppress RotationalChop activation when underlying macro breadth is BearContraction"),
@@ -515,10 +528,10 @@ pub fn default_v2_system_config_seeds(
         ("chop_directional_short_exit_breadth", "0.55", "float", "Breadth threshold at or above which non-chop directional SHORTs close inside RotationalChop (symmetric 1.0 - x closes LONGs)"),
         ("regime_entry_confirm_bars", "1", "int", "Consecutive closed bars in a new Bull/Bear macro regime bias before opening fresh directional S1/S2 entries (1-6)"),
         ("require_s2_confirm_longs_outside_bull", "false", "bool", "Require S2 bullish trend alignment (> 0) for fresh non-S3 LONG entries outside bull regimes"),
-        ("solo_s1_max_weight", "0.0", "float", "Maximum post-leverage weight cap for unconfirmed solo-S1 entries when S2 trend alignment is 0 (0.0 disables; 0.10 recommended)"),
-        ("max_entry_24h_extension_pct", "0.0", "float", "Maximum same-direction 24h price extension fraction allowed for fresh non-S3 entries (0.0 disables; 0.07 recommended)"),
+        ("solo_s1_max_weight", "0.10", "float", "Maximum post-leverage weight cap for unconfirmed solo-S1 entries when S2 trend alignment is 0 (0.0 disables; 0.10 recommended)"),
+        ("max_entry_24h_extension_pct", "0.07", "float", "Maximum same-direction 24h price extension fraction allowed for fresh non-S3 entries (0.0 disables; 0.07 recommended)"),
         ("max_entry_72h_extension_pct", "0.0", "float", "Maximum same-direction 72h range-extreme extension fraction allowed for fresh non-S3 entries when near 72h extreme (0.0 disables; 0.12 recommended)"),
-        ("max_entry_ema24_atr_dev", "0.0", "float", "Maximum same-direction EMA24 ATR-deviation multiple allowed for fresh non-S3 entries (0.0 disables; 2.5 recommended)"),
+        ("max_entry_ema24_atr_dev", "2.5", "float", "Maximum same-direction EMA24 ATR-deviation multiple allowed for fresh non-S3 entries (0.0 disables; 2.5 recommended)"),
         ("short_bottom_guard_mode", "disjunctive", "string", "Short range-bottom guard mode for S1/S2 ('disjunctive' baseline, 'bear_conjunctive' recommended for BearContraction bear-flag continuation, or 'conjunctive')"),
         ("enable_breadth_regime_gate", "true", "bool", "Gate counter-regime short/long entries when market breadth signals strong expansion/contraction"),
         ("breadth_bull_block_shorts_threshold", "0.68", "float", "Bullish breadth threshold above which counter-regime short entries are blocked"),
@@ -531,20 +544,20 @@ pub fn default_v2_system_config_seeds(
         ("hysteresis_s1_support_composite_threshold", "0.025", "float", "Held-position S1 composite support threshold"),
         ("protective_stop_atr_mult", "2.2", "float", "Protective trailing stop distance multiplier in ATR units"),
         ("protective_stop_default_pct", "0.04", "float", "Default protective stop distance fraction of entry price (4.0%)"),
-        ("max_protective_stop_pct", "0.0", "float", "Maximum protective 1R stop distance fraction of reference price (0.0 disables cap; 0.055 recommended)"),
+        ("max_protective_stop_pct", "0.055", "float", "Maximum protective 1R stop distance fraction of reference price (0.0 disables cap; 0.055 recommended)"),
         ("breakeven_trigger_r", "0.40", "float", "MFE excursion multiple in R-units activating the breakeven stop lock"),
         ("breakeven_trigger_max_pct", "0.0", "float", "Maximum excursion fraction of entry price required to arm Tier-1 profit-lock (0.0 disables cap; 0.018 recommended)"),
         ("breakeven_lock_r", "0.05", "float", "Profit lock multiple in R-units applied when breakeven tier activates"),
         ("breakeven_min_lock_pct", "0.0", "float", "Minimum fee-safe profit-lock distance fraction from entry price once excursion >= 2x floor (0.0-0.05)"),
-        ("profit_lock_tier2_trigger_pct", "0.0", "float", "Mid-runner MFE excursion fraction arming Tier-2 percentage profit-lock (0.0 disables; 0.025 recommended)"),
-        ("profit_lock_tier2_floor_pct", "0.0", "float", "Minimum profit-lock distance fraction locked when Tier-2 triggers (0.0 disables; 0.010 recommended)"),
-        ("profit_lock_tier3_trigger_pct", "0.0", "float", "Strong-runner MFE excursion fraction arming Tier-3 percentage profit-lock (0.0 disables; 0.036 recommended)"),
-        ("profit_lock_tier3_floor_pct", "0.0", "float", "Minimum profit-lock distance fraction locked when Tier-3 triggers (0.0 disables; 0.020 recommended)"),
+        ("profit_lock_tier2_trigger_pct", "0.025", "float", "Mid-runner MFE excursion fraction arming Tier-2 percentage profit-lock (0.0 disables; 0.025 recommended)"),
+        ("profit_lock_tier2_floor_pct", "0.010", "float", "Minimum profit-lock distance fraction locked when Tier-2 triggers (0.0 disables; 0.010 recommended)"),
+        ("profit_lock_tier3_trigger_pct", "0.036", "float", "Strong-runner MFE excursion fraction arming Tier-3 percentage profit-lock (0.0 disables; 0.036 recommended)"),
+        ("profit_lock_tier3_floor_pct", "0.020", "float", "Minimum profit-lock distance fraction locked when Tier-3 triggers (0.0 disables; 0.020 recommended)"),
         ("stagnation_time_stop_hours", "12.0", "float", "Hours open below stagnation_min_mfe_r before closing stagnant position (0 disables)"),
         ("stagnation_min_mfe_r", "0.35", "float", "Minimum MFE in R-units required to keep a trade exempt from stagnation time-stop"),
         ("take_profit_atr_mult", "2.8", "float", "Take-profit target distance multiplier in ATR units (~1.27x reward-to-risk vs 2.2x ATR stop)"),
         ("take_profit_default_pct", "0.055", "float", "Default take-profit target distance fraction of entry price (5.5%)"),
-        ("max_take_profit_pct", "0.0", "float", "Maximum take-profit target distance fraction of reference price (0.0 disables cap; 0.085 recommended)"),
+        ("max_take_profit_pct", "0.085", "float", "Maximum take-profit target distance fraction of reference price (0.0 disables cap; 0.085 recommended)"),
         ("stop_out_cooldown_sec", "1800", "int", "Post-stop-out asset cooldown duration in seconds (30 minutes)"),
         ("max_alo_chase_ticks", "3", "int", "Maximum 1-second ALO maker limit chase attempts before IOC crossing or cancel"),
         ("alo_chase_threshold_bps", "8.0", "float", "Mid-price drift threshold in basis points triggering a 1s ALO limit price chase"),
@@ -562,6 +575,7 @@ pub fn default_v2_system_config_seeds(
         ("hl_rest_weight_limit_per_min", "900", "int", "Self-imposed Hyperliquid REST weight budget per minute (300-1150)"),
         ("candle_refresh_max_assets", "30", "int", "Maximum non-active top-volume assets refreshed per candle cycle"),
         ("backtest_warmup_bars", "24", "int", "Number of warmup bars preceding backtest evaluation window (1-500)"),
+        ("backtest_cost_stress_mult", "1.0", "float", "Cost-stress multiplier applied to backtest maker/taker fees and slippage (1.0-5.0)"),
         ("signal_timeframe", "4h", "string", "Canonical bar timeframe used for multi-sleeve signal generation and ATR stops (1m, 5m, 15m, 1h, 4h, 1d)"),
         ("wall_clock_normalize_indicators", "true", "bool", "Normalize indicator lookbacks by bar duration wall-clock time across timeframes"),
         ("s3_strict_admission_enabled", "true", "bool", "Enforce strict Sleeve 3 capitulation flush and funding dislocation admission filters"),
@@ -572,19 +586,19 @@ pub fn default_v2_system_config_seeds(
         ("reduce_min_net_edge_bps", "8.0", "float", "Minimum net profit edge in basis points above round-trip fees required for non-emergency ACTION_REDUCE trims (8.0 bps default)"),
         ("enforce_slot_spread_weight_cap", "false", "bool", "Cap per-position weight by slot-spread leverage quota when enabled"),
         ("max_entries_per_bar", "0", "int", "Maximum new entries permitted per signal bar (0 disables bar-level cap)"),
-        ("enable_regime_budget_multipliers", "false", "bool", "Apply directional regime multipliers in chop and neutral breadth regimes"),
+        ("enable_regime_budget_multipliers", "true", "bool", "Apply directional regime multipliers in chop and neutral breadth regimes"),
         ("chop_long_weight_mult", "0.50", "float", "Long target weight multiplier in CHOP regime when regime budget multipliers are enabled"),
         ("chop_short_weight_mult", "0.65", "float", "Short target weight multiplier in CHOP regime when regime budget multipliers are enabled"),
         ("neutral_long_weight_mult", "0.65", "float", "Long target weight multiplier in NEUTRAL regime when regime budget multipliers are enabled"),
         ("signal_exit_confirm_bars", "1", "int", "Consecutive signal bars required to confirm a signal-driven close exit (1-5)"),
         ("suppress_direct_flips", "false", "bool", "Close existing position instead of direct single-step side flip when true"),
-        ("max_net_exposure_ratio_of_gross", "1.0", "float", "Maximum allowed net exposure as a fraction of total gross exposure (0.10-1.0)"),
-        ("maker_first_low_urgency_entries", "false", "bool", "Prefer resting maker-only post-only entries for low-urgency rebalances"),
+        ("max_net_exposure_ratio_of_gross", "0.6", "float", "Maximum allowed net exposure as a fraction of total gross exposure (0.10-1.0)"),
+        ("maker_first_low_urgency_entries", "true", "bool", "Prefer resting maker-only post-only entries for low-urgency rebalances"),
         ("maker_only_rest_ttl_ms", "60000", "int", "Maximum resting TTL in milliseconds for maker-only low-urgency entries (5000-600000)"),
-        ("funding_entry_timing_enabled", "false", "bool", "Defer entries shortly before adverse hourly funding settlement when enabled"),
+        ("funding_entry_timing_enabled", "true", "bool", "Defer entries shortly before adverse hourly funding settlement when enabled"),
         ("funding_entry_defer_min_rate_hourly", "0.0001", "float", "Minimum adverse hourly funding rate threshold triggering entry deferral (0.0-0.05)"),
         ("funding_entry_defer_window_sec", "900", "int", "Seconds before hourly funding settlement within which adverse entries are deferred (0-3600)"),
-        ("max_adverse_entry_funding_rate_hourly", "0.0", "float", "Hard ceiling on adverse hourly funding rate blocking non-S3 entries (0.0 disables hard cap; 0.0003 recommended)"),
+        ("max_adverse_entry_funding_rate_hourly", "0.0003", "float", "Hard ceiling on adverse hourly funding rate blocking non-S3 entries (0.0 disables hard cap; 0.0003 recommended)"),
         ("hl_websocket_enabled", "true", "bool", "Enable 2-connection Hyperliquid WebSocket Market+User cache with REST fallback"),
         ("retention_snapshots_days", "7", "int", "Days to retain intraday portfolio_snapshots (daily YTD anchors preserved 400d)"),
         ("retention_telemetry_days", "14", "int", "Days to retain telemetry_logs rows"),
@@ -748,7 +762,9 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "require_s2_confirm_longs_outside_bull"
         | "chop_suppress_in_bear_breadth"
         | "chop_exit_counter_breadth_directional"
-        | "enforce_cross_margin_before_entry" => {
+        | "enforce_cross_margin_before_entry"
+        | "enable_carry_sleeve"
+        | "enable_beta_neutralization" => {
             parse_bool_strict(clean_key, clean_val)?;
         }
         "signal_timeframe" => {
@@ -1052,6 +1068,16 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "candle_refresh_max_assets" => {
             parse_i64_bounded(clean_key, clean_val, 5, 150)?;
         }
+        "backtest_cost_stress_mult" => {
+            let v = clean_val.parse::<f64>().map_err(|_| {
+                AegisError::Validation(format!("Invalid backtest_cost_stress_mult: {clean_val}"))
+            })?;
+            if !v.is_finite() || !(1.0..=5.0).contains(&v) {
+                return Err(AegisError::Validation(format!(
+                    "backtest_cost_stress_mult must be between 1.0 and 5.0, got {clean_val}"
+                )));
+            }
+        }
         "backtest_warmup_bars" => {
             parse_i64_bounded(clean_key, clean_val, 1, 500)?;
         }
@@ -1120,6 +1146,36 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         }
         "max_net_exposure_ratio_of_gross" => {
             parse_f64_bounded(clean_key, clean_val, 0.10, 1.0)?;
+        }
+        "portfolio_risk_correlation" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1.0)?;
+        }
+        "portfolio_vol_target" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 2.0)?;
+        }
+        "vol_target_min_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 0.10, 1.0)?;
+        }
+        "vol_target_max_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 3.0)?;
+        }
+        "s4_carry_budget" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.60)?;
+        }
+        "carry_max_pairs" => {
+            parse_i64_bounded(clean_key, clean_val, 1, 4)?;
+        }
+        "carry_min_spread_bps" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 200.0)?;
+        }
+        "carry_max_pair_beta_gap" => {
+            parse_f64_bounded(clean_key, clean_val, 0.05, 1.0)?;
+        }
+        "carry_min_oi_usdc" | "carry_min_day_volume_usdc" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1_000_000_000.0)?;
+        }
+        "carry_max_hold_hours" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 720.0)?;
         }
         "maker_only_rest_ttl_ms" => {
             parse_i64_bounded(clean_key, clean_val, 5_000, 600_000)?;
@@ -1311,9 +1367,9 @@ mod tests {
         assert_eq!(find("chop_testnet_min_oi_usdc"), Some("50000.0"));
         assert_eq!(find("chop_min_max_leverage"), Some("10.0"));
         assert_eq!(find("chop_max_hold_hours"), Some("18.0"));
-        assert_eq!(find("chop_exit_cooldown_sec"), Some("300"));
-        assert_eq!(find("chop_max_oracle_basis_bps"), Some("0.0"));
-        assert_eq!(find("chop_max_mark_mid_bps"), Some("0.0"));
+        assert_eq!(find("chop_exit_cooldown_sec"), Some("1800"));
+        assert_eq!(find("chop_max_oracle_basis_bps"), Some("100.0"));
+        assert_eq!(find("chop_max_mark_mid_bps"), Some("40.0"));
         assert_eq!(find("chop_testnet_max_abs_funding_hourly"), Some("0.0"));
         assert_eq!(find("chop_unhedged_max_hold_hours"), Some("0.0"));
         assert_eq!(find("chop_suppress_in_bear_breadth"), Some("false"));
@@ -1321,16 +1377,16 @@ mod tests {
         assert_eq!(find("chop_directional_short_exit_breadth"), Some("0.55"));
         assert_eq!(find("regime_entry_confirm_bars"), Some("1"));
         assert_eq!(find("require_s2_confirm_longs_outside_bull"), Some("false"));
-        assert_eq!(find("solo_s1_max_weight"), Some("0.0"));
-        assert_eq!(find("max_entry_24h_extension_pct"), Some("0.0"));
+        assert_eq!(find("solo_s1_max_weight"), Some("0.10"));
+        assert_eq!(find("max_entry_24h_extension_pct"), Some("0.07"));
         assert_eq!(find("max_entry_72h_extension_pct"), Some("0.0"));
-        assert_eq!(find("max_entry_ema24_atr_dev"), Some("0.0"));
-        assert_eq!(find("max_entry_mark_mid_bps"), Some("0.0"));
+        assert_eq!(find("max_entry_ema24_atr_dev"), Some("2.5"));
+        assert_eq!(find("max_entry_mark_mid_bps"), Some("40.0"));
         assert_eq!(find("short_bottom_guard_mode"), Some("disjunctive"));
-        assert_eq!(find("profit_lock_tier2_trigger_pct"), Some("0.0"));
-        assert_eq!(find("profit_lock_tier2_floor_pct"), Some("0.0"));
-        assert_eq!(find("profit_lock_tier3_trigger_pct"), Some("0.0"));
-        assert_eq!(find("profit_lock_tier3_floor_pct"), Some("0.0"));
+        assert_eq!(find("profit_lock_tier2_trigger_pct"), Some("0.025"));
+        assert_eq!(find("profit_lock_tier2_floor_pct"), Some("0.010"));
+        assert_eq!(find("profit_lock_tier3_trigger_pct"), Some("0.036"));
+        assert_eq!(find("profit_lock_tier3_floor_pct"), Some("0.020"));
         assert_eq!(find("max_alo_chase_ticks"), Some("3"));
         assert_eq!(find("alo_chase_threshold_bps"), Some("8.0"));
 
@@ -1379,14 +1435,14 @@ mod tests {
         assert_eq!(find("early_loser_r0_mult"), Some("0.25"));
         assert_eq!(find("early_loser_max_loss_pct"), Some("0.009"));
         assert_eq!(find("early_loser_min_hold_sec"), Some("120"));
-        assert_eq!(find("max_protective_stop_pct"), Some("0.0"));
-        assert_eq!(find("max_take_profit_pct"), Some("0.0"));
+        assert_eq!(find("max_protective_stop_pct"), Some("0.055"));
+        assert_eq!(find("max_take_profit_pct"), Some("0.085"));
         assert_eq!(find("hysteresis_s1_reversal_mom_threshold"), Some("0.08"));
         assert_eq!(
             find("hysteresis_s1_support_composite_threshold"),
             Some("0.025")
         );
-        assert_eq!(find("risk_per_trade_equity_pct"), Some("0.02"));
+        assert_eq!(find("risk_per_trade_equity_pct"), Some("0.01"));
         assert_eq!(find("max_portfolio_heat_pct"), Some("0.12"));
         assert_eq!(find("signal_timeframe"), Some("4h"));
         assert_eq!(find("wall_clock_normalize_indicators"), Some("true"));
@@ -1394,19 +1450,22 @@ mod tests {
         assert_eq!(find("enable_scale_in_out_rebalance"), Some("true"));
         assert_eq!(find("enforce_slot_spread_weight_cap"), Some("false"));
         assert_eq!(find("max_entries_per_bar"), Some("0"));
-        assert_eq!(find("enable_regime_budget_multipliers"), Some("false"));
+        assert_eq!(find("enable_regime_budget_multipliers"), Some("true"));
         assert_eq!(find("chop_long_weight_mult"), Some("0.50"));
         assert_eq!(find("chop_short_weight_mult"), Some("0.65"));
         assert_eq!(find("neutral_long_weight_mult"), Some("0.65"));
         assert_eq!(find("signal_exit_confirm_bars"), Some("1"));
         assert_eq!(find("suppress_direct_flips"), Some("false"));
-        assert_eq!(find("max_net_exposure_ratio_of_gross"), Some("1.0"));
-        assert_eq!(find("maker_first_low_urgency_entries"), Some("false"));
+        assert_eq!(find("max_net_exposure_ratio_of_gross"), Some("0.6"));
+        assert_eq!(find("maker_first_low_urgency_entries"), Some("true"));
         assert_eq!(find("maker_only_rest_ttl_ms"), Some("60000"));
-        assert_eq!(find("funding_entry_timing_enabled"), Some("false"));
+        assert_eq!(find("funding_entry_timing_enabled"), Some("true"));
         assert_eq!(find("funding_entry_defer_min_rate_hourly"), Some("0.0001"));
         assert_eq!(find("funding_entry_defer_window_sec"), Some("900"));
-        assert_eq!(find("max_adverse_entry_funding_rate_hourly"), Some("0.0"));
+        assert_eq!(
+            find("max_adverse_entry_funding_rate_hourly"),
+            Some("0.0003")
+        );
         assert_eq!(find("min_equity_halt_usdc"), Some("50.0"));
         assert_eq!(find("retention_snapshots_days"), Some("7"));
         assert_eq!(find("retention_telemetry_days"), Some("14"));
@@ -1543,13 +1602,13 @@ mod tests {
         assert!(validate_core_config_key_value("reduce_min_net_edge_bps", "500.1").is_err());
 
         // v2.1 Trading & VM Health Remediation config keys
-        assert!(validate_core_config_key_value("max_protective_stop_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_protective_stop_pct", "0.055").is_ok());
         assert!(validate_core_config_key_value("max_protective_stop_pct", "0.055").is_ok());
         assert!(validate_core_config_key_value("max_protective_stop_pct", "0.25").is_ok());
         assert!(validate_core_config_key_value("max_protective_stop_pct", "-0.001").is_err());
         assert!(validate_core_config_key_value("max_protective_stop_pct", "0.251").is_err());
 
-        assert!(validate_core_config_key_value("max_take_profit_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_take_profit_pct", "0.085").is_ok());
         assert!(validate_core_config_key_value("max_take_profit_pct", "0.085").is_ok());
         assert!(validate_core_config_key_value("max_take_profit_pct", "0.50").is_ok());
         assert!(validate_core_config_key_value("max_take_profit_pct", "-0.001").is_err());
@@ -1575,7 +1634,8 @@ mod tests {
         assert!(validate_core_config_key_value("early_loser_min_hold_sec", "14401").is_err());
 
         assert!(
-            validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.0").is_ok()
+            validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.0003")
+                .is_ok()
         );
         assert!(
             validate_core_config_key_value("max_adverse_entry_funding_rate_hourly", "0.0003")
@@ -1668,19 +1728,19 @@ mod tests {
         assert!(validate_core_config_key_value("chop_max_hold_hours", "72.1").is_err());
 
         // v2.2 Profit-Improvement & Surveillance Config Keys
-        assert!(validate_core_config_key_value("solo_s1_max_weight", "0.0").is_ok());
+        assert!(validate_core_config_key_value("solo_s1_max_weight", "0.10").is_ok());
         assert!(validate_core_config_key_value("solo_s1_max_weight", "0.10").is_ok());
         assert!(validate_core_config_key_value("solo_s1_max_weight", "1.0").is_ok());
         assert!(validate_core_config_key_value("solo_s1_max_weight", "-0.01").is_err());
         assert!(validate_core_config_key_value("solo_s1_max_weight", "1.01").is_err());
 
-        assert!(validate_core_config_key_value("max_entry_24h_extension_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_entry_24h_extension_pct", "0.07").is_ok());
         assert!(validate_core_config_key_value("max_entry_24h_extension_pct", "0.07").is_ok());
         assert!(validate_core_config_key_value("max_entry_24h_extension_pct", "0.50").is_ok());
         assert!(validate_core_config_key_value("max_entry_24h_extension_pct", "-0.001").is_err());
         assert!(validate_core_config_key_value("max_entry_24h_extension_pct", "0.501").is_err());
 
-        assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "2.5").is_ok());
         assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "2.5").is_ok());
         assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "10.0").is_ok());
         assert!(validate_core_config_key_value("max_entry_ema24_atr_dev", "-0.1").is_err());
@@ -1703,25 +1763,25 @@ mod tests {
         assert!(validate_core_config_key_value("short_bottom_guard_mode", "").is_err());
         assert!(validate_core_config_key_value("short_bottom_guard_mode", "invalid").is_err());
 
-        assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "0.025").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "0.025").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "0.25").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "-0.001").is_err());
         assert!(validate_core_config_key_value("profit_lock_tier2_trigger_pct", "0.251").is_err());
 
-        assert!(validate_core_config_key_value("profit_lock_tier2_floor_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("profit_lock_tier2_floor_pct", "0.010").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier2_floor_pct", "0.010").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier2_floor_pct", "0.15").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier2_floor_pct", "-0.001").is_err());
         assert!(validate_core_config_key_value("profit_lock_tier2_floor_pct", "0.151").is_err());
 
-        assert!(validate_core_config_key_value("profit_lock_tier3_trigger_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("profit_lock_tier3_trigger_pct", "0.036").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier3_trigger_pct", "0.036").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier3_trigger_pct", "0.35").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier3_trigger_pct", "-0.001").is_err());
         assert!(validate_core_config_key_value("profit_lock_tier3_trigger_pct", "0.351").is_err());
 
-        assert!(validate_core_config_key_value("profit_lock_tier3_floor_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("profit_lock_tier3_floor_pct", "0.020").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier3_floor_pct", "0.020").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier3_floor_pct", "0.25").is_ok());
         assert!(validate_core_config_key_value("profit_lock_tier3_floor_pct", "-0.001").is_err());
@@ -1733,13 +1793,13 @@ mod tests {
         assert!(validate_core_config_key_value("chop_exit_cooldown_sec", "-1").is_err());
         assert!(validate_core_config_key_value("chop_exit_cooldown_sec", "86401").is_err());
 
-        assert!(validate_core_config_key_value("chop_max_oracle_basis_bps", "0.0").is_ok());
+        assert!(validate_core_config_key_value("chop_max_oracle_basis_bps", "100.0").is_ok());
         assert!(validate_core_config_key_value("chop_max_oracle_basis_bps", "100.0").is_ok());
         assert!(validate_core_config_key_value("chop_max_oracle_basis_bps", "500.0").is_ok());
         assert!(validate_core_config_key_value("chop_max_oracle_basis_bps", "-0.1").is_err());
         assert!(validate_core_config_key_value("chop_max_oracle_basis_bps", "500.1").is_err());
 
-        assert!(validate_core_config_key_value("chop_max_mark_mid_bps", "0.0").is_ok());
+        assert!(validate_core_config_key_value("chop_max_mark_mid_bps", "40.0").is_ok());
         assert!(validate_core_config_key_value("chop_max_mark_mid_bps", "40.0").is_ok());
         assert!(validate_core_config_key_value("chop_max_mark_mid_bps", "500.0").is_ok());
         assert!(validate_core_config_key_value("chop_max_mark_mid_bps", "-0.1").is_err());
@@ -1825,7 +1885,7 @@ mod tests {
         assert!(validate_core_config_key_value("max_entry_72h_extension_pct", "-0.001").is_err());
         assert!(validate_core_config_key_value("max_entry_72h_extension_pct", "0.501").is_err());
 
-        assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "0.0").is_ok());
+        assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "40.0").is_ok());
         assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "40.0").is_ok());
         assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "500.0").is_ok());
         assert!(validate_core_config_key_value("max_entry_mark_mid_bps", "-0.1").is_err());
@@ -1835,13 +1895,13 @@ mod tests {
     #[test]
     fn test_risk_tier_scaled_risk_budget_and_weight_defaults() {
         assert!(
-            (RiskTier::Conservative.default_risk_per_trade_equity_pct(None) - 0.005).abs() < 1e-9
+            (RiskTier::Conservative.default_risk_per_trade_equity_pct(None) - 0.004).abs() < 1e-9
         );
-        assert!((RiskTier::Standard.default_risk_per_trade_equity_pct(None) - 0.010).abs() < 1e-9);
+        assert!((RiskTier::Standard.default_risk_per_trade_equity_pct(None) - 0.006).abs() < 1e-9);
         assert!(
-            (RiskTier::Aggressive.default_risk_per_trade_equity_pct(None) - 0.015).abs() < 1e-9
+            (RiskTier::Aggressive.default_risk_per_trade_equity_pct(None) - 0.008).abs() < 1e-9
         );
-        assert!((RiskTier::Extreme.default_risk_per_trade_equity_pct(None) - 0.020).abs() < 1e-9);
+        assert!((RiskTier::Extreme.default_risk_per_trade_equity_pct(None) - 0.010).abs() < 1e-9);
         assert!(
             (RiskTier::Custom.default_risk_per_trade_equity_pct(Some(1.5)) - 0.015).abs() < 1e-9
         );
