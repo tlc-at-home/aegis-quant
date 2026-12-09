@@ -2248,14 +2248,14 @@ mod tests {
         assert!(bt.config.funding_entry_timing_enabled);
         assert_eq!(bt.config.max_entries_per_bar, 2);
 
-        // Tier-sync verification: Conservative -> 0.5% risk_per_trade & 0.15 max_single_asset_weight;
-        // Standard -> 1.0% & 0.15; Aggressive -> 1.5% & 0.20; Extreme -> 2.0% & 0.25;
+        // Tier-sync verification: Conservative -> 0.4% risk_per_trade & 0.15 max_single_asset_weight;
+        // Standard -> 0.6% & 0.15; Aggressive -> 0.8% & 0.20; Extreme -> 1.0% & 0.25;
         // Explicit --risk-per-trade-pct must NOT be overwritten by --risk-tier sync.
         for (tier_name, exp_risk, exp_max_w) in [
-            ("conservative", 0.005, 0.15),
-            ("standard", 0.010, 0.15),
-            ("aggressive", 0.015, 0.20),
-            ("extreme", 0.020, 0.25),
+            ("conservative", 0.004, 0.15),
+            ("standard", 0.006, 0.15),
+            ("aggressive", 0.008, 0.20),
+            ("extreme", 0.010, 0.25),
         ] {
             let mut tc = ConfigMap::from_defaults();
             let topts = BacktestRunOptions {

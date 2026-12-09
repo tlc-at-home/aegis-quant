@@ -5424,9 +5424,12 @@ mod tests {
             )
             .unwrap();
         let btc_pos = db.get_position_by_id(btc_pid).unwrap().unwrap();
+        // ATR stops are capped by max_protective_stop_pct (5.5%) and max_take_profit_pct (8.5%),
+        // so a 5% ATR non-chop entry lands at 94.50 / 108.50 instead of 11% / 14%.
         assert!(
-            btc_pos.protective_stop_px < 94.0 && btc_pos.take_profit_px > 107.0,
-            "Non-chop position should still use wider ATR stops, got sl={} tp={}",
+            (btc_pos.protective_stop_px - 94.50).abs() < 0.05
+                && (btc_pos.take_profit_px - 108.50).abs() < 0.05,
+            "Non-chop position should use capped ATR stops, got sl={} tp={}",
             btc_pos.protective_stop_px,
             btc_pos.take_profit_px
         );

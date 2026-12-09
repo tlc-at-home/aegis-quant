@@ -4471,10 +4471,10 @@ async fn test_web_risk_tier_switch_and_config_sync_with_override_preservation() 
 
     // 1. POST /api/v1/risk-tier synchronizes target_leverage_multiplier, risk_per_trade_equity_pct, and max_single_asset_weight
     for (tier, custom_mult, exp_mult, exp_risk, exp_weight) in [
-        ("conservative", None, 0.65, 0.005, 0.15),
-        ("standard", None, 1.00, 0.010, 0.15),
-        ("aggressive", None, 1.35, 0.015, 0.20),
-        ("extreme", None, 1.85, 0.020, 0.25),
+        ("conservative", None, 0.65, 0.004, 0.15),
+        ("standard", None, 1.00, 0.006, 0.15),
+        ("aggressive", None, 1.35, 0.008, 0.20),
+        ("extreme", None, 1.85, 0.010, 0.25),
         ("custom", Some(1.50), 1.50, 0.015, 0.225),
     ] {
         let req = RiskTierUpdateRequest {
@@ -4517,7 +4517,7 @@ async fn test_web_risk_tier_switch_and_config_sync_with_override_preservation() 
     assert_eq!(res_sync.status(), StatusCode::OK);
     let cfg_std = db.load_config().unwrap();
     assert!((cfg_std.get_f64("target_leverage_multiplier", 0.0) - 1.00).abs() < 1e-6);
-    assert!((cfg_std.get_f64("risk_per_trade_equity_pct", 0.0) - 0.010).abs() < 1e-6);
+    assert!((cfg_std.get_f64("risk_per_trade_equity_pct", 0.0) - 0.006).abs() < 1e-6);
     assert!((cfg_std.get_f64("max_single_asset_weight", 0.0) - 0.15).abs() < 1e-6);
 
     // Override risk_per_trade_equity_pct in the same tier switch write -> override preserved, weight synced
