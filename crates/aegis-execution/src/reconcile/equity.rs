@@ -494,6 +494,51 @@ pub fn extract_perp_equity_metrics(ch_state: &Value) -> (f64, f64, f64) {
     (perp_eq, margin_used, w_eq)
 }
 
+/// Extracts Hyperliquid perpetual maintenance margin used (`crossMaintenanceMarginUsed`, plus
+/// `0.5 * marginUsed` for open `isolated` positions in `assetPositions` as a maintenance margin
+/// approximation when present), guaranteed finite and `>= 0.0`.
+pub fn extract_perp_maintenance_margin(ch_state: &Value) -> f64 {
+    let cross_mm = parse_hl_f64_opt(ch_state.get("crossMaintenanceMarginUsed"))
+        .or_else(|| {
+            parse_hl_f64_opt(ch_state.pointer("/crossMarginSummary/crossMaintenanceMarginUsed"))
+        })
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+
+    let mut isolated_mm = 0.0_f64;
+    if let Some(arr) = ch_state.get("assetPositions").and_then(Value::as_array) {
+        for item in arr {
+            let pos = item.get("position").unwrap_or(item);
+            let lev_type = pos
+                .pointer("/leverage/type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if lev_type != "isolated" {
+                continue;
+            }
+            if let Some(szi) = parse_hl_f64_opt(pos.get("szi")) {
+                if szi.abs() <= 1e-9 {
+                    continue;
+                }
+            }
+            if let Some(margin_used) =
+                parse_hl_f64_opt(pos.get("marginUsed")).filter(|v| v.is_finite() && *v > 0.0)
+            {
+                isolated_mm += 0.5 * margin_used;
+            }
+        }
+    }
+
+    let total = cross_mm + isolated_mm;
+    if total.is_finite() && total > 0.0 {
+        total
+    } else {
+        0.0
+    }
+}
+
 /// Extracts per-coin leverage, margin type (`cross`/`isolated`), and `marginUsed` for every open
 /// position in Hyperliquid `clearinghouseState.assetPositions`.
 pub fn extract_position_leverage_map(ch_state: &Value) -> BTreeMap<String, PositionLeverageEntry> {
@@ -629,6 +674,7 @@ pub struct EquitySnapshotEvaluation {
     pub perp_eq: f64,
     pub perp_equity_parsed: bool,
     pub margin_used: f64,
+    pub maintenance_margin_used: f64,
     pub position_leverages: BTreeMap<String, PositionLeverageEntry>,
     pub account_mode: String,
     pub fresh_account_mode: Option<String>,
@@ -853,6 +899,7 @@ pub fn evaluate_equity_snapshot_unlocked(
 ) -> EquitySnapshotEvaluation {
     let perp_equity_parsed = has_valid_perp_equity_payload(ch_state);
     let (perp_eq, margin_used, withdrawable) = extract_perp_equity_metrics(ch_state);
+    let maintenance_margin_used = extract_perp_maintenance_margin(ch_state);
     let position_leverages = extract_position_leverage_map(ch_state);
     let prev_live_eq = cfg.get_f64("live_exchange_equity_usdc", 0.0).max(0.0);
     let prev_perp_eq = cfg
@@ -1200,6 +1247,7 @@ pub fn evaluate_equity_snapshot_unlocked(
         perp_eq,
         perp_equity_parsed,
         margin_used,
+        maintenance_margin_used,
         position_leverages,
         account_mode,
         fresh_account_mode: mode_outcome.mode,
@@ -1401,6 +1449,11 @@ pub fn commit_equity_snapshot_locked(
         "live_exchange_margin_used_usdc",
         &format!("{:.2}", round_dp(eval.margin_used.max(0.0), 2)),
         Some("Latest synced Hyperliquid perp marginSummary.totalMarginUsed in USDC"),
+    );
+    let _ = db.set_config_value(
+        "live_exchange_maintenance_margin_usdc",
+        &format!("{:.2}", round_dp(eval.maintenance_margin_used.max(0.0), 2)),
+        Some("Latest synced Hyperliquid perp maintenance margin used (cross + isolated approx) in USDC"),
     );
     let _ = db.set_config_value(
         "live_exchange_withdrawable_usdc",
@@ -2061,5 +2114,145 @@ mod tests {
         assert!(capped.contains_key("SOL"));
         assert!(!capped.contains_key("OLD_000"));
         assert!(capped.contains_key("OLD_001"));
+    }
+
+    #[test]
+    fn test_extract_perp_maintenance_margin_cross_isolated_and_invalid_inputs() {
+        // 1. Empty / invalid / negative values return 0.0
+        assert_eq!(extract_perp_maintenance_margin(&json!({})), 0.0);
+        assert_eq!(
+            extract_perp_maintenance_margin(&json!({
+                "crossMaintenanceMarginUsed": "-50.0"
+            })),
+            0.0
+        );
+        assert_eq!(
+            extract_perp_maintenance_margin(&json!({
+                "crossMaintenanceMarginUsed": "NaN"
+            })),
+            0.0
+        );
+
+        // 2. Cross-only maintenance margin
+        let cross_only = json!({
+            "crossMaintenanceMarginUsed": "125.40",
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "0.05",
+                        "marginUsed": "450.0",
+                        "leverage": { "type": "cross", "value": 10 }
+                    }
+                }
+            ]
+        });
+        assert!((extract_perp_maintenance_margin(&cross_only) - 125.40).abs() < 1e-9);
+
+        // 3. Cross + open isolated (adds 0.5 * marginUsed) + flat isolated (ignored) + negative isolated (ignored)
+        let mixed = json!({
+            "marginSummary": { "accountValue": "2500.00", "totalMarginUsed": "380.00" },
+            "crossMaintenanceMarginUsed": "110.25",
+            "withdrawable": "2120.00",
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "ETH",
+                        "szi": "0.5",
+                        "marginUsed": "200.0",
+                        "leverage": { "type": "cross", "value": 10 }
+                    }
+                },
+                {
+                    "position": {
+                        "coin": "SOL",
+                        "szi": "-2.0",
+                        "marginUsed": "60.50",
+                        "leverage": { "type": "isolated", "value": 20 }
+                    }
+                },
+                {
+                    "position": {
+                        "coin": "AVAX",
+                        "szi": "0.0",
+                        "marginUsed": "40.0",
+                        "leverage": { "type": "isolated", "value": 10 }
+                    }
+                },
+                {
+                    "position": {
+                        "coin": "DOGE",
+                        "szi": "100.0",
+                        "marginUsed": "-10.0",
+                        "leverage": { "type": "isolated", "value": 5 }
+                    }
+                }
+            ]
+        });
+        // 110.25 + 0.5 * 60.50 = 140.50
+        assert!((extract_perp_maintenance_margin(&mixed) - 140.50).abs() < 1e-9);
+
+        // 4. Isolated-only without crossMaintenanceMarginUsed
+        let iso_only = json!({
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "0.01",
+                        "marginUsed": "50.0",
+                        "leverage": { "type": "isolated", "value": 20 }
+                    }
+                }
+            ]
+        });
+        assert!((extract_perp_maintenance_margin(&iso_only) - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_equity_sync_persists_live_exchange_maintenance_margin_usdc() {
+        let mixed = json!({
+            "marginSummary": { "accountValue": "2500.00", "totalMarginUsed": "380.00" },
+            "crossMaintenanceMarginUsed": "110.25",
+            "withdrawable": "2120.00",
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "SOL",
+                        "szi": "-2.0",
+                        "marginUsed": "60.50",
+                        "leverage": { "type": "isolated", "value": 20 }
+                    }
+                }
+            ]
+        });
+
+        // Persistence of live_exchange_maintenance_margin_usdc alongside live_exchange_margin_used_usdc
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+        let http = HyperliquidHttpClient::new(2);
+        let cfg = db.load_config_or_default();
+        let now = 1_797_000_000_000_i64;
+        let (open_coins, _) = extract_open_coins_and_szi(&mixed);
+        let eval = evaluate_equity_snapshot_unlocked(
+            &http,
+            db.db_name(),
+            &cfg,
+            &mixed,
+            &open_coins,
+            false,
+            now,
+        );
+        assert!((eval.maintenance_margin_used - 140.50).abs() < 1e-9);
+
+        let _ = commit_equity_snapshot_locked(&db, &cfg, &eval, now, 10_000.0);
+        let post_cfg = db.load_config_or_default();
+        assert_eq!(
+            post_cfg.get_str("live_exchange_margin_used_usdc", ""),
+            "380.00"
+        );
+        assert_eq!(
+            post_cfg.get_str("live_exchange_maintenance_margin_usdc", ""),
+            "140.50"
+        );
     }
 }

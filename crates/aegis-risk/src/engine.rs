@@ -12,14 +12,380 @@ use crate::limits::{
 };
 use crate::stops::{
     compute_initial_protective_stop, compute_initial_take_profit, evaluate_1s_position_lifecycle,
-    evaluate_1s_position_tpsl, evaluate_1s_protective_stop, StopEvaluationInput,
-    StopRatchetEvaluation,
+    evaluate_1s_position_lifecycle_with_partial, evaluate_1s_position_tpsl,
+    evaluate_1s_protective_stop, StopEvaluationInput, StopRatchetEvaluation,
 };
+use aegis_core::indicators::infer_bar_hours;
 use aegis_core::{
-    round_dp, AegisError, ConfigMap, ExchangeAsset, HeldAssetView, OrderSide, OrderedAssetView,
-    PositionRecord, Result, SleeveSignal,
+    round_dp, AegisError, ConfigMap, ExchangeAsset, HeldAssetView, OhlcvBar, OrderSide,
+    OrderedAssetView, PositionRecord, Result, SleeveSignal,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+const THIRTY_DAYS_MS: i64 = 30 * 86_400_000;
+const HOURS_PER_YEAR: f64 = 365.0 * 24.0;
+const FALLBACK_ANNUAL_VOL: f64 = 0.65;
+const BASELINE_LEDOIT_WOLF_SHRINKAGE: f64 = 0.20;
+const MIN_FULL_CONFIDENCE_OVERLAP_BARS: usize = 30;
+
+/// Graduated portfolio drawdown tier state machine (`v2.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DrawdownTier {
+    #[default]
+    Normal,
+    Tier1HalfGross,
+    Tier2QuarterGrossFreezeWeakest,
+    Tier3Halted,
+}
+
+impl DrawdownTier {
+    #[inline]
+    fn severity(&self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Tier1HalfGross => 1,
+            Self::Tier2QuarterGrossFreezeWeakest => 2,
+            Self::Tier3Halted => 3,
+        }
+    }
+
+    /// Gross exposure multiplier permitted under this drawdown tier (`1.0 / 0.50 / 0.25 / 0.0`).
+    pub fn gross_multiplier(&self) -> f64 {
+        match self {
+            Self::Normal => 1.0,
+            Self::Tier1HalfGross => 0.50,
+            Self::Tier2QuarterGrossFreezeWeakest => 0.25,
+            Self::Tier3Halted => 0.0,
+        }
+    }
+
+    /// Returns `true` when the weakest-performing sleeve must be frozen (`Tier2+`).
+    pub fn freeze_weakest_sleeve(&self) -> bool {
+        matches!(
+            self,
+            Self::Tier2QuarterGrossFreezeWeakest | Self::Tier3Halted
+        )
+    }
+
+    /// Returns `true` when all new entries are halted (`Tier3Halted`).
+    pub fn halts_new_entries(&self) -> bool {
+        matches!(self, Self::Tier3Halted)
+    }
+
+    /// Canonical string label for telemetry and persistence.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Tier1HalfGross => "TIER1_HALF_GROSS",
+            Self::Tier2QuarterGrossFreezeWeakest => "TIER2_QUARTER_GROSS_FREEZE_WEAKEST",
+            Self::Tier3Halted => "TIER3_HALTED",
+        }
+    }
+}
+
+/// Evaluates the graduated drawdown state machine against uncapped equity and high-watermark equity.
+///
+/// - Advances the high-watermark when `uncapped_equity > watermark_equity`.
+/// - Ratchets drawdown tiers strictly upward on `-tier1_pct / -tier2_pct / -tier3_pct` breaches
+///   (default `-5% / -10% / -15%`).
+/// - Resets back to [`DrawdownTier::Normal`] ONLY when `uncapped_equity >= watermark_equity`.
+pub fn evaluate_graduated_drawdown(
+    uncapped_equity: f64,
+    watermark_equity: f64,
+    prev_tier: DrawdownTier,
+    tier1_pct: f64,
+    tier2_pct: f64,
+    tier3_pct: f64,
+) -> (DrawdownTier, f64) {
+    let safe_wm = if watermark_equity.is_finite() && watermark_equity > 0.0 {
+        watermark_equity
+    } else {
+        0.0
+    };
+    if !uncapped_equity.is_finite() {
+        return (prev_tier, safe_wm);
+    }
+    if safe_wm <= 0.0 {
+        return if uncapped_equity > 0.0 {
+            (DrawdownTier::Normal, uncapped_equity)
+        } else {
+            (DrawdownTier::Tier3Halted, 0.0)
+        };
+    }
+    if uncapped_equity >= safe_wm {
+        return (DrawdownTier::Normal, uncapped_equity.max(safe_wm));
+    }
+
+    let t1 = if tier1_pct.is_finite() && tier1_pct > 0.0 {
+        tier1_pct.clamp(0.001, 0.90)
+    } else {
+        0.05
+    };
+    let t2 = if tier2_pct.is_finite() && tier2_pct > 0.0 {
+        tier2_pct.clamp(0.001, 0.95).max(t1)
+    } else {
+        0.10_f64.max(t1)
+    };
+    let t3 = if tier3_pct.is_finite() && tier3_pct > 0.0 {
+        tier3_pct.clamp(0.001, 0.99).max(t2)
+    } else {
+        0.15_f64.max(t2)
+    };
+
+    let dd_frac = ((safe_wm - uncapped_equity) / safe_wm).max(0.0);
+    let observed = if dd_frac + 1e-9 >= t3 {
+        DrawdownTier::Tier3Halted
+    } else if dd_frac + 1e-9 >= t2 {
+        DrawdownTier::Tier2QuarterGrossFreezeWeakest
+    } else if dd_frac + 1e-9 >= t1 {
+        DrawdownTier::Tier1HalfGross
+    } else {
+        DrawdownTier::Normal
+    };
+
+    let next_tier = if observed.severity() >= prev_tier.severity() {
+        observed
+    } else {
+        prev_tier
+    };
+    (next_tier, safe_wm)
+}
+
+/// Builds an annualised trailing 30-day empirical covariance matrix across `asset_ids`
+/// with Ledoit-Wolf shrinkage (`0.20` baseline, smoothly rising toward `1.0` when overlap `< 30` bars)
+/// toward the constant-correlation target matrix (`fallback_corr`).
+///
+/// Degenerate, missing, or short series fall back safely without producing `NaN` or `Inf`.
+#[allow(clippy::needless_range_loop)]
+pub fn compute_covariance_matrix_30d<B: AsRef<[OhlcvBar]>>(
+    bars_by_asset: &HashMap<i64, B>,
+    asset_ids: &[i64],
+    fallback_corr: f64,
+) -> Vec<Vec<f64>> {
+    let n = asset_ids.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let min_psd_rho = if n > 1 {
+        -1.0 / ((n - 1) as f64) + 1e-6
+    } else {
+        0.0
+    };
+    let rho_fallback = if fallback_corr.is_finite() {
+        fallback_corr.clamp(min_psd_rho.max(-0.99), 1.0)
+    } else {
+        0.60
+    };
+
+    let mut global_max_ts: i64 = 0;
+    let mut inferred_hours: Vec<f64> = Vec::new();
+    for &id in asset_ids {
+        if let Some(bars_ref) = bars_by_asset.get(&id) {
+            let bars: &[OhlcvBar] = bars_ref.as_ref();
+            if !bars.is_empty() {
+                let bh = infer_bar_hours(bars);
+                if bh.is_finite() && bh > 0.0 {
+                    inferred_hours.push(bh);
+                }
+                for b in bars {
+                    if b.timestamp_ms > global_max_ts && b.close.is_finite() && b.close > 0.0 {
+                        global_max_ts = b.timestamp_ms;
+                    }
+                }
+            }
+        }
+    }
+
+    let default_bar_hours = if inferred_hours.is_empty() {
+        4.0
+    } else {
+        inferred_hours.sort_by(|a, b| a.total_cmp(b));
+        inferred_hours[inferred_hours.len() / 2].clamp(1.0 / 60.0, 24.0)
+    };
+
+    struct AssetReturnSeries {
+        periods_per_year: f64,
+        returns_by_ts: HashMap<i64, f64>,
+        returns_seq: Vec<f64>,
+        ann_var: f64,
+        ann_std: f64,
+    }
+
+    let fallback_var = FALLBACK_ANNUAL_VOL * FALLBACK_ANNUAL_VOL;
+    let mut series: Vec<AssetReturnSeries> = Vec::with_capacity(n);
+
+    for &id in asset_ids {
+        let bars: &[OhlcvBar] = match bars_by_asset.get(&id) {
+            Some(bars_ref) => bars_ref.as_ref(),
+            None => &[],
+        };
+        let bar_hours = if bars.is_empty() {
+            default_bar_hours
+        } else {
+            infer_bar_hours(bars)
+        }
+        .clamp(1.0 / 60.0, 24.0);
+        let periods_per_year = HOURS_PER_YEAR / bar_hours;
+
+        let mut returns_by_ts: HashMap<i64, f64> = HashMap::new();
+        let mut returns_seq: Vec<f64> = Vec::new();
+
+        if global_max_ts > 0 {
+            let cutoff_ts = global_max_ts.saturating_sub(THIRTY_DAYS_MS);
+            let mut sorted_closes: BTreeMap<i64, f64> = BTreeMap::new();
+            for b in bars {
+                if b.timestamp_ms >= cutoff_ts && b.close.is_finite() && b.close > 0.0 {
+                    sorted_closes.insert(b.timestamp_ms, b.close);
+                }
+            }
+            let mut prev: Option<(i64, f64)> = None;
+            for (ts, close) in sorted_closes {
+                if let Some((prev_ts, prev_close)) = prev {
+                    if ts > prev_ts && prev_close > 0.0 {
+                        let r = (close / prev_close).ln();
+                        if r.is_finite() {
+                            returns_by_ts.insert(ts, r);
+                            returns_seq.push(r);
+                        }
+                    }
+                }
+                prev = Some((ts, close));
+            }
+        } else {
+            let max_bars_30d = ((30.0 * 24.0) / bar_hours).ceil().max(2.0) as usize + 1;
+            let closes: Vec<f64> = bars
+                .iter()
+                .filter_map(|b| (b.close.is_finite() && b.close > 0.0).then_some(b.close))
+                .collect();
+            let start = closes.len().saturating_sub(max_bars_30d);
+            for w in closes[start..].windows(2) {
+                let r = (w[1] / w[0]).ln();
+                if r.is_finite() {
+                    returns_seq.push(r);
+                }
+            }
+        }
+
+        let ann_var = if returns_seq.len() >= 2 {
+            let m = returns_seq.len() as f64;
+            let mean = returns_seq.iter().sum::<f64>() / m;
+            let sample_var = returns_seq
+                .iter()
+                .map(|&r| {
+                    let d = r - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (m - 1.0);
+            let raw_ann_var = sample_var * periods_per_year;
+            if raw_ann_var.is_finite() && raw_ann_var >= 0.0 {
+                raw_ann_var.clamp(0.0, 25.0)
+            } else {
+                fallback_var
+            }
+        } else {
+            fallback_var
+        };
+
+        series.push(AssetReturnSeries {
+            periods_per_year,
+            returns_by_ts,
+            returns_seq,
+            ann_var,
+            ann_std: ann_var.sqrt(),
+        });
+    }
+
+    let mut cov = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        cov[i][i] = series[i].ann_var;
+        for j in (i + 1)..n {
+            let target_cov = rho_fallback * series[i].ann_std * series[j].ann_std;
+            let mut pairs: Vec<(f64, f64)> = Vec::new();
+            if global_max_ts > 0 {
+                let (smaller_is_i, small_map, large_map) =
+                    if series[i].returns_by_ts.len() <= series[j].returns_by_ts.len() {
+                        (true, &series[i].returns_by_ts, &series[j].returns_by_ts)
+                    } else {
+                        (false, &series[j].returns_by_ts, &series[i].returns_by_ts)
+                    };
+                for (&ts, &r_small) in small_map {
+                    if let Some(&r_large) = large_map.get(&ts) {
+                        if smaller_is_i {
+                            pairs.push((r_small, r_large));
+                        } else {
+                            pairs.push((r_large, r_small));
+                        }
+                    }
+                }
+            } else {
+                let len = series[i].returns_seq.len().min(series[j].returns_seq.len());
+                let si = series[i].returns_seq.len() - len;
+                let sj = series[j].returns_seq.len() - len;
+                pairs.extend(
+                    series[i].returns_seq[si..]
+                        .iter()
+                        .copied()
+                        .zip(series[j].returns_seq[sj..].iter().copied()),
+                );
+            }
+
+            let overlap = pairs.len();
+            let shrinkage = if overlap < 2 {
+                1.0
+            } else if overlap >= MIN_FULL_CONFIDENCE_OVERLAP_BARS {
+                BASELINE_LEDOIT_WOLF_SHRINKAGE
+            } else {
+                let frac = (overlap as f64) / (MIN_FULL_CONFIDENCE_OVERLAP_BARS as f64);
+                (BASELINE_LEDOIT_WOLF_SHRINKAGE
+                    + (1.0 - BASELINE_LEDOIT_WOLF_SHRINKAGE) * (1.0 - frac))
+                    .clamp(BASELINE_LEDOIT_WOLF_SHRINKAGE, 1.0)
+            };
+
+            let sample_cov = if overlap >= 2 && series[i].ann_std > 0.0 && series[j].ann_std > 0.0 {
+                let m = overlap as f64;
+                let mean_i = pairs.iter().map(|&(ri, _)| ri).sum::<f64>() / m;
+                let mean_j = pairs.iter().map(|&(_, rj)| rj).sum::<f64>() / m;
+                let mut sum_ij = 0.0;
+                let mut sum_ii = 0.0;
+                let mut sum_jj = 0.0;
+                for &(ri, rj) in &pairs {
+                    let di = ri - mean_i;
+                    let dj = rj - mean_j;
+                    sum_ij += di * dj;
+                    sum_ii += di * di;
+                    sum_jj += dj * dj;
+                }
+                let denom_sq = sum_ii * sum_jj;
+                let max_cov = series[i].ann_std * series[j].ann_std;
+                if denom_sq.is_finite() && denom_sq > 1e-24 {
+                    let sample_corr = (sum_ij / denom_sq.sqrt()).clamp(-1.0, 1.0);
+                    sample_corr * max_cov
+                } else {
+                    let periods_ij =
+                        (series[i].periods_per_year * series[j].periods_per_year).sqrt();
+                    let raw = (sum_ij / (m - 1.0)) * periods_ij;
+                    if raw.is_finite() {
+                        raw.clamp(-max_cov, max_cov)
+                    } else {
+                        target_cov
+                    }
+                }
+            } else {
+                target_cov
+            };
+
+            let shrunk = (1.0 - shrinkage) * sample_cov + shrinkage * target_cov;
+            let final_cov = if shrunk.is_finite() { shrunk } else { 0.0 };
+            cov[i][j] = final_cov;
+            cov[j][i] = final_cov;
+        }
+    }
+
+    cov
+}
 
 /// Sizing and margin-reservation plan for a new `WORKING` Maker Limit Chaser order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +884,115 @@ impl RiskEngine {
         input: &StopEvaluationInput,
     ) -> StopRatchetEvaluation {
         evaluate_1s_position_lifecycle(input, &self.limits)
+    }
+
+    /// Evaluates full 1-second position lifecycle including 1R partial take-profit detection.
+    pub fn evaluate_1s_position_lifecycle_with_partial(
+        &self,
+        input: StopEvaluationInput,
+        partial_tp_1r_taken: bool,
+    ) -> StopRatchetEvaluation {
+        evaluate_1s_position_lifecycle_with_partial(input, &self.limits, partial_tp_1r_taken)
+    }
+
+    /// Computes portfolio annualised volatility `sqrt(w' Sigma w)` where `w_i = signed_exposures_usdc[i] / equity_usdc`.
+    pub fn compute_portfolio_sigma(
+        &self,
+        equity_usdc: f64,
+        signed_exposures_usdc: &[f64],
+        cov_matrix: &[Vec<f64>],
+    ) -> f64 {
+        if !equity_usdc.is_finite()
+            || equity_usdc <= 0.0
+            || signed_exposures_usdc.is_empty()
+            || cov_matrix.is_empty()
+        {
+            return 0.0;
+        }
+        let n = signed_exposures_usdc.len().min(cov_matrix.len());
+        let weights: Vec<f64> = signed_exposures_usdc[..n]
+            .iter()
+            .map(|&e| if e.is_finite() { e / equity_usdc } else { 0.0 })
+            .collect();
+
+        let mut quad = 0.0;
+        for (row, &wi) in cov_matrix.iter().zip(weights.iter()) {
+            if wi == 0.0 {
+                continue;
+            }
+            for (&cov_ij, &wj) in row.iter().zip(weights.iter()) {
+                if wj != 0.0 && cov_ij.is_finite() {
+                    quad += wi * wj * cov_ij;
+                }
+            }
+        }
+        if quad.is_finite() && quad > 0.0 {
+            quad.sqrt()
+        } else {
+            0.0
+        }
+    }
+
+    /// Validates that portfolio covariance volatility `sqrt(w' Sigma w)` does not exceed `max_portfolio_sigma_pct`.
+    /// Returns `Ok(sigma)` when within limits and `Err` when inputs are invalid or sigma breaches the ceiling.
+    pub fn check_portfolio_covariance_sigma(
+        &self,
+        equity_usdc: f64,
+        signed_exposures_usdc: &[f64],
+        cov_matrix: &[Vec<f64>],
+    ) -> Result<f64> {
+        let n = signed_exposures_usdc.len();
+        if !equity_usdc.is_finite()
+            || equity_usdc <= 0.0
+            || signed_exposures_usdc.iter().any(|e| !e.is_finite())
+            || cov_matrix.len() != n
+            || cov_matrix
+                .iter()
+                .any(|row| row.len() != n || row.iter().any(|v| !v.is_finite()))
+        {
+            return Err(AegisError::Validation(format!(
+                "Invalid portfolio covariance sigma inputs: equity={equity_usdc}, n_exposures={n}, cov_rows={}",
+                cov_matrix.len()
+            )));
+        }
+
+        let sigma = self.compute_portfolio_sigma(equity_usdc, signed_exposures_usdc, cov_matrix);
+        let max_sigma = if self.limits.max_portfolio_sigma_pct.is_finite()
+            && self.limits.max_portfolio_sigma_pct > 0.0
+        {
+            self.limits.max_portfolio_sigma_pct
+        } else {
+            0.10
+        };
+        if !sigma.is_finite() {
+            return Err(AegisError::Validation(
+                "Non-finite portfolio covariance sigma".to_string(),
+            ));
+        }
+        if sigma > max_sigma + 1e-9 {
+            return Err(AegisError::Validation(format!(
+                "PORTFOLIO_COVARIANCE_SIGMA_EXCEEDED: sigma={sigma:.4} > max={max_sigma:.4}"
+            )));
+        }
+        Ok(sigma)
+    }
+
+    /// Computes the gross exposure scaling factor `(max_portfolio_sigma_pct / portfolio_sigma).clamp(0.0, 1.0)`.
+    pub fn covariance_scale_factor(&self, portfolio_sigma: f64) -> f64 {
+        if !portfolio_sigma.is_finite() {
+            return 0.0;
+        }
+        if portfolio_sigma <= 1e-12 {
+            return 1.0;
+        }
+        let max_sigma = if self.limits.max_portfolio_sigma_pct.is_finite()
+            && self.limits.max_portfolio_sigma_pct > 0.0
+        {
+            self.limits.max_portfolio_sigma_pct
+        } else {
+            0.10
+        };
+        (max_sigma / portfolio_sigma).clamp(0.0, 1.0)
     }
 
     /// Validates aggregate gross leverage (`<= max_gross_leverage_x`) and open stop-loss portfolio heat
@@ -1256,5 +1731,473 @@ mod tests {
             neg_plan.rejection_reason.as_deref(),
             Some("RUIN_HALT_EQUITY_BELOW_FLOOR")
         );
+    }
+
+    const BASE_TS: i64 = 1_700_000_000_000;
+    const STEP_1H: i64 = 3_600_000;
+
+    fn mk_cov_bar(asset_id: i64, ts_ms: i64, close: f64) -> OhlcvBar {
+        OhlcvBar {
+            id: 0,
+            asset_id,
+            timeframe: "1h".to_string(),
+            timestamp_ms: ts_ms,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1_000.0,
+            funding_rate: 0.0,
+            created_at_ms: ts_ms,
+            updated_at_ms: ts_ms,
+        }
+    }
+
+    fn pseudo_returns(n: usize, seed: u64) -> Vec<f64> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((state >> 33) as f64) / ((1u64 << 31) as f64);
+                (u - 0.5) * 0.02
+            })
+            .collect()
+    }
+
+    fn bars_from_returns(asset_id: i64, start_ts: i64, rets: &[f64]) -> Vec<OhlcvBar> {
+        let mut px = 100.0_f64;
+        let mut out = Vec::with_capacity(rets.len() + 1);
+        out.push(mk_cov_bar(asset_id, start_ts, px));
+        for (k, r) in rets.iter().enumerate() {
+            px *= r.exp();
+            out.push(mk_cov_bar(
+                asset_id,
+                start_ts + (k as i64 + 1) * STEP_1H,
+                px,
+            ));
+        }
+        out
+    }
+
+    fn sample_ann_var(rets: &[f64], periods_per_year: f64) -> f64 {
+        let m = rets.len() as f64;
+        let mean = rets.iter().sum::<f64>() / m;
+        rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (m - 1.0) * periods_per_year
+    }
+
+    fn corr_of(cov: &[Vec<f64>], i: usize, j: usize) -> f64 {
+        cov[i][j] / (cov[i][i] * cov[j][j]).sqrt()
+    }
+
+    #[test]
+    fn test_compute_covariance_matrix_30d_alignment_annualisation_and_shrinkage() {
+        // 800 hourly returns (~33 days): only the trailing 30 days (720 returns) must be used
+        let rets_a = pseudo_returns(800, 42);
+        let rets_c: Vec<f64> = rets_a.iter().map(|r| -r).collect();
+        let bars_a = bars_from_returns(1, BASE_TS, &rets_a);
+        let bars_b = bars_from_returns(2, BASE_TS, &rets_a);
+        let bars_c = bars_from_returns(3, BASE_TS, &rets_c);
+        // D: only the last 10 bars of A (9 overlapping returns < 30 -> heavier shrinkage)
+        let bars_d: Vec<OhlcvBar> = bars_a[791..]
+            .iter()
+            .map(|b| mk_cov_bar(4, b.timestamp_ms, b.close))
+            .collect();
+        // F: flat (zero variance)
+        let bars_f: Vec<OhlcvBar> = (0..=800)
+            .map(|k| mk_cov_bar(6, BASE_TS + k * STEP_1H, 50.0))
+            .collect();
+        // G: A with NaN / non-positive closes sprinkled in
+        let mut bars_g: Vec<OhlcvBar> = bars_a
+            .iter()
+            .map(|b| mk_cov_bar(7, b.timestamp_ms, b.close))
+            .collect();
+        bars_g[400].close = f64::NAN;
+        bars_g[401].close = f64::INFINITY;
+        bars_g[500].close = -1.0;
+        bars_g[600].close = 0.0;
+
+        let mut by_asset: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        by_asset.insert(1, bars_a.clone());
+        by_asset.insert(2, bars_b);
+        by_asset.insert(3, bars_c);
+        by_asset.insert(4, bars_d);
+        by_asset.insert(6, bars_f);
+        by_asset.insert(7, bars_g);
+        // Asset 5 has no bars at all
+
+        let ids = [1, 2, 3, 4, 5, 6, 7];
+        let cov = compute_covariance_matrix_30d(&by_asset, &ids, 0.50);
+        assert_eq!(cov.len(), ids.len());
+        for (i, row) in cov.iter().enumerate() {
+            assert_eq!(row.len(), ids.len());
+            for (j, v) in row.iter().enumerate() {
+                assert!(v.is_finite(), "cov[{i}][{j}] = {v}");
+                assert!((v - cov[j][i]).abs() < 1e-15, "asymmetric at ({i},{j})");
+            }
+            assert!(cov[i][i] >= 0.0);
+        }
+
+        // Annualised variance from trailing 720 hourly returns (8760 periods / year)
+        let expected_var_a = sample_ann_var(&rets_a[80..], 8_760.0);
+        assert!(
+            (cov[0][0] - expected_var_a).abs() < 1e-9 * expected_var_a.max(1.0),
+            "var_a={} expected={expected_var_a}",
+            cov[0][0]
+        );
+        let full_window_var = sample_ann_var(&rets_a, 8_760.0);
+        assert!((full_window_var - expected_var_a).abs() > 1e-12);
+        assert!((cov[1][1] - cov[0][0]).abs() < 1e-12);
+        assert!((cov[2][2] - cov[0][0]).abs() < 1e-9);
+
+        // Ledoit-Wolf 0.20 baseline toward constant correlation 0.50
+        assert!(
+            (corr_of(&cov, 0, 1) - 0.90).abs() < 1e-9,
+            "{}",
+            corr_of(&cov, 0, 1)
+        );
+        assert!(
+            (corr_of(&cov, 0, 2) + 0.70).abs() < 1e-9,
+            "{}",
+            corr_of(&cov, 0, 2)
+        );
+        assert!((corr_of(&cov, 1, 2) + 0.70).abs() < 1e-9);
+
+        // Short 9-bar overlap: shrinkage = 0.20 + 0.80 * (1 - 9/30) = 0.76 -> corr = 0.24 + 0.76 * 0.5
+        let expected_var_d = sample_ann_var(&rets_a[791..], 8_760.0);
+        assert!((cov[3][3] - expected_var_d).abs() < 1e-9 * expected_var_d.max(1.0));
+        assert!(
+            (corr_of(&cov, 0, 3) - 0.62).abs() < 1e-9,
+            "{}",
+            corr_of(&cov, 0, 3)
+        );
+
+        // Missing asset: fallback 65% vol and pure constant-correlation covariance
+        assert!((cov[4][4] - 0.65 * 0.65).abs() < 1e-12);
+        assert!((corr_of(&cov, 0, 4) - 0.50).abs() < 1e-9);
+
+        // Flat series: zero variance and zero covariance (never NaN)
+        assert_eq!(cov[5][5], 0.0);
+        assert_eq!(cov[0][5], 0.0);
+
+        // Dirty series: finite and positive variance after filtering invalid closes
+        assert!(cov[6][6] > 0.0);
+        assert!(corr_of(&cov, 0, 6) > 0.5);
+
+        // Portfolio sigma on the empirical matrix is finite and non-negative
+        let risk = RiskEngine::default();
+        let sigma = risk.compute_portfolio_sigma(
+            10_000.0,
+            &[2_000.0, -1_000.0, 500.0, 300.0, -400.0, 100.0, 0.0],
+            &cov,
+        );
+        assert!(sigma.is_finite() && sigma >= 0.0);
+    }
+
+    #[test]
+    fn test_compute_covariance_matrix_30d_misaligned_untimed_and_degenerate_inputs() {
+        // Empty asset list
+        let empty: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        assert!(compute_covariance_matrix_30d(&empty, &[], 0.6).is_empty());
+
+        // Unknown assets only: fallback vol with NaN fallback_corr -> 0.60 default correlation
+        let unknown = compute_covariance_matrix_30d(&empty, &[11, 12], f64::NAN);
+        assert_eq!(unknown.len(), 2);
+        assert!((unknown[0][0] - 0.4225).abs() < 1e-12);
+        assert!((corr_of(&unknown, 0, 1) - 0.60).abs() < 1e-9);
+
+        // Out-of-range fallback_corr is clamped into [-1/(n-1), 1]
+        let clamped = compute_covariance_matrix_30d(&empty, &[11, 12], 5.0);
+        assert!((corr_of(&clamped, 0, 1) - 1.0).abs() < 1e-9);
+        let clamped_neg = compute_covariance_matrix_30d(&empty, &[11, 12, 13], -0.9);
+        assert!((corr_of(&clamped_neg, 0, 1) + 0.5).abs() < 1e-5);
+
+        // Misaligned timestamps (30-minute offset): zero overlap -> fully shrunk to fallback
+        let rets = pseudo_returns(200, 7);
+        let mut misaligned: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        misaligned.insert(1, bars_from_returns(1, BASE_TS, &rets));
+        misaligned.insert(2, bars_from_returns(2, BASE_TS + 1_800_000, &rets));
+        let mis = compute_covariance_matrix_30d(&misaligned, &[1, 2], 0.35);
+        assert!(mis[0][0] > 0.0 && mis[1][1] > 0.0);
+        assert!((corr_of(&mis, 0, 1) - 0.35).abs() < 1e-9);
+
+        // Untimed bars (timestamp_ms = 0) fall back to sequence alignment + timeframe label
+        let rets_u = pseudo_returns(800, 99);
+        let untimed = |asset_id: i64, sign: f64| -> Vec<OhlcvBar> {
+            let mut bars = bars_from_returns(asset_id, BASE_TS, &rets_u);
+            let mut px = 100.0_f64;
+            for (k, b) in bars.iter_mut().enumerate() {
+                if k > 0 {
+                    px *= (sign * rets_u[k - 1]).exp();
+                }
+                b.timestamp_ms = 0;
+                b.close = px;
+            }
+            bars
+        };
+        let mut seq: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        seq.insert(1, untimed(1, 1.0));
+        seq.insert(2, untimed(2, 1.0));
+        seq.insert(3, untimed(3, -1.0));
+        let seq_cov = compute_covariance_matrix_30d(&seq, &[1, 2, 3], 0.50);
+        let expected_var = sample_ann_var(&rets_u[80..], 8_760.0);
+        assert!((seq_cov[0][0] - expected_var).abs() < 1e-9 * expected_var.max(1.0));
+        assert!((corr_of(&seq_cov, 0, 1) - 0.90).abs() < 1e-9);
+        assert!((corr_of(&seq_cov, 0, 2) + 0.70).abs() < 1e-9);
+
+        // Single bar / single return series -> fallback variance, finite everywhere
+        let mut tiny: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        tiny.insert(1, vec![mk_cov_bar(1, BASE_TS, 100.0)]);
+        tiny.insert(
+            2,
+            vec![
+                mk_cov_bar(2, BASE_TS, 100.0),
+                mk_cov_bar(2, BASE_TS + STEP_1H, 101.0),
+            ],
+        );
+        let tiny_cov = compute_covariance_matrix_30d(&tiny, &[1, 2], 0.5);
+        assert!((tiny_cov[0][0] - 0.4225).abs() < 1e-12);
+        assert!((tiny_cov[1][1] - 0.4225).abs() < 1e-12);
+        assert!(tiny_cov.iter().flatten().all(|v| v.is_finite()));
+
+        // Slice-backed inputs (AsRef<[OhlcvBar]>) are supported
+        let owned = bars_from_returns(1, BASE_TS, &rets);
+        let mut by_slice: HashMap<i64, &[OhlcvBar]> = HashMap::new();
+        by_slice.insert(1, owned.as_slice());
+        let slice_cov = compute_covariance_matrix_30d(&by_slice, &[1], 0.5);
+        assert_eq!(slice_cov.len(), 1);
+        assert!(
+            (slice_cov[0][0] - sample_ann_var(&rets, 8_760.0)).abs()
+                < 1e-9 * slice_cov[0][0].max(1.0)
+        );
+    }
+
+    #[test]
+    fn test_compute_portfolio_sigma_check_and_covariance_scale_factor() {
+        let risk = RiskEngine::default();
+        assert!((risk.limits.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        // vol 20% / 30%, corr 0.20
+        let cov = vec![vec![0.04, 0.012], vec![0.012, 0.09]];
+
+        // w = [0.5, -0.25]: w'Sw = 0.01 + 0.005625 - 0.003 = 0.012625
+        let sigma = risk.compute_portfolio_sigma(10_000.0, &[5_000.0, -2_500.0], &cov);
+        assert!((sigma - 0.012625_f64.sqrt()).abs() < 1e-12, "sigma={sigma}");
+        let breach = risk.check_portfolio_covariance_sigma(10_000.0, &[5_000.0, -2_500.0], &cov);
+        assert!(breach
+            .unwrap_err()
+            .to_string()
+            .contains("PORTFOLIO_COVARIANCE_SIGMA_EXCEEDED"));
+        let scale = risk.covariance_scale_factor(sigma);
+        assert!((scale - 0.10 / 0.012625_f64.sqrt()).abs() < 1e-12);
+        // Scaling exposures by the factor lands exactly on the sigma ceiling
+        let scaled =
+            risk.compute_portfolio_sigma(10_000.0, &[5_000.0 * scale, -2_500.0 * scale], &cov);
+        assert!((scaled - 0.10).abs() < 1e-12);
+        assert!(risk
+            .check_portfolio_covariance_sigma(10_000.0, &[5_000.0 * scale, -2_500.0 * scale], &cov)
+            .is_ok());
+
+        // Same-sign exposures add correlated risk: w = [0.5, 0.25] -> 0.01 + 0.005625 + 0.003
+        let same_side = risk.compute_portfolio_sigma(10_000.0, &[5_000.0, 2_500.0], &cov);
+        assert!((same_side - 0.018625_f64.sqrt()).abs() < 1e-12);
+        assert!(same_side > sigma);
+
+        // Within the ceiling: w = [0.25, 0] -> sigma = 0.05
+        let ok = risk
+            .check_portfolio_covariance_sigma(10_000.0, &[2_500.0, 0.0], &cov)
+            .unwrap();
+        assert!((ok - 0.05).abs() < 1e-12);
+        assert_eq!(risk.covariance_scale_factor(ok), 1.0);
+
+        // Flat book
+        assert_eq!(
+            risk.check_portfolio_covariance_sigma(10_000.0, &[0.0, 0.0], &cov)
+                .unwrap(),
+            0.0
+        );
+        assert_eq!(risk.covariance_scale_factor(0.0), 1.0);
+
+        // Scale factor clamping and non-finite handling
+        assert!((risk.covariance_scale_factor(0.20) - 0.5).abs() < 1e-12);
+        assert_eq!(risk.covariance_scale_factor(0.05), 1.0);
+        assert_eq!(risk.covariance_scale_factor(f64::NAN), 0.0);
+        assert_eq!(risk.covariance_scale_factor(f64::INFINITY), 0.0);
+
+        // Custom ceiling from config
+        let mut cfg = ConfigMap::new();
+        cfg.insert("max_portfolio_sigma_pct", "0.20");
+        let loose = RiskEngine::from_config_map(&cfg);
+        assert!(loose
+            .check_portfolio_covariance_sigma(10_000.0, &[5_000.0, -2_500.0], &cov)
+            .is_ok());
+
+        // Degenerate inputs: compute returns 0.0, check returns Err
+        assert_eq!(risk.compute_portfolio_sigma(0.0, &[5_000.0], &cov), 0.0);
+        assert_eq!(
+            risk.compute_portfolio_sigma(f64::NAN, &[5_000.0], &cov),
+            0.0
+        );
+        assert_eq!(risk.compute_portfolio_sigma(10_000.0, &[], &cov), 0.0);
+        assert_eq!(risk.compute_portfolio_sigma(10_000.0, &[5_000.0], &[]), 0.0);
+        assert!(risk
+            .compute_portfolio_sigma(10_000.0, &[5_000.0, f64::NAN], &cov)
+            .is_finite());
+        assert!(risk
+            .check_portfolio_covariance_sigma(0.0, &[1_000.0, 0.0], &cov)
+            .is_err());
+        assert!(risk
+            .check_portfolio_covariance_sigma(10_000.0, &[1_000.0], &cov)
+            .is_err());
+        assert!(risk
+            .check_portfolio_covariance_sigma(10_000.0, &[f64::NAN, 0.0], &cov)
+            .is_err());
+        assert!(risk
+            .check_portfolio_covariance_sigma(
+                10_000.0,
+                &[1_000.0, 0.0],
+                &[vec![0.04, f64::NAN], vec![0.012, 0.09]]
+            )
+            .is_err());
+        assert!(risk
+            .check_portfolio_covariance_sigma(10_000.0, &[1_000.0, 0.0], &[vec![0.04], vec![0.09]])
+            .is_err());
+    }
+
+    #[test]
+    fn test_graduated_drawdown_tier_properties() {
+        let tiers = [
+            (DrawdownTier::Normal, 1.0, false, false, "NORMAL"),
+            (
+                DrawdownTier::Tier1HalfGross,
+                0.50,
+                false,
+                false,
+                "TIER1_HALF_GROSS",
+            ),
+            (
+                DrawdownTier::Tier2QuarterGrossFreezeWeakest,
+                0.25,
+                true,
+                false,
+                "TIER2_QUARTER_GROSS_FREEZE_WEAKEST",
+            ),
+            (DrawdownTier::Tier3Halted, 0.0, true, true, "TIER3_HALTED"),
+        ];
+        for (tier, mult, freeze, halt, label) in tiers {
+            assert_eq!(tier.gross_multiplier(), mult);
+            assert_eq!(tier.freeze_weakest_sleeve(), freeze);
+            assert_eq!(tier.halts_new_entries(), halt);
+            assert_eq!(tier.as_str(), label);
+            let json = serde_json::to_string(&tier).unwrap();
+            let back: DrawdownTier = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, tier);
+        }
+        assert_eq!(DrawdownTier::default(), DrawdownTier::Normal);
+    }
+
+    #[test]
+    fn test_evaluate_graduated_drawdown_ratchet_watermark_and_reset() {
+        let (t1, t2, t3) = (0.05, 0.10, 0.15);
+        let eval = |eq: f64, wm: f64, prev: DrawdownTier| {
+            evaluate_graduated_drawdown(eq, wm, prev, t1, t2, t3)
+        };
+
+        // At the watermark -> Normal; new high advances the watermark
+        assert_eq!(
+            eval(1_000.0, 1_000.0, DrawdownTier::Normal),
+            (DrawdownTier::Normal, 1_000.0)
+        );
+        assert_eq!(
+            eval(1_100.0, 1_000.0, DrawdownTier::Normal),
+            (DrawdownTier::Normal, 1_100.0)
+        );
+
+        // Exact boundaries from a 1,000 watermark: -5% / -10% / -15%
+        assert_eq!(
+            eval(951.0, 1_000.0, DrawdownTier::Normal).0,
+            DrawdownTier::Normal
+        );
+        assert_eq!(
+            eval(950.0, 1_000.0, DrawdownTier::Normal).0,
+            DrawdownTier::Tier1HalfGross
+        );
+        assert_eq!(
+            eval(900.0, 1_000.0, DrawdownTier::Normal).0,
+            DrawdownTier::Tier2QuarterGrossFreezeWeakest
+        );
+        assert_eq!(
+            eval(850.0, 1_000.0, DrawdownTier::Normal).0,
+            DrawdownTier::Tier3Halted
+        );
+
+        // Full path from a 1,100 watermark
+        let mut wm = 1_100.0;
+        let mut tier = DrawdownTier::Normal;
+        let path = [
+            (1_040.0, DrawdownTier::Tier1HalfGross), // -5.45%
+            (1_060.0, DrawdownTier::Tier1HalfGross), // -3.6%: ratchet holds
+            (985.0, DrawdownTier::Tier2QuarterGrossFreezeWeakest), // -10.45%
+            (1_080.0, DrawdownTier::Tier2QuarterGrossFreezeWeakest), // -1.8%: still holds
+            (930.0, DrawdownTier::Tier3Halted),      // -15.45%
+            (1_050.0, DrawdownTier::Tier3Halted),    // below watermark: no reset
+            (1_099.99, DrawdownTier::Tier3Halted),   // just below watermark
+            (1_100.0, DrawdownTier::Normal),         // reclaimed watermark: reset
+            (1_150.0, DrawdownTier::Normal),         // new high
+            (1_090.0, DrawdownTier::Tier1HalfGross), // -5.2% from the new 1,150 high
+        ];
+        for (eq, expected) in path {
+            let (next, next_wm) = eval(eq, wm, tier);
+            assert_eq!(next, expected, "equity={eq}, wm={wm}, prev={tier:?}");
+            assert!(next_wm >= wm, "watermark must never decrease");
+            tier = next;
+            wm = next_wm;
+        }
+        assert!((wm - 1_150.0).abs() < 1e-9);
+
+        // Non-finite equity keeps state; missing watermark bootstraps from equity
+        assert_eq!(
+            eval(f64::NAN, 1_000.0, DrawdownTier::Tier1HalfGross),
+            (DrawdownTier::Tier1HalfGross, 1_000.0)
+        );
+        assert_eq!(
+            eval(500.0, 0.0, DrawdownTier::Tier2QuarterGrossFreezeWeakest),
+            (DrawdownTier::Normal, 500.0)
+        );
+        assert_eq!(
+            eval(500.0, f64::NAN, DrawdownTier::Normal),
+            (DrawdownTier::Normal, 500.0)
+        );
+        assert_eq!(
+            eval(-10.0, 0.0, DrawdownTier::Normal),
+            (DrawdownTier::Tier3Halted, 0.0)
+        );
+        assert_eq!(
+            eval(-10.0, 1_000.0, DrawdownTier::Normal).0,
+            DrawdownTier::Tier3Halted
+        );
+
+        // Invalid tier thresholds fall back to 5% / 10% / 15% and are kept monotonic
+        assert_eq!(
+            evaluate_graduated_drawdown(940.0, 1_000.0, DrawdownTier::Normal, f64::NAN, 0.0, -1.0)
+                .0,
+            DrawdownTier::Tier1HalfGross
+        );
+        assert_eq!(
+            evaluate_graduated_drawdown(880.0, 1_000.0, DrawdownTier::Normal, 0.20, 0.10, 0.05).0,
+            DrawdownTier::Normal
+        );
+
+        // Configured tiers from RiskLimitsConfig
+        let limits = RiskLimitsConfig::default();
+        let (cfg_tier, _) = evaluate_graduated_drawdown(
+            960.0,
+            1_000.0,
+            DrawdownTier::Normal,
+            limits.drawdown_tier1_pct,
+            limits.drawdown_tier2_pct,
+            0.15,
+        );
+        assert_eq!(cfg_tier, DrawdownTier::Normal);
     }
 }

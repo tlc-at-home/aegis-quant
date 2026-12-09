@@ -3,7 +3,8 @@
 
 use crate::signing::{
     bump_nonce_high_water, next_monotonic_nonce, sign_l1_action, CancelAction, CancelWire,
-    OrderAction, OrderWire, UpdateLeverageAction, HL_EXCHANGE_OPTIMAL_BATCH_CHUNK,
+    OrderAction, OrderWire, TwapCancelAction, TwapOrderAction, TwapWire, UpdateLeverageAction,
+    HL_EXCHANGE_OPTIMAL_BATCH_CHUNK,
 };
 use aegis_core::{
     now_ms, parse_hl_f64_opt, parse_hl_i64_opt, parse_hl_u64_opt, round_dp, AegisError, ConfigMap,
@@ -364,7 +365,7 @@ impl RestWeightGovernor {
             "metaAndAssetCtxs" | "meta" | "frontendOpenOrders" | "openOrders" | "userFills"
             | "userFillsByTime" | "userFunding" | "fundingHistory" | "userAbstraction"
             | "portfolio" | "userVaultEquities" | "vaultDetails" | "candleSnapshot"
-            | "userFees" | "extraAgents" | "activeAssetData" => 20,
+            | "userFees" | "extraAgents" | "activeAssetData" | "predictedFundings" => 20,
             _ => 20,
         }
     }
@@ -1197,6 +1198,51 @@ pub fn parse_user_fee_rates_bps(raw: &Value) -> Option<(f64, f64)> {
     }
 }
 
+/// Parses Hyperliquid's `predictedFundings` `/info` JSON payload into `COIN_UPPER -> HlPerp fundingRate`.
+///
+/// Expected schema: `[[coin, [[venueName, {"fundingRate": "...", "nextFundingTime": ...}], ...]], ...]`.
+pub fn parse_predicted_fundings(raw: &Value) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    let Some(entries) = raw.as_array() else {
+        return out;
+    };
+    for entry in entries {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        if pair.len() < 2 {
+            continue;
+        }
+        let Some(coin_raw) = pair[0].as_str() else {
+            continue;
+        };
+        let coin_upper = coin_raw.trim().to_ascii_uppercase();
+        if coin_upper.is_empty() {
+            continue;
+        }
+        let Some(venues) = pair[1].as_array() else {
+            continue;
+        };
+        for venue_item in venues {
+            let Some(venue_pair) = venue_item.as_array() else {
+                continue;
+            };
+            if venue_pair.len() < 2 {
+                continue;
+            }
+            let venue_name = venue_pair[0].as_str().unwrap_or("").trim();
+            if !venue_name.eq_ignore_ascii_case("HlPerp") {
+                continue;
+            }
+            if let Some(rate) = parse_hl_f64_opt(venue_pair[1].get("fundingRate")) {
+                out.insert(coin_upper, rate);
+                break;
+            }
+        }
+    }
+    out
+}
+
 const HL_USER_FUNDING_PAGE_LIMIT: usize = 500;
 const HL_USER_FUNDING_MAX_PAGES: usize = 50;
 
@@ -1470,6 +1516,15 @@ impl HyperliquidHttpClient {
     pub fn fetch_meta_and_asset_ctxs(&self, cfg: &ConfigMap) -> Result<Value> {
         let opts = RequestOptions::background_sync().with_timeout_sec(self.timeout_sec.min(8));
         self.fetch_meta_and_asset_ctxs_for_network(cfg, is_testnet_configured(cfg), opts)
+    }
+
+    /// Polls Hyperliquid `/info` `predictedFundings` (weight `20`, `Normal` priority) and extracts
+    /// `"HlPerp"` `fundingRate` keyed by normalized uppercase coin symbol.
+    pub fn fetch_predicted_fundings(&self, cfg: &ConfigMap) -> Result<HashMap<String, f64>> {
+        let opts = RequestOptions::background_sync().with_timeout_sec(self.timeout_sec.min(8));
+        let raw =
+            self.post_info_with_options(&json!({ "type": "predictedFundings" }), cfg, opts)?;
+        Ok(parse_predicted_fundings(&raw))
     }
 
     /// Polls `allMids` returning `coin -> mid_price` across all Hyperliquid markets (`Surveillance <= 2s`).
@@ -2266,6 +2321,66 @@ impl HyperliquidHttpClient {
             all_acks.extend(acks);
         }
         Ok(all_acks)
+    }
+
+    /// Submits a Hyperliquid L1 native TWAP order (`type = "twapOrder"`) to `/exchange` via `sign_l1_action`.
+    pub fn submit_twap_order(
+        &self,
+        twap: TwapWire,
+        private_key_hex: &str,
+        db: Option<&DatabaseManager>,
+        cfg: &ConfigMap,
+    ) -> Result<Value> {
+        let action = TwapOrderAction::new(twap);
+        self.post_exchange_action(&action, private_key_hex, db, cfg)
+    }
+
+    /// Cancels an active Hyperliquid L1 native TWAP order (`type = "twapCancel"`) via `sign_l1_action`.
+    pub fn cancel_twap_order(
+        &self,
+        asset_index: u32,
+        twap_id: u64,
+        private_key_hex: &str,
+        db: Option<&DatabaseManager>,
+        cfg: &ConfigMap,
+    ) -> Result<Value> {
+        let action = TwapCancelAction::new(asset_index, twap_id);
+        self.post_exchange_action(&action, private_key_hex, db, cfg)
+    }
+
+    /// Submits a ladder of passive scale-order [`OrderWire`]s to `/exchange`, delegating cleanly
+    /// to [`Self::submit_orders_batch`] with `grouping = "na"`.
+    pub fn submit_scale_orders_batch(
+        &self,
+        wires: Vec<OrderWire>,
+        private_key_hex: &str,
+        db: Option<&DatabaseManager>,
+        cfg: &ConfigMap,
+    ) -> Result<Value> {
+        let maker_fee_bps = cfg.get_f64("maker_fee_bps", 1.5).max(0.0);
+        let orders_meta: Vec<(f64, f64, f64)> = wires
+            .iter()
+            .map(|w| {
+                let qty = w.s.parse::<f64>().unwrap_or(0.0).max(0.0);
+                let px = w.p.parse::<f64>().unwrap_or(0.0).max(0.0);
+                (qty, px, maker_fee_bps)
+            })
+            .collect();
+        let acks = self.submit_orders_batch(wires, &orders_meta, "na", private_key_hex, db, cfg)?;
+        let accepted = acks.iter().filter(|a| a.accepted).count();
+        let rejected = acks.len().saturating_sub(accepted);
+        let status = if acks.is_empty() || accepted > 0 {
+            "ok"
+        } else {
+            "err"
+        };
+        Ok(json!({
+            "status": status,
+            "submitted": acks.len(),
+            "accepted": accepted,
+            "rejected": rejected,
+            "acks": acks,
+        }))
     }
 
     /// Cancels a resting order on Hyperliquid by `(asset_index, oid)`.
@@ -3839,5 +3954,250 @@ mod tests {
             .cross_margin_cache
             .lock()
             .contains_key(&doge.asset_index));
+    }
+
+    #[test]
+    fn test_fetch_predicted_fundings_parses_hlperp_uppercase_and_enforces_governor() {
+        assert_eq!(
+            RestWeightGovernor::base_weight_for_request(
+                "https://api.hyperliquid.xyz/info",
+                &json!({ "type": "predictedFundings" })
+            ),
+            20
+        );
+
+        let srv = MockHttpServer::start_json(|path, body| {
+            assert_eq!(path, "/info");
+            assert_eq!(
+                body.get("type").and_then(Value::as_str),
+                Some("predictedFundings")
+            );
+            (
+                200,
+                json!([
+                    [
+                        "BTC",
+                        [
+                            ["BinPerp", { "fundingRate": "0.0001", "nextFundingTime": 1_700_006_400_000i64 }],
+                            ["HlPerp", { "fundingRate": "0.0000125", "nextFundingTime": 1_700_003_600_000i64 }],
+                            ["BybitPerp", { "fundingRate": "0.00009" }]
+                        ]
+                    ],
+                    [
+                        " eth ",
+                        [
+                            ["HlPerp", { "fundingRate": "-0.000025", "nextFundingTime": 1_700_003_600_000i64 }]
+                        ]
+                    ],
+                    [
+                        "SOL",
+                        [
+                            ["HlPerp", null],
+                            ["BinPerp", { "fundingRate": "0.0002" }]
+                        ]
+                    ],
+                    [
+                        "DOGE",
+                        [
+                            ["HlPerp", { "fundingRate": "NaN" }]
+                        ]
+                    ],
+                    [
+                        "kPEPE",
+                        [
+                            ["HlPerp", { "fundingRate": 0.00005 }]
+                        ]
+                    ]
+                ]),
+            )
+        });
+
+        let mut cfg = ConfigMap::new();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert("hyperliquid_testnet_url", srv.base_url());
+        cfg.insert("hyperliquid_allowed_hosts", "127.0.0.1");
+
+        let client = HyperliquidHttpClient::new(5);
+        let predicted = client
+            .fetch_predicted_fundings(&cfg)
+            .expect("predictedFundings fetch succeeds");
+        assert_eq!(predicted.len(), 3);
+        assert!((predicted["BTC"] - 0.0000125).abs() < 1e-12);
+        assert!((predicted["ETH"] - (-0.000025)).abs() < 1e-12);
+        assert!((predicted["KPEPE"] - 0.00005).abs() < 1e-12);
+        assert!(!predicted.contains_key("SOL"));
+        assert!(!predicted.contains_key("DOGE"));
+        assert_eq!(srv.request_count(), 1);
+
+        // Governor enforcement: drain Normal lane (floor 300) so weight-20 request sheds locally
+        srv.clear_requests();
+        let gov = Arc::new(RestWeightGovernor::new_enforced(900));
+        for _ in 0..15 {
+            assert!(gov.try_acquire(RequestPriority::Normal, 20).is_ok());
+        }
+        let governed_client = HyperliquidHttpClient::new(5).with_governor(Arc::clone(&gov));
+        let err = governed_client
+            .fetch_predicted_fundings(&cfg)
+            .expect_err("governor-constrained predictedFundings should shed");
+        assert!(is_governor_shed_error(&err));
+        assert_eq!(srv.request_count(), 0);
+    }
+
+    #[test]
+    fn test_submit_and_cancel_twap_order_and_scale_orders_batch() {
+        use crate::signing::{build_scale_order_wires, build_twap_order_wire};
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = MockHttpServer::start(move |req| {
+            assert_eq!(req.path, "/exchange");
+            captured_srv.lock().push(req.json_body.clone());
+            let act_type = req
+                .json_body
+                .pointer("/action/type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match act_type {
+                "twapOrder" => MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": {
+                        "type": "twapOrder",
+                        "data": { "status": { "running": { "twapId": 77742u64 } } }
+                    }
+                })),
+                "twapCancel" => MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": {
+                        "type": "twapCancel",
+                        "data": { "status": "success" }
+                    }
+                })),
+                "order" => {
+                    let n = req
+                        .json_body
+                        .pointer("/action/orders")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    let statuses: Vec<Value> = (0..n)
+                        .map(|i| {
+                            if i + 1 == n {
+                                json!({ "error": "Post only order would have immediately matched" })
+                            } else {
+                                json!({ "resting": { "oid": (9000 + i) as u64 } })
+                            }
+                        })
+                        .collect();
+                    MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": {
+                            "type": "order",
+                            "data": { "statuses": statuses }
+                        }
+                    }))
+                }
+                _ => MockHttpResponse::json(400, &json!({ "error": "unexpected action" })),
+            }
+        });
+
+        let mut cfg = ConfigMap::new();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert("hyperliquid_testnet_url", srv.base_url());
+        cfg.insert("hyperliquid_allowed_hosts", "127.0.0.1");
+        cfg.insert("maker_fee_bps", "1.5");
+
+        let pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let client = HyperliquidHttpClient::new(5);
+
+        // 1. submit_twap_order
+        let twap = build_twap_order_wire(0, true, 0.75, 90_000.0, 0.0001, 4, false, 15, true)
+            .expect("valid TWAP wire");
+        let twap_resp = client
+            .submit_twap_order(twap, pk, None, &cfg)
+            .expect("submit_twap_order succeeds");
+        assert_eq!(twap_resp["status"], "ok");
+        assert_eq!(
+            twap_resp.pointer("/response/data/status/running/twapId"),
+            Some(&json!(77742))
+        );
+
+        // 2. cancel_twap_order
+        let cancel_resp = client
+            .cancel_twap_order(0, 77742, pk, None, &cfg)
+            .expect("cancel_twap_order succeeds");
+        assert_eq!(cancel_resp["status"], "ok");
+        assert_eq!(
+            cancel_resp.pointer("/response/data/status"),
+            Some(&json!("success"))
+        );
+
+        // 3. submit_scale_orders_batch (empty batch performs zero HTTP calls)
+        let empty_resp = client
+            .submit_scale_orders_batch(Vec::new(), pk, None, &cfg)
+            .expect("empty scale batch succeeds");
+        assert_eq!(empty_resp["status"], "ok");
+        assert_eq!(empty_resp["submitted"], 0);
+        assert_eq!(captured.lock().len(), 2);
+
+        // 4. submit_scale_orders_batch (4 passive ALO rungs)
+        let scale_wires = build_scale_order_wires(
+            3,
+            true,
+            4.0,
+            150.0,
+            0.01,
+            0.01,
+            2,
+            4,
+            4.0,
+            20.0,
+            false,
+            Some("scale-sol"),
+        );
+        assert_eq!(scale_wires.len(), 4);
+        let batch_resp = client
+            .submit_scale_orders_batch(scale_wires, pk, None, &cfg)
+            .expect("submit_scale_orders_batch succeeds");
+        assert_eq!(batch_resp["status"], "ok");
+        assert_eq!(batch_resp["submitted"], 4);
+        assert_eq!(batch_resp["accepted"], 3);
+        assert_eq!(batch_resp["rejected"], 1);
+        let acks = batch_resp["acks"].as_array().expect("acks array");
+        assert_eq!(acks.len(), 4);
+        assert_eq!(acks[0]["exchange_order_id"], "hl-9000");
+        assert_eq!(acks[3]["accepted"], false);
+
+        // Verify signed payloads captured by mock /exchange
+        let reqs = captured.lock();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(
+            reqs[0]["action"],
+            json!({
+                "type": "twapOrder",
+                "twap": { "a": 0, "b": true, "s": "0.75", "r": false, "m": 15, "t": true }
+            })
+        );
+        assert!(reqs[0]
+            .pointer("/signature/r")
+            .and_then(Value::as_str)
+            .is_some());
+        assert_eq!(
+            reqs[1]["action"],
+            json!({ "type": "twapCancel", "a": 0, "t": 77742 })
+        );
+        assert!(reqs[1]
+            .pointer("/signature/r")
+            .and_then(Value::as_str)
+            .is_some());
+        assert_eq!(reqs[2].pointer("/action/type"), Some(&json!("order")));
+        assert_eq!(reqs[2].pointer("/action/grouping"), Some(&json!("na")));
+        assert_eq!(
+            reqs[2]
+                .pointer("/action/orders")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(4)
+        );
     }
 }

@@ -9,6 +9,7 @@ pub mod chop_carry_rv;
 pub mod engine;
 pub mod event_reversion;
 pub mod features;
+pub mod funding_forecast;
 pub mod liquidity;
 pub mod trend_breakout;
 
@@ -20,5 +21,6 @@ pub use chop_carry_rv::*;
 pub use engine::*;
 pub use event_reversion::*;
 pub use features::*;
+pub use funding_forecast::*;
 pub use liquidity::*;
 pub use trend_breakout::*;

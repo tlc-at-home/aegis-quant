@@ -70,6 +70,24 @@ pub struct RiskLimitsConfig {
     pub chop_exit_cooldown_sec: i64,
     #[serde(default)]
     pub allow_sub_1r_tp: bool,
+    #[serde(default = "default_carry_sl_pct")]
+    pub carry_sl_pct: f64,
+    #[serde(default = "default_carry_max_hold_hours")]
+    pub carry_max_hold_hours: f64,
+    #[serde(default = "default_max_portfolio_sigma_pct")]
+    pub max_portfolio_sigma_pct: f64,
+    #[serde(default = "default_partial_tp_1r_enabled")]
+    pub partial_tp_1r_enabled: bool,
+    #[serde(default = "default_partial_tp_1r_trigger_r")]
+    pub partial_tp_1r_trigger_r: f64,
+    #[serde(default = "default_partial_tp_1r_fraction")]
+    pub partial_tp_1r_fraction: f64,
+    #[serde(default = "default_drawdown_tier1_pct")]
+    pub drawdown_tier1_pct: f64,
+    #[serde(default = "default_drawdown_tier2_pct")]
+    pub drawdown_tier2_pct: f64,
+    #[serde(default = "default_min_maintenance_margin_buffer_mult")]
+    pub min_maintenance_margin_buffer_mult: f64,
 }
 
 fn default_breakeven_trigger_r() -> f64 {
@@ -89,7 +107,7 @@ fn default_stagnation_min_mfe_r() -> f64 {
 }
 
 fn default_risk_per_trade_equity_pct() -> f64 {
-    0.02
+    0.01
 }
 
 fn default_max_portfolio_heat_pct() -> f64 {
@@ -122,6 +140,42 @@ fn default_chop_carry_hold_min_rate_hourly() -> f64 {
 
 fn default_chop_exit_cooldown_sec() -> i64 {
     300
+}
+
+fn default_carry_sl_pct() -> f64 {
+    0.018
+}
+
+fn default_carry_max_hold_hours() -> f64 {
+    120.0
+}
+
+fn default_max_portfolio_sigma_pct() -> f64 {
+    0.10
+}
+
+fn default_partial_tp_1r_enabled() -> bool {
+    true
+}
+
+fn default_partial_tp_1r_trigger_r() -> f64 {
+    1.0
+}
+
+fn default_partial_tp_1r_fraction() -> f64 {
+    0.45
+}
+
+fn default_drawdown_tier1_pct() -> f64 {
+    0.05
+}
+
+fn default_drawdown_tier2_pct() -> f64 {
+    0.10
+}
+
+fn default_min_maintenance_margin_buffer_mult() -> f64 {
+    3.0
 }
 
 impl Default for RiskLimitsConfig {
@@ -162,6 +216,15 @@ impl Default for RiskLimitsConfig {
             chop_carry_hold_min_rate_hourly: 0.00025,
             chop_exit_cooldown_sec: 300,
             allow_sub_1r_tp: false,
+            carry_sl_pct: 0.018,
+            carry_max_hold_hours: 120.0,
+            max_portfolio_sigma_pct: 0.10,
+            partial_tp_1r_enabled: true,
+            partial_tp_1r_trigger_r: 1.0,
+            partial_tp_1r_fraction: 0.45,
+            drawdown_tier1_pct: 0.05,
+            drawdown_tier2_pct: 0.10,
+            min_maintenance_margin_buffer_mult: 3.0,
         }
     }
 }
@@ -242,6 +305,21 @@ impl RiskLimitsConfig {
                 .clamp(0.0, 0.01),
             chop_exit_cooldown_sec: cfg.get_i64("chop_exit_cooldown_sec", 1800).clamp(0, 86_400),
             allow_sub_1r_tp: false,
+            carry_sl_pct: cfg.get_f64("carry_sl_pct", 0.018).clamp(0.005, 0.10),
+            carry_max_hold_hours: cfg.get_f64("carry_max_hold_hours", 120.0).clamp(1.0, 720.0),
+            max_portfolio_sigma_pct: cfg
+                .get_f64("max_portfolio_sigma_pct", 0.10)
+                .clamp(0.02, 0.50),
+            partial_tp_1r_enabled: cfg.get_bool("partial_tp_1r_enabled", true),
+            partial_tp_1r_trigger_r: cfg.get_f64("partial_tp_1r_trigger_r", 1.0).clamp(0.5, 3.0),
+            partial_tp_1r_fraction: cfg
+                .get_f64("partial_tp_1r_fraction", 0.45)
+                .clamp(0.10, 0.75),
+            drawdown_tier1_pct: cfg.get_f64("drawdown_tier1_pct", 0.05).clamp(0.01, 0.50),
+            drawdown_tier2_pct: cfg.get_f64("drawdown_tier2_pct", 0.10).clamp(0.02, 0.75),
+            min_maintenance_margin_buffer_mult: cfg
+                .get_f64("min_maintenance_margin_buffer_mult", 3.0)
+                .clamp(1.5, 10.0),
         }
     }
 
@@ -270,6 +348,29 @@ impl RiskLimitsConfig {
             take_profit_default_pct: tp_pct,
             max_take_profit_pct: tp_pct,
             stagnation_time_stop_hours: hold_hours,
+            profit_lock_tier2_trigger_pct: 0.0,
+            profit_lock_tier2_floor_pct: 0.0,
+            profit_lock_tier3_trigger_pct: 0.0,
+            profit_lock_tier3_floor_pct: 0.0,
+            ..self.clone()
+        }
+    }
+
+    /// Returns a cloned [`RiskLimitsConfig`] scoped to Sleeve 4 delta-neutral `CARRY_PAIR` legs:
+    /// tight basis stop (`carry_sl_pct`), `protective_stop_atr_mult = 2.0`, stagnation time-stop disabled,
+    /// 1R partial TP disabled, and profit-lock tiers 2/3 disabled so carry runs to spread exit or basis stop.
+    pub fn for_carry_pair(&self) -> Self {
+        let sl_pct = if self.carry_sl_pct.is_finite() {
+            self.carry_sl_pct.clamp(0.005, 0.10)
+        } else {
+            0.018
+        };
+        Self {
+            protective_stop_default_pct: sl_pct,
+            max_protective_stop_pct: sl_pct,
+            protective_stop_atr_mult: 2.0,
+            stagnation_time_stop_hours: 0.0,
+            partial_tp_1r_enabled: false,
             profit_lock_tier2_trigger_pct: 0.0,
             profit_lock_tier2_floor_pct: 0.0,
             profit_lock_tier3_trigger_pct: 0.0,
@@ -860,5 +961,201 @@ mod tests {
         assert!(view_insolvent.is_insolvent);
         assert!(view_insolvent.is_ruin_halted(50.0));
         assert_eq!(view_insolvent.gross_leverage_x, 999.99);
+    }
+
+    #[test]
+    fn test_v22_risk_fields_defaults_config_parsing_and_clamping() {
+        // Appendix A defaults stay unchanged (user request): TP 2.8x ATR, breakeven 0.40R
+        let defaults = RiskLimitsConfig::default();
+        assert!((defaults.take_profit_atr_mult - 2.8).abs() < 1e-12);
+        assert!((defaults.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((defaults.carry_sl_pct - 0.018).abs() < 1e-12);
+        assert!((defaults.carry_max_hold_hours - 120.0).abs() < 1e-12);
+        assert!((defaults.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        assert!(defaults.partial_tp_1r_enabled);
+        assert!((defaults.partial_tp_1r_trigger_r - 1.0).abs() < 1e-12);
+        assert!((defaults.partial_tp_1r_fraction - 0.45).abs() < 1e-12);
+        assert!((defaults.drawdown_tier1_pct - 0.05).abs() < 1e-12);
+        assert!((defaults.drawdown_tier2_pct - 0.10).abs() < 1e-12);
+        assert!((defaults.min_maintenance_margin_buffer_mult - 3.0).abs() < 1e-12);
+
+        let from_empty = RiskLimitsConfig::from_config_map(&ConfigMap::new());
+        assert!((from_empty.take_profit_atr_mult - 2.8).abs() < 1e-12);
+        assert!((from_empty.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((from_empty.carry_sl_pct - 0.018).abs() < 1e-12);
+        assert!((from_empty.carry_max_hold_hours - 120.0).abs() < 1e-12);
+        assert!((from_empty.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        assert!(from_empty.partial_tp_1r_enabled);
+        assert!((from_empty.partial_tp_1r_trigger_r - 1.0).abs() < 1e-12);
+        assert!((from_empty.partial_tp_1r_fraction - 0.45).abs() < 1e-12);
+        assert!((from_empty.drawdown_tier1_pct - 0.05).abs() < 1e-12);
+        assert!((from_empty.drawdown_tier2_pct - 0.10).abs() < 1e-12);
+        assert!((from_empty.min_maintenance_margin_buffer_mult - 3.0).abs() < 1e-12);
+
+        // Seeded canonical config values parse through unchanged
+        let from_seeds = RiskLimitsConfig::from_config_map(&ConfigMap::from_defaults());
+        assert!((from_seeds.take_profit_atr_mult - 2.8).abs() < 1e-12);
+        assert!((from_seeds.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((from_seeds.carry_max_hold_hours - 120.0).abs() < 1e-12);
+
+        // In-range overrides
+        let mut in_range = ConfigMap::new();
+        in_range.insert("carry_sl_pct", "0.025");
+        in_range.insert("carry_max_hold_hours", "48");
+        in_range.insert("max_portfolio_sigma_pct", "0.15");
+        in_range.insert("partial_tp_1r_enabled", "false");
+        in_range.insert("partial_tp_1r_trigger_r", "1.5");
+        in_range.insert("partial_tp_1r_fraction", "0.30");
+        in_range.insert("drawdown_tier1_pct", "0.04");
+        in_range.insert("drawdown_tier2_pct", "0.08");
+        in_range.insert("min_maintenance_margin_buffer_mult", "4.0");
+        let parsed = RiskLimitsConfig::from_config_map(&in_range);
+        assert!((parsed.carry_sl_pct - 0.025).abs() < 1e-12);
+        assert!((parsed.carry_max_hold_hours - 48.0).abs() < 1e-12);
+        assert!((parsed.max_portfolio_sigma_pct - 0.15).abs() < 1e-12);
+        assert!(!parsed.partial_tp_1r_enabled);
+        assert!((parsed.partial_tp_1r_trigger_r - 1.5).abs() < 1e-12);
+        assert!((parsed.partial_tp_1r_fraction - 0.30).abs() < 1e-12);
+        assert!((parsed.drawdown_tier1_pct - 0.04).abs() < 1e-12);
+        assert!((parsed.drawdown_tier2_pct - 0.08).abs() < 1e-12);
+        assert!((parsed.min_maintenance_margin_buffer_mult - 4.0).abs() < 1e-12);
+
+        // Upper-bound clamping
+        let mut too_high = ConfigMap::new();
+        too_high.insert("carry_sl_pct", "0.50");
+        too_high.insert("carry_max_hold_hours", "10000");
+        too_high.insert("max_portfolio_sigma_pct", "0.99");
+        too_high.insert("partial_tp_1r_trigger_r", "9.0");
+        too_high.insert("partial_tp_1r_fraction", "0.95");
+        too_high.insert("drawdown_tier1_pct", "0.90");
+        too_high.insert("drawdown_tier2_pct", "0.95");
+        too_high.insert("min_maintenance_margin_buffer_mult", "50");
+        let high = RiskLimitsConfig::from_config_map(&too_high);
+        assert!((high.carry_sl_pct - 0.10).abs() < 1e-12);
+        assert!((high.carry_max_hold_hours - 720.0).abs() < 1e-12);
+        assert!((high.max_portfolio_sigma_pct - 0.50).abs() < 1e-12);
+        assert!((high.partial_tp_1r_trigger_r - 3.0).abs() < 1e-12);
+        assert!((high.partial_tp_1r_fraction - 0.75).abs() < 1e-12);
+        assert!((high.drawdown_tier1_pct - 0.50).abs() < 1e-12);
+        assert!((high.drawdown_tier2_pct - 0.75).abs() < 1e-12);
+        assert!((high.min_maintenance_margin_buffer_mult - 10.0).abs() < 1e-12);
+
+        // Lower-bound clamping and garbage fallback
+        let mut too_low = ConfigMap::new();
+        too_low.insert("carry_sl_pct", "0.0001");
+        too_low.insert("carry_max_hold_hours", "0.0");
+        too_low.insert("max_portfolio_sigma_pct", "0.0");
+        too_low.insert("partial_tp_1r_enabled", "not-a-bool");
+        too_low.insert("partial_tp_1r_trigger_r", "0.1");
+        too_low.insert("partial_tp_1r_fraction", "0.01");
+        too_low.insert("drawdown_tier1_pct", "0.0");
+        too_low.insert("drawdown_tier2_pct", "abc");
+        too_low.insert("min_maintenance_margin_buffer_mult", "1.0");
+        let low = RiskLimitsConfig::from_config_map(&too_low);
+        assert!((low.carry_sl_pct - 0.005).abs() < 1e-12);
+        assert!((low.carry_max_hold_hours - 1.0).abs() < 1e-12);
+        assert!((low.max_portfolio_sigma_pct - 0.02).abs() < 1e-12);
+        assert!(low.partial_tp_1r_enabled);
+        assert!((low.partial_tp_1r_trigger_r - 0.5).abs() < 1e-12);
+        assert!((low.partial_tp_1r_fraction - 0.10).abs() < 1e-12);
+        assert!((low.drawdown_tier1_pct - 0.01).abs() < 1e-12);
+        assert!((low.drawdown_tier2_pct - 0.10).abs() < 1e-12);
+        assert!((low.min_maintenance_margin_buffer_mult - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_v22_risk_limits_serde_defaults_for_missing_fields() {
+        // Older serialized snapshots (pre-v2.2) without the new keys must deserialize with v2.2 defaults
+        let mut value = serde_json::to_value(RiskLimitsConfig::default()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        for key in [
+            "carry_sl_pct",
+            "carry_max_hold_hours",
+            "max_portfolio_sigma_pct",
+            "partial_tp_1r_enabled",
+            "partial_tp_1r_trigger_r",
+            "partial_tp_1r_fraction",
+            "drawdown_tier1_pct",
+            "drawdown_tier2_pct",
+            "min_maintenance_margin_buffer_mult",
+        ] {
+            assert!(obj.remove(key).is_some(), "missing serialized key {key}");
+        }
+        let parsed: RiskLimitsConfig = serde_json::from_value(value).unwrap();
+        assert!((parsed.carry_sl_pct - 0.018).abs() < 1e-12);
+        assert!((parsed.carry_max_hold_hours - 120.0).abs() < 1e-12);
+        assert!((parsed.max_portfolio_sigma_pct - 0.10).abs() < 1e-12);
+        assert!(parsed.partial_tp_1r_enabled);
+        assert!((parsed.partial_tp_1r_trigger_r - 1.0).abs() < 1e-12);
+        assert!((parsed.partial_tp_1r_fraction - 0.45).abs() < 1e-12);
+        assert!((parsed.drawdown_tier1_pct - 0.05).abs() < 1e-12);
+        assert!((parsed.drawdown_tier2_pct - 0.10).abs() < 1e-12);
+        assert!((parsed.min_maintenance_margin_buffer_mult - 3.0).abs() < 1e-12);
+        assert!((parsed.take_profit_atr_mult - 2.8).abs() < 1e-12);
+        assert!((parsed.breakeven_trigger_r - 0.40).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_for_carry_pair_scopes_basis_stop_and_disables_runner_exits() {
+        let mut prod = ConfigMap::new();
+        prod.insert("max_protective_stop_pct", "0.055");
+        prod.insert("max_take_profit_pct", "0.085");
+        prod.insert("profit_lock_tier2_trigger_pct", "0.025");
+        prod.insert("profit_lock_tier2_floor_pct", "0.010");
+        prod.insert("profit_lock_tier3_trigger_pct", "0.036");
+        prod.insert("profit_lock_tier3_floor_pct", "0.020");
+        prod.insert("stagnation_time_stop_hours", "12.0");
+        prod.insert("carry_sl_pct", "0.022");
+        let base = RiskLimitsConfig::from_config_map(&prod);
+        assert!(base.partial_tp_1r_enabled);
+        assert!((base.profit_lock_tier2_trigger_pct - 0.025).abs() < 1e-12);
+
+        let carry = base.for_carry_pair();
+        assert!((carry.protective_stop_default_pct - 0.022).abs() < 1e-12);
+        assert!((carry.max_protective_stop_pct - 0.022).abs() < 1e-12);
+        assert!((carry.protective_stop_atr_mult - 2.0).abs() < 1e-12);
+        assert_eq!(carry.stagnation_time_stop_hours, 0.0);
+        assert!(!carry.partial_tp_1r_enabled);
+        assert_eq!(carry.profit_lock_tier2_trigger_pct, 0.0);
+        assert_eq!(carry.profit_lock_tier2_floor_pct, 0.0);
+        assert_eq!(carry.profit_lock_tier3_trigger_pct, 0.0);
+        assert_eq!(carry.profit_lock_tier3_floor_pct, 0.0);
+
+        // Everything else is inherited unchanged (incl. Appendix A defaults)
+        assert!(!carry.allow_sub_1r_tp);
+        assert!((carry.take_profit_atr_mult - 2.8).abs() < 1e-12);
+        assert!((carry.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((carry.max_take_profit_pct - 0.085).abs() < 1e-12);
+        assert!((carry.take_profit_default_pct - base.take_profit_default_pct).abs() < 1e-12);
+        assert!((carry.carry_sl_pct - 0.022).abs() < 1e-12);
+        assert!((carry.carry_max_hold_hours - base.carry_max_hold_hours).abs() < 1e-12);
+        assert!((carry.max_portfolio_sigma_pct - base.max_portfolio_sigma_pct).abs() < 1e-12);
+        assert_eq!(carry.stop_out_cooldown_sec, base.stop_out_cooldown_sec);
+        assert_eq!(carry.risk_tier, base.risk_tier);
+
+        // Base limits are not mutated by scoping
+        assert!(base.partial_tp_1r_enabled);
+        assert!((base.protective_stop_atr_mult - 2.2).abs() < 1e-12);
+        assert!((base.stagnation_time_stop_hours - 12.0).abs() < 1e-12);
+
+        // Default carry_sl_pct (1.8%) and non-finite / out-of-range fallbacks
+        let default_carry = RiskLimitsConfig::default().for_carry_pair();
+        assert!((default_carry.protective_stop_default_pct - 0.018).abs() < 1e-12);
+        assert!((default_carry.max_protective_stop_pct - 0.018).abs() < 1e-12);
+
+        let nan_carry = RiskLimitsConfig {
+            carry_sl_pct: f64::NAN,
+            ..RiskLimitsConfig::default()
+        }
+        .for_carry_pair();
+        assert!((nan_carry.protective_stop_default_pct - 0.018).abs() < 1e-12);
+        assert!((nan_carry.max_protective_stop_pct - 0.018).abs() < 1e-12);
+
+        let wide_carry = RiskLimitsConfig {
+            carry_sl_pct: 0.50,
+            ..RiskLimitsConfig::default()
+        }
+        .for_carry_pair();
+        assert!((wide_carry.protective_stop_default_pct - 0.10).abs() < 1e-12);
     }
 }
