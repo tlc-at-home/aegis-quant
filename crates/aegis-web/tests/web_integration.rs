@@ -139,7 +139,7 @@ async fn test_web_health_dashboard_risk_tier_and_position_close() {
     let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
     assert_eq!(health_json["status"], "ok");
     assert_eq!(health_json["execution_mode"], "PAPER");
-    assert_eq!(health_json["risk_tier"], "extreme");
+    assert_eq!(health_json["risk_tier"], "standard");
     assert_eq!(health_json["views_healthy_count"], 7);
 
     // 3. GET /api/v1/dashboard
@@ -4608,6 +4608,91 @@ async fn test_web_risk_tier_switch_and_config_sync_with_override_preservation() 
             .unwrap();
         assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
     }
+
+    // 4. POST /api/v1/config fee_tier synchronization + explicit override preservation + custom preservation
+    let res_fee_plat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"updates":{"fee_tier":"platinum","maker_rebate_bps":"0.30","backtest_maker_volume_share_pct":"3.0"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fee_plat.status(), StatusCode::OK);
+    let cfg_plat = db.load_config().unwrap();
+    assert_eq!(cfg_plat.get_str("fee_tier", ""), "platinum");
+    assert!((cfg_plat.get_f64("maker_fee_bps", -1.0) - 0.0).abs() < 1e-6);
+    assert!((cfg_plat.get_f64("taker_fee_bps", -1.0) - 2.8).abs() < 1e-6);
+    assert!((cfg_plat.get_f64("maker_rebate_bps", -1.0) - 0.30).abs() < 1e-6);
+    assert!((cfg_plat.get_f64("backtest_maker_volume_share_pct", -1.0) - 3.0).abs() < 1e-6);
+
+    // Explicit maker_fee_bps in the same write must be preserved while taker_fee_bps syncs from Gold
+    let res_fee_ovr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"updates":{"fee_tier":"gold","maker_fee_bps":"0.2"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fee_ovr.status(), StatusCode::OK);
+    let cfg_gold_ovr = db.load_config().unwrap();
+    assert_eq!(cfg_gold_ovr.get_str("fee_tier", ""), "gold");
+    assert!((cfg_gold_ovr.get_f64("maker_fee_bps", -1.0) - 0.2).abs() < 1e-6);
+    assert!((cfg_gold_ovr.get_f64("taker_fee_bps", -1.0) - 3.0).abs() < 1e-6);
+
+    // Switching fee_tier to custom must preserve existing maker_fee_bps and taker_fee_bps
+    let res_fee_custom = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"config_key":"fee_tier","config_value":"custom"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fee_custom.status(), StatusCode::OK);
+    let cfg_fee_custom = db.load_config().unwrap();
+    assert_eq!(cfg_fee_custom.get_str("fee_tier", ""), "custom");
+    assert!((cfg_fee_custom.get_f64("maker_fee_bps", -1.0) - 0.2).abs() < 1e-6);
+    assert!((cfg_fee_custom.get_f64("taker_fee_bps", -1.0) - 3.0).abs() < 1e-6);
+
+    for bad_fee_payload in [
+        r#"{"config_key":"fee_tier","config_value":"titanium"}"#,
+        r#"{"config_key":"maker_rebate_bps","config_value":"1.5"}"#,
+        r#"{"config_key":"backtest_maker_volume_share_pct","config_value":"105.0"}"#,
+    ] {
+        let bad_fee_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_fee_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_fee_res.status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]
@@ -4677,7 +4762,7 @@ async fn test_v2_1_run_mode_endpoint_guard_and_dashboard_exposure() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(health_json["platform_version"], "2.2.0");
+    assert_eq!(health_json["platform_version"], "2.2.1");
     assert_eq!(health_json["trading_run_mode"], "ACTIVE");
 
     // 2. Attempting STANDBY via POST /api/v1/run-mode or /api/v1/config with an OPEN position fails with 400
@@ -4800,7 +4885,7 @@ async fn test_v2_1_run_mode_endpoint_guard_and_dashboard_exposure() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(dash_json["platform_version"], "2.2.0");
+    assert_eq!(dash_json["platform_version"], "2.2.1");
     assert_eq!(dash_json["trading_run_mode"], "STANDBY");
     assert_eq!(dash_json["trading_run_mode_reason"], "API key rotation");
     assert_eq!(dash_json["priority_monitor_health"]["status"], "STANDBY");
@@ -5270,6 +5355,7 @@ async fn test_dashboard_api_exposes_sleeve_s4_separated_from_s3_and_validates_s4
         let mgr = new_test_db_noauth();
         mgr.set_config_value("execution_mode", "PAPER", None)
             .unwrap();
+        mgr.set_config_value("risk_tier", "extreme", None).unwrap();
 
         let sol_id = mgr
             .upsert_exchange_asset(&AssetUpsertInput {

@@ -1808,4 +1808,30 @@ mod tests {
         assert!((parsed.drawdown_breaker.gross_multiplier - 1.0).abs() < 1e-12);
         assert_eq!(parsed.drawdown_breaker.high_watermark_usdc, 0.0);
     }
+
+    #[test]
+    fn test_validate_v221_fee_tier_and_rebate_config_keys() {
+        for tier in [
+            "wood", "bronze", "silver", "gold", "platinum", "diamond", "custom", "DIAMOND",
+        ] {
+            assert!(validate_config_key_value("fee_tier", tier).is_ok());
+        }
+        assert!(validate_config_key_value("fee_tier", "invalid_tier").is_err());
+
+        assert!(validate_config_key_value("maker_fee_bps", "0.0").is_ok());
+        assert!(validate_config_key_value("taker_fee_bps", "2.8").is_ok());
+        assert!(validate_config_key_value("maker_fee_bps", "-0.1").is_err());
+
+        assert!(validate_config_key_value("maker_rebate_bps", "0.0").is_ok());
+        assert!(validate_config_key_value("maker_rebate_bps", "0.3").is_ok());
+        assert!(validate_config_key_value("maker_rebate_bps", "1.0").is_ok());
+        assert!(validate_config_key_value("maker_rebate_bps", "-0.01").is_err());
+        assert!(validate_config_key_value("maker_rebate_bps", "1.01").is_err());
+
+        assert!(validate_config_key_value("backtest_maker_volume_share_pct", "0.0").is_ok());
+        assert!(validate_config_key_value("backtest_maker_volume_share_pct", "3.0").is_ok());
+        assert!(validate_config_key_value("backtest_maker_volume_share_pct", "100.0").is_ok());
+        assert!(validate_config_key_value("backtest_maker_volume_share_pct", "-0.1").is_err());
+        assert!(validate_config_key_value("backtest_maker_volume_share_pct", "100.1").is_err());
+    }
 }

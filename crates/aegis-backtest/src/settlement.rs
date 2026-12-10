@@ -64,6 +64,7 @@ pub struct SimulationState {
     pub order_depth_ratio_sum: f64,
     pub order_depth_ratio_samples: usize,
     pub total_fees_usdc: f64,
+    pub total_maker_rebates_usdc: f64,
     pub total_funding_usdc: f64,
     pub s1_attribution_usdc: f64,
     pub s2_attribution_usdc: f64,
@@ -122,6 +123,7 @@ impl SimulationState {
             order_depth_ratio_sum: 0.0,
             order_depth_ratio_samples: 0,
             total_fees_usdc: 0.0,
+            total_maker_rebates_usdc: 0.0,
             total_funding_usdc: 0.0,
             s1_attribution_usdc: 0.0,
             s2_attribution_usdc: 0.0,
@@ -576,6 +578,40 @@ fn record_sleeve_attribution(
     }
 }
 
+/// Records passive maker rebate credits into `sleeve_breakdown[sleeve].maker_rebates_usdc`.
+#[allow(clippy::too_many_arguments)]
+fn record_sleeve_maker_rebate(
+    state: &mut SimulationState,
+    is_carry: bool,
+    rebate_usdc: f64,
+    side: OrderSide,
+    w_s1: f64,
+    w_s2: f64,
+    w_s3: f64,
+) {
+    if !rebate_usdc.is_finite() || rebate_usdc <= 0.0 {
+        return;
+    }
+    if is_carry {
+        state
+            .sleeve_breakdown
+            .entry("S4".to_string())
+            .or_default()
+            .maker_rebates_usdc += rebate_usdc;
+        return;
+    }
+    let (sh1, sh2, sh3) = compute_sleeve_shares(side, w_s1, w_s2, w_s3);
+    for (label, share) in [("S1", sh1), ("S2", sh2), ("S3", sh3)] {
+        if share.abs() > 1e-9 {
+            state
+                .sleeve_breakdown
+                .entry(label.to_string())
+                .or_default()
+                .maker_rebates_usdc += rebate_usdc * share;
+        }
+    }
+}
+
 /// Settles a full close of an `OPEN` position, stamping `closed_at_ms` at `bar_close_ts_ms` (`R14-L22`).
 #[allow(clippy::too_many_arguments)]
 pub fn settle_full_close(
@@ -732,7 +768,7 @@ pub fn settle_partial_reduce_with_reason(
     pos.filled_quantity = round_dp(pos.filled_quantity - trim_qty, 8);
     pos.requested_quantity = pos.filled_quantity;
     pos.committed_notional_usdc = round_dp(pos.entry_price * pos.filled_quantity, 4);
-    pos.fees_paid_usdc = round_dp((pos.fees_paid_usdc - alloc_entry_fee).max(0.0), 4);
+    pos.fees_paid_usdc = round_dp(pos.fees_paid_usdc - alloc_entry_fee, 4);
     pos.funding_accrued_usdc = round_dp(pos.funding_accrued_usdc - alloc_funding, 4);
     if total_equity_usdc > 1e-6 {
         pos.portfolio_weight = round_dp(
@@ -757,7 +793,10 @@ pub fn fill_working_orders(
     risk_engine: &RiskEngine,
     state: &mut SimulationState,
 ) -> Result<HashSet<i64>> {
-    let default_cfg = BacktestConfig::default();
+    let default_cfg = BacktestConfig {
+        maker_fee_bps,
+        ..BacktestConfig::default()
+    };
     let bar_duration_ms = resolve_bar_duration_ms(point_bars, &default_cfg);
     fill_working_orders_with_config(
         point_assets,
@@ -785,6 +824,7 @@ pub fn fill_working_orders_with_config(
     risk_engine: &RiskEngine,
     state: &mut SimulationState,
 ) -> Result<HashSet<i64>> {
+    let _ = maker_fee_bps;
     let active_list = state.active_positions_snapshot();
     let pre_ledger = risk_engine.evaluate_ledger(state.realized_cash_equity, &active_list);
     let chop_risk = (!state.chop_position_pids.is_empty())
@@ -904,10 +944,21 @@ pub fn fill_working_orders_with_config(
                 pos.fees_paid_usdc += commit.fees_paid_usdc;
                 pos.opened_at_ms = Some(fill_ts);
                 pos.updated_at_ms = fill_ts;
+                let (w1, w2, w3) = (
+                    pos.s1_weight_contrib,
+                    pos.s2_weight_contrib,
+                    pos.s3_weight_contrib,
+                );
                 state.initial_limit_price_by_pid.remove(&filled_pid);
                 state.maker_only_pids.remove(&filled_pid);
                 state.realized_cash_equity -= commit.fees_paid_usdc;
                 state.total_fees_usdc += commit.fees_paid_usdc;
+                let rebate_bps = config.effective_maker_rebate_bps();
+                if rebate_bps > 0.0 {
+                    let rebate_usdc = round_dp(filled_notional * (rebate_bps / 10_000.0), 4);
+                    state.total_maker_rebates_usdc += rebate_usdc;
+                    record_sleeve_maker_rebate(state, is_carry, rebate_usdc, side, w1, w2, w3);
+                }
                 if was_partial_fill {
                     state.partial_fill_count += 1;
                 }
@@ -960,7 +1011,10 @@ pub fn fill_working_orders_with_config(
                             let old_notional = pos.entry_price * old_qty;
                             let add_notional = inc.entry_price * add_qty;
                             let tot_notional = (old_notional + add_notional).max(1e-8);
-                            let add_fee = round_dp(add_notional * (maker_fee_bps / 10_000.0), 4);
+                            let add_fee = round_dp(
+                                add_notional * (config.effective_maker_fee_bps() / 10_000.0),
+                                4,
+                            );
                             pos.entry_price = round_dp(tot_notional / new_qty, 8);
                             if pos.entry_r0 <= 0.0 && pos.protective_stop_px > 0.0 {
                                 pos.entry_r0 = (pos.entry_price - pos.protective_stop_px).abs();
@@ -999,6 +1053,22 @@ pub fn fill_working_orders_with_config(
                     }
                 }
                 if let Some(add_notional) = merged_notional_opt {
+                    let rebate_bps = config.effective_maker_rebate_bps();
+                    if rebate_bps > 0.0 {
+                        let rebate_usdc = round_dp(add_notional * (rebate_bps / 10_000.0), 4);
+                        state.total_maker_rebates_usdc += rebate_usdc;
+                        if let Some(side) = inc_side {
+                            record_sleeve_maker_rebate(
+                                state,
+                                inc_is_carry,
+                                rebate_usdc,
+                                side,
+                                inc.s1_weight_contrib * inc_partial_scale,
+                                inc.s2_weight_contrib * inc_partial_scale,
+                                inc.s3_weight_contrib * inc_partial_scale,
+                            );
+                        }
+                    }
                     record_fill_microstructure(state, asset, add_notional, None);
                 }
             }
@@ -1368,21 +1438,32 @@ pub fn process_intrabar_stops_and_funding(
                     && rem_qty * asset.mark_price >= min_notional
                 {
                     let trim_notional = (asset.mark_price * trim_qty).abs();
+                    let (w1, w2, w3) = (
+                        pos.s1_weight_contrib,
+                        pos.s2_weight_contrib,
+                        pos.s3_weight_contrib,
+                    );
                     state.partial_tp_taken_pids.insert(pos.id);
                     state.partial_tp_1r_count += 1;
-                    // Passive reduce-only partial TP at 1R (maker fee, zero taker walk slippage)
+                    // Passive reduce-only partial TP at 1R (signed net maker fee, zero taker walk slippage)
                     settle_partial_reduce_with_reason(
                         &mut pos,
                         asset,
                         trim_qty,
                         side,
                         0.0,
-                        config.maker_fee_bps,
+                        config.effective_maker_fee_bps(),
                         bar_close_ts_ms,
                         cur_ledger.total_equity_usdc,
                         "PARTIAL_TP_1R",
                         state,
                     );
+                    let rebate_bps = config.effective_maker_rebate_bps();
+                    if rebate_bps > 0.0 {
+                        let rebate_usdc = round_dp(trim_notional * (rebate_bps / 10_000.0), 4);
+                        state.total_maker_rebates_usdc += rebate_usdc;
+                        record_sleeve_maker_rebate(state, false, rebate_usdc, side, w1, w2, w3);
+                    }
                     record_fill_microstructure(state, asset, trim_notional, None);
                 }
             }

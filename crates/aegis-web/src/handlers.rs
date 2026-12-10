@@ -197,12 +197,35 @@ fn normalize_pending_config_write(
     let clean_k = key.trim().to_ascii_lowercase();
     let norm_val = if clean_k == "execution_mode" || clean_k == "trading_run_mode" {
         raw_val.trim().to_ascii_uppercase()
-    } else if clean_k == "vault_role" || clean_k == "beta_neutralization_mode" {
+    } else if clean_k == "vault_role"
+        || clean_k == "beta_neutralization_mode"
+        || clean_k == "fee_tier"
+    {
         raw_val.trim().to_ascii_lowercase()
     } else {
         raw_val
     };
     Ok((clean_k, norm_val))
+}
+
+/// Computes synchronized `(maker_fee_bps, taker_fee_bps)` config writes for a named `HyperliquidFeeTier`,
+/// skipping any rate explicitly supplied in the same `POST /api/v1/config` request.
+fn fee_tier_sync_writes(
+    raw_fee_tier: &str,
+    explicit_maker_fee_updated: bool,
+    explicit_taker_fee_updated: bool,
+) -> Vec<(&'static str, String)> {
+    let mut synced = Vec::new();
+    if let Some(tier) = aegis_core::HyperliquidFeeTier::parse(raw_fee_tier) {
+        let (maker_bps, taker_bps) = tier.perpetual_fee_rates_bps();
+        if !explicit_maker_fee_updated {
+            synced.push(("maker_fee_bps", format!("{maker_bps:.1}")));
+        }
+        if !explicit_taker_fee_updated {
+            synced.push(("taker_fee_bps", format!("{taker_bps:.1}")));
+        }
+    }
+    synced
 }
 
 /// `POST /api/v1/config` — Updates validated runtime config keys or Fernet-encrypted credentials in `system_config`.
@@ -310,6 +333,9 @@ pub async fn post_config_handler(
             let mut explicit_mult_updated: Option<f64> = None;
             let mut explicit_risk_pct_updated = false;
             let mut explicit_max_weight_updated = false;
+            let mut fee_tier_updated: Option<String> = None;
+            let mut explicit_maker_fee_updated = false;
+            let mut explicit_taker_fee_updated = false;
             for (k, val_str, desc) in &pending_writes {
                 if k == "trading_run_mode" {
                     continue;
@@ -326,6 +352,12 @@ pub async fn post_config_handler(
                     explicit_risk_pct_updated = true;
                 } else if k == "max_single_asset_weight" {
                     explicit_max_weight_updated = true;
+                } else if k == "fee_tier" {
+                    fee_tier_updated = Some(val_str.clone());
+                } else if k == "maker_fee_bps" {
+                    explicit_maker_fee_updated = true;
+                } else if k == "taker_fee_bps" {
+                    explicit_taker_fee_updated = true;
                 }
                 db.set_config_value(k, val_str, desc.as_deref())?;
                 keys.push(k.clone());
@@ -376,6 +408,23 @@ pub async fn post_config_handler(
                         Some("Synchronized with risk_tier update"),
                     )?;
                     keys.push("max_single_asset_weight".to_string());
+                }
+            }
+
+            // Keep maker_fee_bps and taker_fee_bps synchronized when fee_tier is set to a named
+            // Hyperliquid tier unless explicitly overridden in the same write
+            if let Some(raw_fee_tier) = fee_tier_updated {
+                for (sync_k, sync_v) in fee_tier_sync_writes(
+                    &raw_fee_tier,
+                    explicit_maker_fee_updated,
+                    explicit_taker_fee_updated,
+                ) {
+                    db.set_config_value(
+                        sync_k,
+                        &sync_v,
+                        Some("Synchronized with fee_tier update"),
+                    )?;
+                    keys.push(sync_k.to_string());
                 }
             }
 
@@ -707,4 +756,43 @@ pub async fn post_auth_logout_handler(
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fee_tier_normalization_and_sync_writes_respect_overrides() {
+        assert_eq!(
+            normalize_pending_config_write("fee_tier", " PLATINUM ".to_string()).unwrap(),
+            ("fee_tier".to_string(), "platinum".to_string())
+        );
+        assert!(normalize_pending_config_write("fee_tier", "unknown".to_string()).is_err());
+
+        assert_eq!(
+            fee_tier_sync_writes("wood", false, false),
+            vec![
+                ("maker_fee_bps", "1.5".to_string()),
+                ("taker_fee_bps", "4.5".to_string()),
+            ]
+        );
+        assert_eq!(
+            fee_tier_sync_writes("platinum", false, false),
+            vec![
+                ("maker_fee_bps", "0.0".to_string()),
+                ("taker_fee_bps", "2.8".to_string()),
+            ]
+        );
+        assert_eq!(
+            fee_tier_sync_writes("gold", true, false),
+            vec![("taker_fee_bps", "3.0".to_string())]
+        );
+        assert_eq!(
+            fee_tier_sync_writes("diamond", false, true),
+            vec![("maker_fee_bps", "0.0".to_string())]
+        );
+        assert!(fee_tier_sync_writes("silver", true, true).is_empty());
+        assert!(fee_tier_sync_writes("custom", false, false).is_empty());
+    }
 }
