@@ -172,7 +172,7 @@ export async function switchRiskTier(tier) {
     hooks.onRiskTierButtons(data.risk_tier || tier);
     hooks.onToast(
       `Switched active Risk Tier -> ${(data.risk_tier || tier).toUpperCase()} (${Number(
-        data.target_leverage_multiplier || 1.85
+        data.target_leverage_multiplier || 1.00
       ).toFixed(2)}x)`
     );
     await refreshAll(true);
