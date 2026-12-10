@@ -26,6 +26,8 @@ pub struct RiskLimitsConfig {
     pub stop_out_cooldown_sec: i64,
     pub maker_fee_bps: f64,
     pub taker_fee_bps: f64,
+    #[serde(default)]
+    pub maker_rebate_bps: f64,
     #[serde(default = "default_breakeven_trigger_r")]
     pub breakeven_trigger_r: f64,
     #[serde(default = "default_breakeven_lock_r")]
@@ -91,7 +93,7 @@ pub struct RiskLimitsConfig {
 }
 
 fn default_breakeven_trigger_r() -> f64 {
-    0.40
+    0.80
 }
 
 fn default_breakeven_lock_r() -> f64 {
@@ -107,11 +109,11 @@ fn default_stagnation_min_mfe_r() -> f64 {
 }
 
 fn default_risk_per_trade_equity_pct() -> f64 {
-    0.01
+    0.006
 }
 
 fn default_max_portfolio_heat_pct() -> f64 {
-    0.12
+    0.08
 }
 
 fn default_portfolio_risk_correlation() -> f64 {
@@ -139,7 +141,7 @@ fn default_chop_carry_hold_min_rate_hourly() -> f64 {
 }
 
 fn default_chop_exit_cooldown_sec() -> i64 {
-    300
+    1800
 }
 
 fn default_carry_sl_pct() -> f64 {
@@ -181,25 +183,26 @@ fn default_min_maintenance_margin_buffer_mult() -> f64 {
 impl Default for RiskLimitsConfig {
     fn default() -> Self {
         Self {
-            risk_tier: RiskTier::Extreme,
-            target_leverage_multiplier: 1.85,
+            risk_tier: RiskTier::Standard,
+            target_leverage_multiplier: 1.00,
             max_gross_leverage_x: 2.50,
-            max_single_asset_weight: 0.25,
+            max_single_asset_weight: 0.15,
             min_rebalance_delta_weight: 0.025,
             min_order_notional_usdc: 12.0,
             protective_stop_atr_mult: 2.2,
             protective_stop_default_pct: 0.04,
-            take_profit_atr_mult: 2.8,
-            take_profit_default_pct: 0.055,
+            take_profit_atr_mult: 3.8,
+            take_profit_default_pct: 0.070,
             stop_out_cooldown_sec: 1800,
             maker_fee_bps: 1.5,
             taker_fee_bps: 4.5,
-            breakeven_trigger_r: 0.40,
+            maker_rebate_bps: 0.0,
+            breakeven_trigger_r: 0.80,
             breakeven_lock_r: 0.05,
             stagnation_time_stop_hours: 12.0,
             stagnation_min_mfe_r: 0.35,
-            risk_per_trade_equity_pct: 0.01,
-            max_portfolio_heat_pct: 0.12,
+            risk_per_trade_equity_pct: 0.006,
+            max_portfolio_heat_pct: 0.08,
             portfolio_risk_correlation: 0.60,
             min_equity_halt_usdc: 50.0,
             max_protective_stop_pct: 0.0,
@@ -214,7 +217,7 @@ impl Default for RiskLimitsConfig {
             chop_sl_pct: 0.026,
             chop_max_hold_hours: 18.0,
             chop_carry_hold_min_rate_hourly: 0.00025,
-            chop_exit_cooldown_sec: 300,
+            chop_exit_cooldown_sec: 1800,
             allow_sub_1r_tp: false,
             carry_sl_pct: 0.018,
             carry_max_hold_hours: 120.0,
@@ -230,6 +233,21 @@ impl Default for RiskLimitsConfig {
 }
 
 impl RiskLimitsConfig {
+    /// Returns the net maker fee in basis points after subtracting any credited maker rebate.
+    pub fn effective_maker_fee_bps(&self) -> f64 {
+        let maker = if self.maker_fee_bps.is_finite() {
+            self.maker_fee_bps.max(0.0)
+        } else {
+            0.0
+        };
+        let rebate = if self.maker_rebate_bps.is_finite() {
+            self.maker_rebate_bps.clamp(0.0, 5.0)
+        } else {
+            0.0
+        };
+        maker - rebate
+    }
+
     pub fn from_config_map(cfg: &ConfigMap) -> Self {
         let risk_tier = cfg.risk_tier();
         let target_leverage_multiplier = cfg.target_leverage_multiplier();
@@ -237,6 +255,8 @@ impl RiskLimitsConfig {
             risk_tier.default_max_single_asset_weight(Some(target_leverage_multiplier));
         let default_risk_pct =
             risk_tier.default_risk_per_trade_equity_pct(Some(target_leverage_multiplier));
+        let (eff_maker_fee_bps, eff_taker_fee_bps, eff_maker_rebate_bps) =
+            cfg.effective_fee_rates_bps();
         Self {
             risk_tier,
             target_leverage_multiplier,
@@ -254,14 +274,15 @@ impl RiskLimitsConfig {
             protective_stop_default_pct: cfg
                 .get_f64("protective_stop_default_pct", 0.04)
                 .clamp(0.005, 0.35),
-            take_profit_atr_mult: cfg.get_f64("take_profit_atr_mult", 2.8).clamp(1.0, 20.0),
+            take_profit_atr_mult: cfg.get_f64("take_profit_atr_mult", 3.8).clamp(1.0, 20.0),
             take_profit_default_pct: cfg
-                .get_f64("take_profit_default_pct", 0.055)
+                .get_f64("take_profit_default_pct", 0.070)
                 .clamp(0.01, 0.80),
             stop_out_cooldown_sec: cfg.get_i64("stop_out_cooldown_sec", 1800).max(60),
-            maker_fee_bps: cfg.get_f64("maker_fee_bps", 1.5).max(0.0),
-            taker_fee_bps: cfg.get_f64("taker_fee_bps", 4.5).max(0.0),
-            breakeven_trigger_r: cfg.get_f64("breakeven_trigger_r", 0.40).clamp(0.15, 1.50),
+            maker_fee_bps: eff_maker_fee_bps,
+            taker_fee_bps: eff_taker_fee_bps,
+            maker_rebate_bps: eff_maker_rebate_bps,
+            breakeven_trigger_r: cfg.get_f64("breakeven_trigger_r", 0.80).clamp(0.15, 1.50),
             breakeven_lock_r: cfg.get_f64("breakeven_lock_r", 0.05).clamp(0.0, 0.50),
             stagnation_time_stop_hours: cfg
                 .get_f64("stagnation_time_stop_hours", 12.0)
@@ -271,7 +292,7 @@ impl RiskLimitsConfig {
                 .get_f64("risk_per_trade_equity_pct", default_risk_pct)
                 .clamp(0.0, 0.05),
             max_portfolio_heat_pct: cfg
-                .get_f64("max_portfolio_heat_pct", 0.12)
+                .get_f64("max_portfolio_heat_pct", 0.08)
                 .clamp(0.01, 1.00),
             portfolio_risk_correlation: cfg
                 .get_f64("portfolio_risk_correlation", 0.60)
@@ -721,18 +742,21 @@ mod tests {
     #[test]
     fn test_risk_limits_defaults_and_config_map_clamping() {
         let defaults = RiskLimitsConfig::default();
-        assert!((defaults.max_single_asset_weight - 0.25).abs() < 1e-9);
+        assert_eq!(defaults.risk_tier, RiskTier::Standard);
+        assert!((defaults.target_leverage_multiplier - 1.00).abs() < 1e-9);
+        assert!((defaults.max_single_asset_weight - 0.15).abs() < 1e-9);
         assert!((defaults.protective_stop_atr_mult - 2.2).abs() < 1e-9);
         assert!((defaults.protective_stop_default_pct - 0.04).abs() < 1e-9);
-        assert!((defaults.take_profit_atr_mult - 2.8).abs() < 1e-9);
-        assert!((defaults.take_profit_default_pct - 0.055).abs() < 1e-9);
-        assert!((defaults.breakeven_trigger_r - 0.40).abs() < 1e-9);
+        assert!((defaults.take_profit_atr_mult - 3.8).abs() < 1e-9);
+        assert!((defaults.take_profit_default_pct - 0.070).abs() < 1e-9);
+        assert!((defaults.breakeven_trigger_r - 0.80).abs() < 1e-9);
         assert!((defaults.breakeven_lock_r - 0.05).abs() < 1e-9);
         assert!((defaults.stagnation_time_stop_hours - 12.0).abs() < 1e-9);
         assert!((defaults.stagnation_min_mfe_r - 0.35).abs() < 1e-9);
-        assert!((defaults.risk_per_trade_equity_pct - 0.01).abs() < 1e-9);
-        assert!((defaults.max_portfolio_heat_pct - 0.12).abs() < 1e-9);
+        assert!((defaults.risk_per_trade_equity_pct - 0.006).abs() < 1e-9);
+        assert!((defaults.max_portfolio_heat_pct - 0.08).abs() < 1e-9);
         assert!((defaults.min_equity_halt_usdc - 50.0).abs() < 1e-9);
+        assert_eq!(defaults.maker_rebate_bps, 0.0);
         assert_eq!(defaults.max_protective_stop_pct, 0.0);
         assert_eq!(defaults.max_take_profit_pct, 0.0);
         assert_eq!(defaults.breakeven_trigger_max_pct, 0.0);
@@ -745,17 +769,20 @@ mod tests {
         assert!((defaults.chop_sl_pct - 0.026).abs() < 1e-9);
         assert!((defaults.chop_max_hold_hours - 18.0).abs() < 1e-9);
         assert!((defaults.chop_carry_hold_min_rate_hourly - 0.00025).abs() < 1e-9);
-        assert_eq!(defaults.chop_exit_cooldown_sec, 300);
+        assert_eq!(defaults.chop_exit_cooldown_sec, 1800);
         assert!(!defaults.allow_sub_1r_tp);
 
         let empty_cfg = ConfigMap::new();
         let from_empty = RiskLimitsConfig::from_config_map(&empty_cfg);
-        assert!((from_empty.max_single_asset_weight - 0.25).abs() < 1e-9);
-        assert!((from_empty.risk_per_trade_equity_pct - 0.01).abs() < 1e-9);
+        assert_eq!(from_empty.risk_tier, RiskTier::Standard);
+        assert!((from_empty.target_leverage_multiplier - 1.00).abs() < 1e-9);
+        assert!((from_empty.max_single_asset_weight - 0.15).abs() < 1e-9);
+        assert!((from_empty.risk_per_trade_equity_pct - 0.006).abs() < 1e-9);
         assert!((from_empty.stagnation_time_stop_hours - 12.0).abs() < 1e-9);
-        assert!((from_empty.max_portfolio_heat_pct - 0.12).abs() < 1e-9);
-        assert!((from_empty.take_profit_atr_mult - 2.8).abs() < 1e-9);
-        assert!((from_empty.take_profit_default_pct - 0.055).abs() < 1e-9);
+        assert!((from_empty.max_portfolio_heat_pct - 0.08).abs() < 1e-9);
+        assert!((from_empty.take_profit_atr_mult - 3.8).abs() < 1e-9);
+        assert!((from_empty.take_profit_default_pct - 0.070).abs() < 1e-9);
+        assert!((from_empty.breakeven_trigger_r - 0.80).abs() < 1e-9);
         assert_eq!(from_empty.max_protective_stop_pct, 0.0);
         assert_eq!(from_empty.max_take_profit_pct, 0.0);
         assert_eq!(from_empty.breakeven_trigger_max_pct, 0.0);
@@ -965,10 +992,10 @@ mod tests {
 
     #[test]
     fn test_v22_risk_fields_defaults_config_parsing_and_clamping() {
-        // Appendix A defaults stay unchanged (user request): TP 2.8x ATR, breakeven 0.40R
+        // v2.2.1 defaults: TP 3.8x ATR, breakeven 0.80R
         let defaults = RiskLimitsConfig::default();
-        assert!((defaults.take_profit_atr_mult - 2.8).abs() < 1e-12);
-        assert!((defaults.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((defaults.take_profit_atr_mult - 3.8).abs() < 1e-12);
+        assert!((defaults.breakeven_trigger_r - 0.80).abs() < 1e-12);
         assert!((defaults.carry_sl_pct - 0.018).abs() < 1e-12);
         assert!((defaults.carry_max_hold_hours - 120.0).abs() < 1e-12);
         assert!((defaults.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
@@ -980,8 +1007,8 @@ mod tests {
         assert!((defaults.min_maintenance_margin_buffer_mult - 3.0).abs() < 1e-12);
 
         let from_empty = RiskLimitsConfig::from_config_map(&ConfigMap::new());
-        assert!((from_empty.take_profit_atr_mult - 2.8).abs() < 1e-12);
-        assert!((from_empty.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((from_empty.take_profit_atr_mult - 3.8).abs() < 1e-12);
+        assert!((from_empty.breakeven_trigger_r - 0.80).abs() < 1e-12);
         assert!((from_empty.carry_sl_pct - 0.018).abs() < 1e-12);
         assert!((from_empty.carry_max_hold_hours - 120.0).abs() < 1e-12);
         assert!((from_empty.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
@@ -994,8 +1021,8 @@ mod tests {
 
         // Seeded canonical config values parse through unchanged
         let from_seeds = RiskLimitsConfig::from_config_map(&ConfigMap::from_defaults());
-        assert!((from_seeds.take_profit_atr_mult - 2.8).abs() < 1e-12);
-        assert!((from_seeds.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((from_seeds.take_profit_atr_mult - 3.8).abs() < 1e-12);
+        assert!((from_seeds.breakeven_trigger_r - 0.80).abs() < 1e-12);
         assert!((from_seeds.carry_max_hold_hours - 120.0).abs() < 1e-12);
 
         // In-range overrides
@@ -1069,6 +1096,11 @@ mod tests {
         let mut value = serde_json::to_value(RiskLimitsConfig::default()).unwrap();
         let obj = value.as_object_mut().unwrap();
         for key in [
+            "maker_rebate_bps",
+            "breakeven_trigger_r",
+            "risk_per_trade_equity_pct",
+            "max_portfolio_heat_pct",
+            "chop_exit_cooldown_sec",
             "carry_sl_pct",
             "carry_max_hold_hours",
             "max_portfolio_sigma_pct",
@@ -1082,6 +1114,10 @@ mod tests {
             assert!(obj.remove(key).is_some(), "missing serialized key {key}");
         }
         let parsed: RiskLimitsConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.maker_rebate_bps, 0.0);
+        assert!((parsed.risk_per_trade_equity_pct - 0.006).abs() < 1e-12);
+        assert!((parsed.max_portfolio_heat_pct - 0.08).abs() < 1e-12);
+        assert_eq!(parsed.chop_exit_cooldown_sec, 1800);
         assert!((parsed.carry_sl_pct - 0.018).abs() < 1e-12);
         assert!((parsed.carry_max_hold_hours - 120.0).abs() < 1e-12);
         assert!((parsed.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
@@ -1091,8 +1127,8 @@ mod tests {
         assert!((parsed.drawdown_tier1_pct - 0.05).abs() < 1e-12);
         assert!((parsed.drawdown_tier2_pct - 0.10).abs() < 1e-12);
         assert!((parsed.min_maintenance_margin_buffer_mult - 3.0).abs() < 1e-12);
-        assert!((parsed.take_profit_atr_mult - 2.8).abs() < 1e-12);
-        assert!((parsed.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((parsed.take_profit_atr_mult - 3.8).abs() < 1e-12);
+        assert!((parsed.breakeven_trigger_r - 0.80).abs() < 1e-12);
     }
 
     #[test]
@@ -1121,10 +1157,10 @@ mod tests {
         assert_eq!(carry.profit_lock_tier3_trigger_pct, 0.0);
         assert_eq!(carry.profit_lock_tier3_floor_pct, 0.0);
 
-        // Everything else is inherited unchanged (incl. Appendix A defaults)
+        // Everything else is inherited unchanged (incl. v2.2.1 defaults)
         assert!(!carry.allow_sub_1r_tp);
-        assert!((carry.take_profit_atr_mult - 2.8).abs() < 1e-12);
-        assert!((carry.breakeven_trigger_r - 0.40).abs() < 1e-12);
+        assert!((carry.take_profit_atr_mult - 3.8).abs() < 1e-12);
+        assert!((carry.breakeven_trigger_r - 0.80).abs() < 1e-12);
         assert!((carry.max_take_profit_pct - 0.085).abs() < 1e-12);
         assert!((carry.take_profit_default_pct - base.take_profit_default_pct).abs() < 1e-12);
         assert!((carry.carry_sl_pct - 0.022).abs() < 1e-12);
@@ -1157,5 +1193,50 @@ mod tests {
         }
         .for_carry_pair();
         assert!((wide_carry.protective_stop_default_pct - 0.10).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_effective_maker_fee_bps_and_rebate_hydration() {
+        let mut lim = RiskLimitsConfig::default();
+        assert!((lim.effective_maker_fee_bps() - 1.5).abs() < 1e-12);
+
+        // Positive fee minus rebate
+        lim.maker_rebate_bps = 0.2;
+        assert!((lim.effective_maker_fee_bps() - 1.3).abs() < 1e-12);
+
+        // Platinum tier (0 maker fee) with 0.3 bps rebate -> -0.3 bps net maker fee
+        lim.maker_fee_bps = 0.0;
+        lim.maker_rebate_bps = 0.3;
+        assert!((lim.effective_maker_fee_bps() - (-0.3)).abs() < 1e-12);
+
+        // Negative maker_fee_bps floors at 0.0 and rebate clamps at 5.0
+        lim.maker_fee_bps = -2.0;
+        lim.maker_rebate_bps = 9.0;
+        assert!((lim.effective_maker_fee_bps() - (-5.0)).abs() < 1e-12);
+
+        // Non-finite guards
+        lim.maker_fee_bps = f64::NAN;
+        lim.maker_rebate_bps = f64::NAN;
+        assert_eq!(lim.effective_maker_fee_bps(), 0.0);
+
+        // Hydration from ConfigMap fee_tier + backtest_maker_volume_share_pct
+        let mut tier_cfg = ConfigMap::new();
+        tier_cfg.insert("fee_tier", "platinum");
+        tier_cfg.insert("backtest_maker_volume_share_pct", "3.0");
+        let from_tier = RiskLimitsConfig::from_config_map(&tier_cfg);
+        assert_eq!(from_tier.maker_fee_bps, 0.0);
+        assert!((from_tier.taker_fee_bps - 2.8).abs() < 1e-12);
+        assert!((from_tier.maker_rebate_bps - 0.3).abs() < 1e-12);
+        assert!((from_tier.effective_maker_fee_bps() - (-0.3)).abs() < 1e-12);
+
+        // Hydration from live synced signed maker rebate
+        let mut live_cfg = ConfigMap::new();
+        live_cfg.insert("live_exchange_maker_fee_bps", "-0.3");
+        live_cfg.insert("live_exchange_taker_fee_bps", "2.6");
+        let from_live = RiskLimitsConfig::from_config_map(&live_cfg);
+        assert_eq!(from_live.maker_fee_bps, 0.0);
+        assert!((from_live.taker_fee_bps - 2.6).abs() < 1e-12);
+        assert!((from_live.maker_rebate_bps - 0.3).abs() < 1e-12);
+        assert!((from_live.effective_maker_fee_bps() - (-0.3)).abs() < 1e-12);
     }
 }

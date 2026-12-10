@@ -871,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extreme_risk_tier_leverage_and_multi_sleeve_allocation() {
+    fn test_standard_risk_tier_leverage_and_multi_sleeve_allocation() {
         assert!((default_extreme_leverage_multiplier() - 1.85).abs() < 1e-9);
 
         let btc_bars = build_trend_bars(1, 90_000.0, 0.006, 25, 1.2);
@@ -912,8 +912,8 @@ mod tests {
         let engine = SignalEngine::default();
         let output = engine.evaluate_universe(&assets, &bars_by_asset, &HashMap::new(), &[]);
 
-        assert_eq!(output.risk_tier, RiskTier::Extreme);
-        assert!((output.leverage_multiplier - 1.85).abs() < 1e-9);
+        assert_eq!(output.risk_tier, RiskTier::Standard);
+        assert!((output.leverage_multiplier - 1.00).abs() < 1e-9);
         assert_eq!(output.signals.len(), 3);
         assert!(output.total_gross_weight <= engine.config.max_gross_leverage_x + 1e-6);
 
@@ -2100,7 +2100,7 @@ mod tests {
         assert!(cache.in_rotational_chop);
         assert_eq!(out.s1_gross_weight, 0.0);
         assert_eq!(out.s2_gross_weight, 0.0);
-        assert!((out.s3_gross_weight - 0.80).abs() < 1e-3);
+        assert!((out.s3_gross_weight - 0.60).abs() < 1e-3);
         assert!((out.total_net_weight - 0.0).abs() < 1e-4);
 
         for sig in &out.signals {
@@ -2121,7 +2121,7 @@ mod tests {
                 .find(|s| s.asset_id == 1)
                 .unwrap()
                 .target_weight
-                > 0.19
+                > 0.14
         );
         assert!(
             out.signals
@@ -2129,7 +2129,7 @@ mod tests {
                 .find(|s| s.asset_id == 3)
                 .unwrap()
                 .target_weight
-                < -0.19
+                < -0.14
         );
 
         // 3. Hysteresis: trend 2 coins so univ_er_12h rises to ~0.40 (between 0.35 enter & 0.45 exit):

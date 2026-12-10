@@ -152,11 +152,11 @@ fn derive_take_profit_px(side: OrderSide, entry_price: f64, protective_stop_px: 
     if !entry_price.is_finite() || entry_price <= 0.0 {
         return 0.0;
     }
-    // Default 2.8x/2.2x (~1.27x) R:R when protective stop is known, else 5.5% (`take_profit_default_pct`).
+    // Default 3.8x/2.2x (~1.73x) R:R when protective stop is known, else 7.0% (`take_profit_default_pct`).
     let tp_dist = if protective_stop_px.is_finite() && protective_stop_px > 0.0 {
-        ((entry_price - protective_stop_px).abs() * (2.8 / 2.2)).max(entry_price * 0.012)
+        ((entry_price - protective_stop_px).abs() * (3.8 / 2.2)).max(entry_price * 0.012)
     } else {
-        entry_price * 0.055
+        entry_price * 0.070
     };
     match side {
         OrderSide::Long => round_dp(entry_price + tp_dist, 8),
@@ -4448,5 +4448,25 @@ fn row_to_position_record(r: &mysql::Row) -> PositionRecord {
         closed_at_ms: row_get_opt_i64(r, 33),
         updated_at_ms: row_get_i64(r, 34, 0),
         exit_reason: row_get_opt_string(r, 35),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_derive_take_profit_px_3_8_ratio_and_7_pct_fallback() {
+        // Known stop: 100.0 entry, 95.60 stop (4.40 R) -> 4.40 * (3.8 / 2.2) = 7.60 -> 107.60 / 92.40
+        let long_tp = derive_take_profit_px(OrderSide::Long, 100.0, 95.60);
+        let short_tp = derive_take_profit_px(OrderSide::Short, 100.0, 104.40);
+        assert!((long_tp - 107.60).abs() < 1e-8, "got {long_tp}");
+        assert!((short_tp - 92.40).abs() < 1e-8, "got {short_tp}");
+
+        // Unknown stop (0.0): 7.0% fallback -> 107.00 / 93.00
+        let long_fb = derive_take_profit_px(OrderSide::Long, 100.0, 0.0);
+        let short_fb = derive_take_profit_px(OrderSide::Short, 100.0, 0.0);
+        assert!((long_fb - 107.0).abs() < 1e-8, "got {long_fb}");
+        assert!((short_fb - 93.0).abs() < 1e-8, "got {short_fb}");
     }
 }

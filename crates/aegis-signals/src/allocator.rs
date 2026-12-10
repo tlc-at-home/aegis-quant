@@ -1,6 +1,6 @@
 //! Multi-Sleeve Portfolio Weight Allocator & Cooldown Gate (`aegis-signals::allocator`).
 //!
-//! Combines `(w_s1 + w_s2 + w_s3) * risk_tier.default_leverage_multiplier()` (seeded at `Extreme 1.85x`),
+//! Combines `(w_s1 + w_s2 + w_s3) * risk_tier.default_leverage_multiplier()` (seeded at `Standard 1.00x`),
 //! enforces breadth-based directional regime gating (`REGIME_BLOCKED`) and active cooldowns (`COOLDOWN_BLOCKED`),
 //! applies asymmetric exit hysteresis for held winners vs underwater losers,
 //! enforces single-asset (`0.15`) and gross leverage caps, and classifies `rebalance_action`.
@@ -105,7 +105,7 @@ pub fn min_reduce_breakeven_edge_pct(
     reduce_min_net_edge_bps: f64,
 ) -> f64 {
     let maker = if maker_fee_bps.is_finite() {
-        maker_fee_bps.clamp(0.0, 100.0)
+        maker_fee_bps.clamp(-5.0, 100.0)
     } else {
         1.5
     };
@@ -119,7 +119,7 @@ pub fn min_reduce_breakeven_edge_pct(
     } else {
         8.0
     };
-    (maker + taker + edge) / 10_000.0
+    (maker + taker + edge).max(0.0) / 10_000.0
 }
 
 /// Computes the fractional unrealized PnL hurdle (negative, e.g. `-0.009`) below which
@@ -640,10 +640,10 @@ fn default_regime_entry_confirm_bars() -> u32 {
 impl Default for AllocatorConfig {
     fn default() -> Self {
         Self {
-            risk_tier: RiskTier::Extreme,
+            risk_tier: RiskTier::Standard,
             custom_leverage_override: None,
             max_gross_leverage_x: 2.50,
-            max_single_asset_weight: RiskTier::Extreme.default_max_single_asset_weight(None),
+            max_single_asset_weight: RiskTier::Standard.default_max_single_asset_weight(None),
             min_rebalance_delta_weight: 0.025,
             max_open_positions: 6,
             s1_carry_mom_budget: 0.40,
@@ -699,6 +699,7 @@ impl AllocatorConfig {
         let min_rebalance_delta_weight = cfg
             .get_f64("min_rebalance_delta_weight", 0.025)
             .clamp(0.005, 0.25);
+        let (eff_maker, eff_taker, eff_rebate) = cfg.effective_fee_rates_bps();
         Self {
             risk_tier: tier,
             custom_leverage_override: (tier == RiskTier::Custom).then_some(mult),
@@ -768,8 +769,8 @@ impl AllocatorConfig {
                 s1_support_composite_threshold: cfg
                     .get_f64("hysteresis_s1_support_composite_threshold", 0.025)
                     .clamp(0.005, 0.25),
-                maker_fee_bps: cfg.get_f64("maker_fee_bps", 1.5).clamp(0.0, 100.0),
-                taker_fee_bps: cfg.get_f64("taker_fee_bps", 4.5).clamp(0.0, 100.0),
+                maker_fee_bps: (eff_maker - eff_rebate).clamp(-5.0, 100.0),
+                taker_fee_bps: eff_taker,
                 reduce_min_net_edge_bps: cfg
                     .get_f64("reduce_min_net_edge_bps", 8.0)
                     .clamp(0.0, 500.0),
@@ -1178,7 +1179,7 @@ fn apply_held_exit_hysteresis(
     }
 }
 
-/// Combines Sleeve 1, Sleeve 2, and Sleeve 3 weights, scales by `RiskTier` (`Extreme 1.85x` default),
+/// Combines Sleeve 1, Sleeve 2, and Sleeve 3 weights, scales by `RiskTier` (`Standard 1.00x` default),
 /// blocks new entries on assets in `v_assets_in_cooldown`, and enforces single-asset and gross leverage caps.
 pub fn allocate_multi_sleeve_weights(
     assets: &[ExchangeAsset],
@@ -2623,7 +2624,7 @@ mod tests {
             std::slice::from_ref(&cd),
             -0.5,
             -0.2,
-            -0.08,
+            -0.10,
             -1,
             -0.05,
             0.0,
@@ -2957,12 +2958,12 @@ mod tests {
         assert_eq!(blocked_flat[0].rebalance_action, ACTION_REGIME_BLOCKED);
         assert_eq!(blocked_flat[0].target_weight, 0.0);
 
-        // 2. Held SHORT increasing under block_new_shorts -> ACTION_REGIME_BLOCKED (stays at -0.06)
+        // 2. Held SHORT increasing under block_new_shorts -> ACTION_REGIME_BLOCKED (stays at -0.03)
         let mut held_short = HashMap::new();
         held_short.insert(
             a.id,
             HeldPositionContext {
-                current_weight: -0.06,
+                current_weight: -0.03,
                 unrealized_pnl_pct: 0.0,
                 ..Default::default()
             },
@@ -2978,7 +2979,7 @@ mod tests {
             &cfg,
         );
         assert_eq!(blocked_inc[0].rebalance_action, ACTION_REGIME_BLOCKED);
-        assert!((blocked_inc[0].target_weight + 0.06).abs() < 1e-6);
+        assert!((blocked_inc[0].target_weight + 0.03).abs() < 1e-6);
 
         // 3. Held SHORT wanting to CLOSE (signal flipped neutral) under block_new_shorts -> ACTION_CLOSE (never blocked!)
         s1.get_mut(&a.id).unwrap().s1_mom_score = 0.0;
@@ -3028,7 +3029,7 @@ mod tests {
         use aegis_core::ConfigMap;
 
         // 1. Default and tier-scaled max_single_asset_weight fallbacks
-        assert!((AllocatorConfig::default().max_single_asset_weight - 0.25).abs() < 1e-9);
+        assert!((AllocatorConfig::default().max_single_asset_weight - 0.15).abs() < 1e-9);
         for (tier_str, expected_max) in [
             ("conservative", 0.15),
             ("standard", 0.15),
@@ -3052,7 +3053,7 @@ mod tests {
                 < 1e-9
         );
 
-        // 2. Extreme (1.85x): eff_min_delta = 0.025 * 1.85 = 0.04625 -> 0.015 unlevered (0.0278 levered) is HOLD, not OPEN
+        // 2. Standard (1.00x): eff_min_delta = 0.025 * 1.00 = 0.025 -> 0.015 is HOLD, 0.030 is OPEN_LONG
         let a = test_asset(1, 10_000_000.0);
         let mut s1 = HashMap::new();
         s1.insert(
@@ -3068,7 +3069,37 @@ mod tests {
                 passes_quality: true,
             },
         );
-        let ext_cfg = AllocatorConfig::default();
+        let std_cfg = AllocatorConfig::default();
+        let std_small = allocate_multi_sleeve_weights(
+            std::slice::from_ref(&a),
+            &s1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &std_cfg,
+        );
+        assert_eq!(std_small[0].rebalance_action, ACTION_HOLD);
+
+        s1.get_mut(&a.id).unwrap().w_s1_carry_mom = 0.030;
+        let std_open = allocate_multi_sleeve_weights(
+            std::slice::from_ref(&a),
+            &s1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &std_cfg,
+        );
+        assert_eq!(std_open[0].rebalance_action, ACTION_OPEN_LONG);
+
+        // Extreme (1.85x): eff_min_delta = 0.025 * 1.85 = 0.04625 -> 0.015 unlevered (0.0278 levered) is HOLD, not OPEN
+        let ext_cfg = AllocatorConfig {
+            risk_tier: RiskTier::Extreme,
+            max_single_asset_weight: 0.25,
+            ..AllocatorConfig::default()
+        };
+        s1.get_mut(&a.id).unwrap().w_s1_carry_mom = 0.015;
         let ext_small = allocate_multi_sleeve_weights(
             std::slice::from_ref(&a),
             &s1,
@@ -3254,16 +3285,16 @@ mod tests {
         held.insert(
             3,
             HeldPositionContext {
-                current_weight: 0.20,
-                unrealized_pnl_pct: 0.015, // winner: unthrottled = 0.259, throttled = 0.1295 < 0.20 -> HOLD at ~0.20!
+                current_weight: 0.12,
+                unrealized_pnl_pct: 0.015, // winner: unthrottled = 0.14, throttled = 0.07 < 0.12 -> HOLD at ~0.12!
                 ..Default::default()
             },
         );
         held.insert(
             4,
             HeldPositionContext {
-                current_weight: 0.20,
-                unrealized_pnl_pct: -0.010, // loser: throttled down to 0.1295 -> ACTION_REDUCE!
+                current_weight: 0.12,
+                unrealized_pnl_pct: -0.010, // loser: throttled down to 0.07 -> ACTION_REDUCE!
                 ..Default::default()
             },
         );
@@ -3295,19 +3326,19 @@ mod tests {
             &cfg,
         );
         let s_long = out.iter().find(|s| s.asset_id == 1).unwrap();
-        assert!((s_long.target_weight - 0.0925).abs() < 1e-4);
-        assert!((s_long.w_s1_carry_mom * 1.85 - s_long.target_weight).abs() < 1e-3);
+        assert!((s_long.target_weight - 0.05).abs() < 1e-4);
+        assert!((s_long.w_s1_carry_mom * 1.00 - s_long.target_weight).abs() < 1e-3);
 
         let s_short = out.iter().find(|s| s.asset_id == 2).unwrap();
-        assert!((s_short.target_weight + 0.1202).abs() < 2e-4);
+        assert!((s_short.target_weight + 0.065).abs() < 2e-4);
 
         let s_win = out.iter().find(|s| s.asset_id == 3).unwrap();
         assert_eq!(s_win.rebalance_action, ACTION_HOLD);
-        assert!((s_win.target_weight - 0.20).abs() < 5e-4);
+        assert!((s_win.target_weight - 0.12).abs() < 5e-4);
 
         let s_lose = out.iter().find(|s| s.asset_id == 4).unwrap();
         assert_eq!(s_lose.rebalance_action, ACTION_REDUCE);
-        assert!((s_lose.target_weight - 0.1295).abs() < 1e-4);
+        assert!((s_lose.target_weight - 0.07).abs() < 1e-4);
         let _ = RegimeGateConfig::default();
     }
 
@@ -3377,7 +3408,7 @@ mod tests {
     fn test_n5_net_exposure_cap_two_sided_and_one_sided_bull_expansion() {
         let mut assets = Vec::new();
         let mut s1 = HashMap::new();
-        // 8 long assets at w_s1 = 0.10 (levered = 0.185 each => L = 1.48) + 2 short assets (levered = -0.185 each => S = 0.37)
+        // 8 long assets at w_s1 = 0.10 (levered at Standard 1.00x = 0.10 each => L = 0.80) + 2 short assets (S = 0.20)
         for i in 1..=10i64 {
             let a = test_asset(i, 10_000_000.0);
             assets.push(a.clone());
@@ -3421,10 +3452,10 @@ mod tests {
             .filter(|s| s.target_weight < 0.0)
             .map(|s| s.target_weight.abs())
             .sum();
-        // G_0 = 1.48 + 0.37 = 1.85, cap = 0.50 * 1.85 = 0.925, S = 0.37 -> L' = 0.925 + 0.37 = 1.295
-        assert!((s_sum - 0.37).abs() < 1e-3);
-        assert!((l_sum - 1.295).abs() < 2e-3);
-        assert!((l_sum - s_sum) <= 0.50 * 1.85 + 2e-3);
+        // G_0 = 0.80 + 0.20 = 1.00, cap = 0.50 * 1.00 = 0.50, S = 0.20 -> L' = 0.50 + 0.20 = 0.70
+        assert!((s_sum - 0.20).abs() < 1e-3);
+        assert!((l_sum - 0.70).abs() < 2e-3);
+        assert!((l_sum - s_sum) <= 0.50 * 1.00 + 2e-3);
 
         // One-sided BULL_EXPANSION (S = 0.0): must NOT collapse portfolio to zero!
         let bull_assets = assets[..8].to_vec();
@@ -3451,10 +3482,10 @@ mod tests {
             &cfg_bull,
         );
         let bull_gross: f64 = bull_out.iter().map(|s| s.target_weight.abs()).sum();
-        // L_0 = 1.48, S = 0 -> L' = 0.60 * 1.48 = 0.888 (not 0.0!)
+        // L_0 = 0.80, S = 0 -> L' = 0.60 * 0.80 = 0.48 (not 0.0!)
         assert!(
-            (bull_gross - 0.888).abs() < 2e-3,
-            "One-sided BULL_EXPANSION must retain 0.60 * G_0 = 0.888 without singularity collapse, got {bull_gross}"
+            (bull_gross - 0.48).abs() < 2e-3,
+            "One-sided BULL_EXPANSION must retain 0.60 * G_0 = 0.48 without singularity collapse, got {bull_gross}"
         );
     }
 
@@ -3725,9 +3756,15 @@ mod tests {
             (min_reduce_breakeven_edge_pct(1.5, 4.5, 8.0) - 0.0014).abs() < 1e-9,
             "Default reduce breakeven+edge must equal 14 bps"
         );
+        assert!(
+            (min_reduce_breakeven_edge_pct(-0.3, 2.8, 8.0) - 0.00105).abs() < 1e-9,
+            "Platinum rebate -0.3 bps + 2.8 + 8.0 = 10.5 bps"
+        );
+        assert_eq!(min_reduce_breakeven_edge_pct(-5.0, 0.0, 0.0), 0.0);
+        assert_eq!(min_reduce_breakeven_edge_pct(-20.0, 1.0, 0.0), 0.0);
 
         let mut s1 = HashMap::new();
-        // Desired scaled weight = 0.05 * 1.85 = 0.0925 (< current_weight 0.20 by > min_delta)
+        // Desired scaled weight = 0.05 * 1.00 = 0.05 (< current_weight 0.15 by > min_delta)
         s1.insert(
             1,
             CarryMomentumMetrics {
@@ -3747,7 +3784,7 @@ mod tests {
         held_sub.insert(
             1,
             HeldPositionContext {
-                current_weight: 0.20,
+                current_weight: 0.15,
                 unrealized_pnl_pct: -0.000265,
                 entry_r0_pct: 0.04,
                 ..Default::default()
@@ -3764,14 +3801,14 @@ mod tests {
             &cfg,
         );
         assert_eq!(out_sub[0].rebalance_action, ACTION_HOLD);
-        assert!((out_sub[0].target_weight - 0.20).abs() < 1e-4);
+        assert!((out_sub[0].target_weight - 0.15).abs() < 1e-4);
 
         // 2. Profitable trim (+20 bps >= 14 bps) executes ACTION_REDUCE cleanly
         let mut held_prof = HashMap::new();
         held_prof.insert(
             1,
             HeldPositionContext {
-                current_weight: 0.20,
+                current_weight: 0.15,
                 unrealized_pnl_pct: 0.0020,
                 entry_r0_pct: 0.04,
                 ..Default::default()
@@ -3788,9 +3825,10 @@ mod tests {
             &cfg,
         );
         assert_eq!(out_prof[0].rebalance_action, ACTION_REDUCE);
-        assert!((out_prof[0].target_weight - 0.0925).abs() < 1e-4);
+        assert!((out_prof[0].target_weight - 0.05).abs() < 1e-4);
 
         // 3. Unlisted resting WORKING / OPEN exposure in held_contexts reduces remaining max_gross
+        s1.get_mut(&1).unwrap().w_s1_carry_mom = 0.12;
         let cfg_tight_gross = AllocatorConfig {
             max_gross_leverage_x: 0.30,
             ..AllocatorConfig::default()
@@ -4118,18 +4156,18 @@ mod tests {
         held.insert(
             5,
             HeldPositionContext {
-                current_weight: 0.0925,
+                current_weight: 0.05,
                 unrealized_pnl_pct: 0.002,
                 entry_r0_pct: 0.05,
                 ..Default::default()
             },
         );
 
-        // DEFENSIVE_CHOP:
-        // - Blended LONG (id=2): 0.10 * 0.50 * 1.85 = 0.0925
-        // - Solo S1 LONG (id=1): 0.10 * 0.50 * 0.65 * 1.85 = 0.0601 (~0.65x of blended!)
-        // - Blended SHORT (id=4): -0.10 * 0.65 * 1.85 = -0.1202
-        // - Solo S1 SHORT (id=3): -0.10 * 0.65 * 0.65 * 1.85 = -0.0782 (~0.65x of blended!)
+        // DEFENSIVE_CHOP (Standard 1.00x):
+        // - Blended LONG (id=2): 0.10 * 0.50 * 1.00 = 0.0500
+        // - Solo S1 LONG (id=1): 0.10 * 0.50 * 0.65 * 1.00 = 0.0325 (~0.65x of blended!)
+        // - Blended SHORT (id=4): -0.10 * 0.65 * 1.00 = -0.0650
+        // - Solo S1 SHORT (id=3): -0.10 * 0.65 * 0.65 * 1.00 = -0.04225 (~0.65x of blended!)
         let chop_out = allocate_multi_sleeve_weights_with_context(
             &assets,
             &s1,
@@ -4145,12 +4183,12 @@ mod tests {
         let c_solo_s = chop_out.iter().find(|s| s.asset_id == 3).unwrap();
         let c_blend_s = chop_out.iter().find(|s| s.asset_id == 4).unwrap();
         let c_held = chop_out.iter().find(|s| s.asset_id == 5).unwrap();
-        assert!((c_blend_l.target_weight - 0.0925).abs() < 2e-4);
-        assert!((c_solo_l.target_weight - 0.0601).abs() < 2e-4);
-        assert!((c_blend_s.target_weight + 0.1202).abs() < 2e-4);
-        assert!((c_solo_s.target_weight + 0.0782).abs() < 2e-4);
+        assert!((c_blend_l.target_weight - 0.0500).abs() < 2e-4);
+        assert!((c_solo_l.target_weight - 0.0325).abs() < 2e-4);
+        assert!((c_blend_s.target_weight + 0.0650).abs() < 2e-4);
+        assert!((c_solo_s.target_weight + 0.0423).abs() < 2e-4);
         assert_eq!(c_held.rebalance_action, ACTION_HOLD);
-        assert!((c_held.target_weight - 0.0925).abs() < 2e-4);
+        assert!((c_held.target_weight - 0.0500).abs() < 2e-4);
 
         // NEUTRAL_ROTATION: solo S1 damped by 0.65x vs blended S1+S2
         let neut_out = allocate_multi_sleeve_weights_with_context(
@@ -4165,10 +4203,10 @@ mod tests {
         );
         let n_solo_l = neut_out.iter().find(|s| s.asset_id == 1).unwrap();
         let n_blend_l = neut_out.iter().find(|s| s.asset_id == 2).unwrap();
-        assert!((n_blend_l.target_weight - 0.1202).abs() < 2e-4);
-        assert!((n_solo_l.target_weight - 0.0782).abs() < 2e-4);
+        assert!((n_blend_l.target_weight - 0.0650).abs() < 2e-4);
+        assert!((n_solo_l.target_weight - 0.0423).abs() < 2e-4);
 
-        // BULL_TREND: solo S1 is NOT damped (matches blended S1+S2 at full 0.185)
+        // BULL_TREND: solo S1 is NOT damped (matches blended S1+S2 at full 0.1000)
         let bull_out = allocate_multi_sleeve_weights_with_context(
             &assets,
             &s1,
@@ -4181,8 +4219,8 @@ mod tests {
         );
         let b_solo_l = bull_out.iter().find(|s| s.asset_id == 1).unwrap();
         let b_blend_l = bull_out.iter().find(|s| s.asset_id == 2).unwrap();
-        assert!((b_solo_l.target_weight - 0.1850).abs() < 2e-4);
-        assert!((b_blend_l.target_weight - 0.1850).abs() < 2e-4);
+        assert!((b_solo_l.target_weight - 0.1000).abs() < 2e-4);
+        assert!((b_blend_l.target_weight - 0.1000).abs() < 2e-4);
     }
 
     #[test]
@@ -4255,7 +4293,7 @@ mod tests {
                 symbol: a_long.symbol.clone(),
                 s3_funding_zscore: 0.0,
                 s3_flush_atr_mult: 0.0,
-                w_s3_event_reversion: 0.20 / 1.85,
+                w_s3_event_reversion: 0.15,
                 event_trigger: Some(TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
                 passes_quality: true,
             },
@@ -4267,7 +4305,7 @@ mod tests {
                 symbol: a_short.symbol.clone(),
                 s3_funding_zscore: 0.0,
                 s3_flush_atr_mult: 0.0,
-                w_s3_event_reversion: -0.20 / 1.85,
+                w_s3_event_reversion: -0.15,
                 event_trigger: Some(TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
                 passes_quality: true,
             },
@@ -4276,7 +4314,7 @@ mod tests {
         held.insert(
             1,
             HeldPositionContext {
-                current_weight: 0.20,
+                current_weight: 0.15,
                 unrealized_pnl_pct: -0.012,
                 entry_r0_pct: 0.026,
                 opened_at_ms: 1_700_000_000_000,
@@ -4287,7 +4325,7 @@ mod tests {
         held.insert(
             2,
             HeldPositionContext {
-                current_weight: -0.20,
+                current_weight: -0.15,
                 unrealized_pnl_pct: -0.012,
                 entry_r0_pct: 0.026,
                 opened_at_ms: 1_700_000_000_000,
@@ -4916,7 +4954,7 @@ mod tests {
                 symbol: a_chop_short.symbol.clone(),
                 s3_funding_zscore: 1.2,
                 s3_flush_atr_mult: 0.0,
-                w_s3_event_reversion: -0.08,
+                w_s3_event_reversion: -0.15,
                 event_trigger: Some(TRIGGER_CHOP_CARRY_RV_PAIR.to_string()),
                 passes_quality: true,
             },
@@ -5143,8 +5181,9 @@ mod tests {
     #[test]
     fn test_v22_rebalanced_budgets_risk_tier_and_config_parsing() {
         let d = AllocatorConfig::default();
-        assert_eq!(d.risk_tier, RiskTier::Extreme);
-        assert!((d.effective_leverage_multiplier() - 1.85).abs() < 1e-12);
+        assert_eq!(d.risk_tier, RiskTier::Standard);
+        assert!((d.effective_leverage_multiplier() - 1.00).abs() < 1e-12);
+        assert!((d.max_single_asset_weight - 0.15).abs() < 1e-12);
         assert!((d.s1_carry_mom_budget - 0.40).abs() < 1e-12);
         assert!((d.s2_trend_breakout_budget - 0.35).abs() < 1e-12);
         assert!((d.s3_event_reversion_budget - 0.10).abs() < 1e-12);
@@ -5202,6 +5241,21 @@ mod tests {
         assert!(!parsed.enable_dynamic_sleeve_allocation);
         assert_eq!(parsed.dynamic_sleeve_lookback_days, 60);
         assert!((parsed.dynamic_sleeve_shrinkage - 0.25).abs() < 1e-12);
+
+        // Fee tier + maker rebate hydration into HysteresisConfig
+        let mut fee_cm = ConfigMap::new();
+        fee_cm.insert("fee_tier", "platinum");
+        fee_cm.insert("backtest_maker_volume_share_pct", "3.0");
+        let fee_parsed = AllocatorConfig::from_config_map(&fee_cm);
+        assert!((fee_parsed.hysteresis.maker_fee_bps - (-0.3)).abs() < 1e-12);
+        assert!((fee_parsed.hysteresis.taker_fee_bps - 2.8).abs() < 1e-12);
+
+        let mut live_cm = ConfigMap::new();
+        live_cm.insert("live_exchange_maker_fee_bps", "-0.2");
+        live_cm.insert("live_exchange_taker_fee_bps", "2.6");
+        let live_parsed = AllocatorConfig::from_config_map(&live_cm);
+        assert!((live_parsed.hysteresis.maker_fee_bps - (-0.2)).abs() < 1e-12);
+        assert!((live_parsed.hysteresis.taker_fee_bps - 2.6).abs() < 1e-12);
     }
 
     #[test]
@@ -5357,9 +5411,9 @@ mod tests {
             total_dir_beta.abs() < 1e-3,
             "BtcHedgeLeg directional portfolio beta must be ~0, got {total_dir_beta}"
         );
-        // Tight single-asset cap clamps BTC hedge leg to -max_single
+        // Tight single-asset cap clamps BTC hedge leg to -max_single (-0.17 -> -0.12)
         let cfg_btc_tight = AllocatorConfig {
-            max_single_asset_weight: 0.20,
+            max_single_asset_weight: 0.12,
             ..cfg_btc.clone()
         };
         let out_btc_clamped = allocate_multi_sleeve_weights(
@@ -5372,7 +5426,7 @@ mod tests {
             &cfg_btc_tight,
         );
         let btc_clamped = out_btc_clamped.iter().find(|s| s.asset_id == 1).unwrap();
-        assert!((btc_clamped.target_weight - (-0.20)).abs() < 1e-4);
+        assert!((btc_clamped.target_weight - (-0.12)).abs() < 1e-4);
 
         // 4. BetaTilt scales high-beta down and low-beta up via (avg_beta / beta).clamp(0.5, 2.0)
         let cfg_tilt = AllocatorConfig {

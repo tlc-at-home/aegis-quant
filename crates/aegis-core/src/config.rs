@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "2.2.0";
+pub const PLATFORM_VERSION: &str = "2.2.1";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
-/// Seeded by default at `Extreme (1.85x)` per Rev 3.1 architecture spec.
+/// Seeded by default at `Standard (1.00x)` per Rev 3.1 architecture spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RiskTier {
@@ -224,6 +224,83 @@ impl AlertProvider {
     }
 }
 
+/// Hyperliquid perpetual 14-day weighted volume fee schedule tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HyperliquidFeeTier {
+    Wood,
+    Bronze,
+    Silver,
+    Gold,
+    Platinum,
+    Diamond,
+}
+
+impl HyperliquidFeeTier {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wood" => Some(Self::Wood),
+            "bronze" => Some(Self::Bronze),
+            "silver" => Some(Self::Silver),
+            "gold" => Some(Self::Gold),
+            "platinum" => Some(Self::Platinum),
+            "diamond" => Some(Self::Diamond),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Wood => "wood",
+            Self::Bronze => "bronze",
+            Self::Silver => "silver",
+            Self::Gold => "gold",
+            Self::Platinum => "platinum",
+            Self::Diamond => "diamond",
+        }
+    }
+
+    pub fn from_14d_weighted_volume_usdc(volume_usdc: f64) -> Self {
+        if !volume_usdc.is_finite() || volume_usdc < 5_000_000.0 {
+            Self::Wood
+        } else if volume_usdc >= 2_000_000_000.0 {
+            Self::Diamond
+        } else if volume_usdc >= 500_000_000.0 {
+            Self::Platinum
+        } else if volume_usdc >= 100_000_000.0 {
+            Self::Gold
+        } else if volume_usdc >= 25_000_000.0 {
+            Self::Silver
+        } else {
+            Self::Bronze
+        }
+    }
+
+    pub fn perpetual_fee_rates_bps(&self) -> (f64, f64) {
+        match self {
+            Self::Wood => (1.5, 4.5),
+            Self::Bronze => (1.2, 4.0),
+            Self::Silver => (0.8, 3.5),
+            Self::Gold => (0.4, 3.0),
+            Self::Platinum => (0.0, 2.8),
+            Self::Diamond => (0.0, 2.6),
+        }
+    }
+}
+
+/// Returns Hyperliquid perpetual maker rebate in basis points from 14-day maker volume share percentage.
+pub fn hyperliquid_maker_rebate_bps(maker_volume_share_pct: f64) -> f64 {
+    if !maker_volume_share_pct.is_finite() || maker_volume_share_pct < 0.5 {
+        0.0
+    } else if maker_volume_share_pct >= 3.0 {
+        0.3
+    } else if maker_volume_share_pct >= 1.5 {
+        0.2
+    } else {
+        0.1
+    }
+}
+
 const HYPERLIQUID_K_PREFIX_COINS: &[&str] = &[
     "kPEPE", "kBONK", "kSHIB", "kFLOKI", "kLUNC", "kNEIRO", "kDOGS",
 ];
@@ -343,7 +420,46 @@ impl ConfigMap {
     }
 
     pub fn risk_tier(&self) -> RiskTier {
-        RiskTier::parse(&self.get_str("risk_tier", "extreme"))
+        RiskTier::parse(&self.get_str("risk_tier", "standard"))
+    }
+
+    /// Resolves `(maker_fee_bps, taker_fee_bps, maker_rebate_bps)` from live exchange fees,
+    /// Hyperliquid fee tier schedule, or explicit static overrides.
+    pub fn effective_fee_rates_bps(&self) -> (f64, f64, f64) {
+        if self.get_f64("live_exchange_taker_fee_bps", 0.0) > 0.0 {
+            let live_maker = self
+                .get_f64("live_exchange_maker_fee_bps", 0.0)
+                .clamp(-5.0, 100.0);
+            let live_taker = self
+                .get_f64("live_exchange_taker_fee_bps", 0.0)
+                .clamp(0.0, 100.0);
+            if live_maker < 0.0 {
+                return (0.0, live_taker, (-live_maker).clamp(0.0, 5.0));
+            }
+            return (live_maker, live_taker, 0.0);
+        }
+
+        let tier_defaults = self
+            .get("fee_tier")
+            .and_then(|s| HyperliquidFeeTier::parse(s))
+            .map(|t| t.perpetual_fee_rates_bps())
+            .unwrap_or((1.5, 4.5));
+        let maker = self
+            .get_f64("maker_fee_bps", tier_defaults.0)
+            .clamp(0.0, 100.0);
+        let taker = self
+            .get_f64("taker_fee_bps", tier_defaults.1)
+            .clamp(0.0, 100.0);
+        let explicit_rebate = self.get_f64("maker_rebate_bps", 0.0).clamp(0.0, 1.0);
+        let rebate = if explicit_rebate > 0.0 {
+            explicit_rebate
+        } else {
+            hyperliquid_maker_rebate_bps(
+                self.get_f64("backtest_maker_volume_share_pct", 0.0)
+                    .clamp(0.0, 100.0),
+            )
+        };
+        (maker, taker, rebate)
     }
 
     pub fn target_leverage_multiplier(&self) -> f64 {
@@ -416,7 +532,7 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "2.2.0", "string", "Aegis Quant v2.2 Modular Multi-Sleeve Engine"),
+        ("platform_version", "2.2.1", "string", "Aegis Quant v2.2.1 Modular Multi-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
         ("trading_run_mode_reason", "", "string", "Operator reason or audit note for the latest trading_run_mode transition"),
@@ -425,12 +541,12 @@ pub fn default_v2_system_config_seeds(
         ("hyperliquid_mainnet_url", "https://api.hyperliquid.xyz", "string", "Hyperliquid Mainnet API base URL"),
         ("hyperliquid_testnet_url", "https://api.hyperliquid-testnet.xyz", "string", "Hyperliquid Testnet API base URL"),
         ("hyperliquid_allowed_hosts", "api.hyperliquid.xyz,api.hyperliquid-testnet.xyz", "string", "Allowlisted Hyperliquid API hosts"),
-        ("risk_tier", "extreme", "string", "Active portfolio risk tier: conservative (0.65x), standard (1.00x), aggressive (1.35x), extreme (1.85x), custom"),
-        ("target_leverage_multiplier", "1.85", "float", "Active target leverage multiplier L_tier seeded at Extreme (1.85x)"),
+        ("risk_tier", "standard", "string", "Active portfolio risk tier: conservative (0.65x), standard (1.00x; recommended default), aggressive (1.35x), extreme (1.85x), custom"),
+        ("target_leverage_multiplier", "1.00", "float", "Active target leverage multiplier L_tier seeded at Standard (1.00x; 1.00 recommended)"),
         ("max_gross_leverage_x", "2.50", "float", "Hard portfolio gross leverage ceiling (2.50x)"),
         ("max_open_positions", "6", "int", "Hard cap on total concurrent active positions (OPEN + WORKING combined)"),
         ("min_entry_interval_sec", "150", "int", "Minimum cooldown interval in seconds between opening new positions (150s default)"),
-        ("max_single_asset_weight", "0.25", "float", "Maximum single-asset portfolio weight cap (25% of equity at extreme tier)"),
+        ("max_single_asset_weight", "0.15", "float", "Maximum single-asset portfolio weight cap (15% of equity at standard tier; 0.15 recommended)"),
         ("min_rebalance_delta_weight", "0.025", "float", "Minimum weight delta (2.5% of equity) required to submit a rebalance order"),
         ("min_order_notional_usdc", "12.0", "float", "Hyperliquid minimum order notional floor in USDC ($12.00)"),
         ("initial_paper_equity_usdc", "10000.0", "float", "Default starting equity in USDC for PAPER mode or empty account fallback"),
@@ -447,7 +563,7 @@ pub fn default_v2_system_config_seeds(
         ("live_exchange_perp_margin_equity_usdc", "0.0", "float", "Latest synced Hyperliquid perp clearinghouseState marginSummary.accountValue in USDC"),
         ("live_exchange_portfolio_pnl_json", "", "json", "Cached Hyperliquid portfolio perpDay/perpWeek/perpMonth/perpAllTime PnL snapshot JSON synced by reconciler (read-only)"),
         ("live_exchange_position_leverage_json", "", "json", "Cached per-coin Hyperliquid position leverage, margin type, and marginUsed snapshot JSON synced by reconciler (read-only)"),
-        ("live_exchange_maker_fee_bps", "0.0", "float", "Synced account Hyperliquid maker fee tier in bps (0 falls back to static maker_fee_bps; read-only)"),
+        ("live_exchange_maker_fee_bps", "0.0", "float", "Synced account Hyperliquid maker fee tier in bps (signed; negative values credit maker rebates when live_exchange_taker_fee_bps > 0; read-only)"),
         ("live_exchange_taker_fee_bps", "0.0", "float", "Synced account Hyperliquid taker fee tier in bps (0 falls back to static taker_fee_bps; read-only)"),
         ("live_vault_info_json", "", "json", "Cached Hyperliquid vault portfolio snapshot JSON synced by reconciler (read-only; segregated from perp margin)"),
         ("priority_monitor_health_json", "", "json", "Cached 1s PriorityMonitor surveillance health snapshot JSON (read-only)"),
@@ -472,8 +588,8 @@ pub fn default_v2_system_config_seeds(
         ("drawdown_tier2_pct", "0.10", "float", "Peak-to-trough drawdown threshold ratcheting gross exposure multiplier to 0.25x and freezing weakest sleeve (10% default; 0.02-0.75)"),
         ("drawdown_high_watermark_usdc", "0.0", "float", "Persisted uncapped equity high-watermark in USDC tracked by the graduated drawdown state machine"),
         ("min_equity_halt_usdc", "50.0", "float", "Minimum live equity floor in USDC below which ruin-halt blocks all new entries (R14-M12)"),
-        ("risk_per_trade_equity_pct", "0.01", "float", "Risk-parity per-trade equity risk budget fraction (1.0% extreme default; matches the 25% weight cap at a 4% stop; 0.0 disables the cap)"),
-        ("max_portfolio_heat_pct", "0.12", "float", "Maximum aggregate open stop-loss risk as a fraction of equity (12% default)"),
+        ("risk_per_trade_equity_pct", "0.006", "float", "Risk-parity per-trade equity risk budget fraction (0.6% standard default; matches the 15% weight cap at a 4% stop; 0.0 disables the cap; 0.006 recommended)"),
+        ("max_portfolio_heat_pct", "0.08", "float", "Maximum correlation-aware aggregate open stop-loss risk as a fraction of equity (8% default; 0.08 recommended)"),
         ("auto_deleverage_confirm_ticks", "2", "int", "Consecutive breach ticks required before AUTO_DELEVERAGE closes OPEN holdings (1-5)"),
         ("scanner_interval_ms", "3000", "int", "Full-exchange 150+ perp scanner cadence in milliseconds (3s)"),
         ("priority_monitor_interval_ms", "1000", "int", "High-frequency priority watchlist & active order monitor cadence in milliseconds (1s)"),
@@ -565,7 +681,7 @@ pub fn default_v2_system_config_seeds(
         ("protective_stop_atr_mult", "2.2", "float", "Protective trailing stop distance multiplier in ATR units"),
         ("protective_stop_default_pct", "0.04", "float", "Default protective stop distance fraction of entry price (4.0%)"),
         ("max_protective_stop_pct", "0.055", "float", "Maximum protective 1R stop distance fraction of reference price (0.0 disables cap; 0.055 recommended)"),
-        ("breakeven_trigger_r", "0.40", "float", "MFE excursion multiple in R-units activating the breakeven stop lock"),
+        ("breakeven_trigger_r", "0.80", "float", "MFE excursion multiple in R-units activating the breakeven stop lock (0.80 recommended)"),
         ("breakeven_trigger_max_pct", "0.0", "float", "Maximum excursion fraction of entry price required to arm Tier-1 profit-lock (0.0 disables cap; 0.018 recommended)"),
         ("breakeven_lock_r", "0.05", "float", "Profit lock multiple in R-units applied when breakeven tier activates"),
         ("breakeven_min_lock_pct", "0.0", "float", "Minimum fee-safe profit-lock distance fraction from entry price once excursion >= 2x floor (0.0-0.05)"),
@@ -575,8 +691,8 @@ pub fn default_v2_system_config_seeds(
         ("profit_lock_tier3_floor_pct", "0.020", "float", "Minimum profit-lock distance fraction locked when Tier-3 triggers (0.0 disables; 0.020 recommended)"),
         ("stagnation_time_stop_hours", "12.0", "float", "Hours open below stagnation_min_mfe_r before closing stagnant position (0 disables)"),
         ("stagnation_min_mfe_r", "0.35", "float", "Minimum MFE in R-units required to keep a trade exempt from stagnation time-stop"),
-        ("take_profit_atr_mult", "2.8", "float", "Take-profit target distance multiplier in ATR units (~1.27x reward-to-risk vs 2.2x ATR stop)"),
-        ("take_profit_default_pct", "0.055", "float", "Default take-profit target distance fraction of entry price (5.5%)"),
+        ("take_profit_atr_mult", "3.8", "float", "Take-profit target distance multiplier in ATR units (~1.73x reward-to-risk vs 2.2x ATR stop; 3.8 recommended)"),
+        ("take_profit_default_pct", "0.070", "float", "Default take-profit target distance fraction of entry price (7.0%; ~1.75x vs 4.0% default stop; 0.070 recommended)"),
         ("max_take_profit_pct", "0.085", "float", "Maximum take-profit target distance fraction of reference price (0.0 disables cap; 0.085 recommended)"),
         ("partial_tp_1r_enabled", "true", "bool", "Take partial take-profit on directional positions once unrealized excursion reaches partial_tp_1r_trigger_r"),
         ("partial_tp_1r_trigger_r", "1.0", "float", "Unrealized excursion multiple in R-units triggering partial take-profit trim (0.5-3.0)"),
@@ -603,12 +719,13 @@ pub fn default_v2_system_config_seeds(
         ("backtest_impact_coeff_bps", "8.0", "float", "Simulated square-root market impact coefficient in bps for backtest fill modeling (0.0-100.0)"),
         ("backtest_simulated_latency_ms", "200", "int", "Simulated order submission latency in milliseconds for backtest fill modeling (0-5000)"),
         ("backtest_enable_queue_partial_fills", "true", "bool", "Simulate passive maker queue priority and partial fills during historical backtests"),
+        ("backtest_maker_volume_share_pct", "0.0", "float", "Simulated 14-day Hyperliquid maker volume share percentage for backtest rebate tier resolution (0.0-100.0; >=0.5% -> 0.1 bps, >=1.5% -> 0.2 bps, >=3.0% -> 0.3 bps)"),
         ("enable_twap_execution", "true", "bool", "Route large or thin-book orders via Hyperliquid native TWAP slices when walk-cost thresholds trigger"),
         ("twap_min_notional_usdc", "50000.0", "float", "Minimum order notional in USDC triggering native Hyperliquid TWAP execution ($50k default)"),
         ("twap_min_depth_fraction", "0.05", "float", "Minimum order notional fraction of 15bps L2 depth triggering native Hyperliquid TWAP execution (0.005-1.0)"),
         ("twap_duration_minutes", "15", "int", "Default Hyperliquid native TWAP execution duration in minutes (5-10080)"),
         ("twap_randomize", "true", "bool", "Randomize Hyperliquid native TWAP slice timing intervals to reduce footprint"),
-        ("enable_scale_order_entries", "false", "bool", "Split qualifying passive entries across laddered post-only ALO scale limit orders"),
+        ("enable_scale_order_entries", "true", "bool", "Split qualifying passive S2 trend entries across laddered post-only ALO scale limit orders"),
         ("walk_cost_impact_coeff_bps", "8.0", "float", "Square-root market impact coefficient in bps used by live order walk-cost capping (0.0-100.0)"),
         ("signal_timeframe", "4h", "string", "Canonical bar timeframe used for multi-sleeve signal generation and ATR stops (1m, 5m, 15m, 1h, 4h, 1d)"),
         ("wall_clock_normalize_indicators", "true", "bool", "Normalize indicator lookbacks by bar duration wall-clock time across timeframes"),
@@ -647,8 +764,10 @@ pub fn default_v2_system_config_seeds(
         ("retention_funding_events_days", "365", "int", "Days to retain settled funding_events rows"),
         ("retention_prune_interval_sec", "3600", "int", "Automated DB retention prune cadence in seconds"),
         ("retention_prune_batch_size", "1000", "int", "Batch delete size per retention prune pass"),
+        ("fee_tier", "wood", "string", "Hyperliquid perpetual fee tier schedule: wood, bronze, silver, gold, platinum, diamond, or custom"),
         ("maker_fee_bps", "1.5", "float", "Hyperliquid perpetual maker fee in basis points (1.5 bps)"),
         ("taker_fee_bps", "4.5", "float", "Hyperliquid perpetual taker fee in basis points (4.5 bps)"),
+        ("maker_rebate_bps", "0.0", "float", "Maker rebate in basis points credited on passive resting fills (0.0 at base Wood tier; 0.1/0.2/0.3 bps at 0.5%/1.5%/3.0% maker volume share)"),
         ("alert_provider", "telegram", "string", "Primary real-time alert provider: telegram (HTML cards), discord, or both"),
         ("telegram_api_base_url", "https://api.telegram.org", "string", "Telegram Bot API base endpoint URL"),
         ("telegram_bot_token", "", "secret", "Fernet-encrypted Telegram Bot API token"),
@@ -1330,7 +1449,23 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "retention_prune_batch_size" => {
             parse_i64_bounded(clean_key, clean_val, 100, 5_000)?;
         }
+        "fee_tier" => {
+            if !matches!(
+                clean_val.to_ascii_lowercase().as_str(),
+                "wood" | "bronze" | "silver" | "gold" | "platinum" | "diamond" | "custom"
+            ) {
+                return Err(AegisError::Validation(format!(
+                    "Invalid fee_tier '{clean_val}': expected wood, bronze, silver, gold, platinum, diamond, or custom"
+                )));
+            }
+        }
         "maker_fee_bps" | "taker_fee_bps" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 100.0)?;
+        }
+        "maker_rebate_bps" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1.0)?;
+        }
+        "backtest_maker_volume_share_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 100.0)?;
         }
         "max_entry_spread_bps" => {
@@ -1445,10 +1580,10 @@ mod tests {
     }
 
     #[test]
-    fn test_risk_tier_extreme_default_and_safe_parse_fallback() {
+    fn test_risk_tier_standard_default_and_safe_parse_fallback() {
         let cfg = ConfigMap::new();
-        assert_eq!(cfg.risk_tier(), RiskTier::Extreme);
-        assert!((cfg.target_leverage_multiplier() - 1.85).abs() < 1e-9);
+        assert_eq!(cfg.risk_tier(), RiskTier::Standard);
+        assert!((cfg.target_leverage_multiplier() - 1.00).abs() < 1e-9);
 
         assert_eq!(RiskTier::parse("unknown_tier"), RiskTier::Standard);
         assert_eq!(RiskTier::parse(""), RiskTier::Standard);
@@ -1465,9 +1600,10 @@ mod tests {
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
         // Tier-1 & R14-H1 updated seed defaults
+        assert_eq!(find("platform_version"), Some("2.2.1"));
         assert_eq!(find("risk_capital_cap_usdc"), Some("1000.0"));
         assert_eq!(find("risk_capital_cap_updated_at_ms"), Some("0"));
-        assert_eq!(find("max_single_asset_weight"), Some("0.25"));
+        assert_eq!(find("max_single_asset_weight"), Some("0.15"));
         assert_eq!(find("min_position_hold_sec"), Some("900"));
         assert_eq!(find("profit_gate_signal_exits"), Some("false"));
         assert_eq!(find("signal_exit_min_net_profit_pct"), Some("0.0025"));
@@ -1513,13 +1649,15 @@ mod tests {
         assert_eq!(find("twap_min_depth_fraction"), Some("0.05"));
         assert_eq!(find("twap_duration_minutes"), Some("15"));
         assert_eq!(find("twap_randomize"), Some("true"));
-        assert_eq!(find("enable_scale_order_entries"), Some("false"));
+        assert_eq!(find("enable_scale_order_entries"), Some("true"));
         assert_eq!(find("walk_cost_impact_coeff_bps"), Some("8.0"));
         assert_eq!(find("backtest_half_spread_bps"), Some("1.5"));
         assert_eq!(find("backtest_impact_coeff_bps"), Some("8.0"));
         assert_eq!(find("backtest_simulated_latency_ms"), Some("200"));
         assert_eq!(find("backtest_enable_queue_partial_fills"), Some("true"));
-        assert_eq!(find("risk_tier"), Some("extreme"));
+        assert_eq!(find("backtest_maker_volume_share_pct"), Some("0.0"));
+        assert_eq!(find("risk_tier"), Some("standard"));
+        assert_eq!(find("target_leverage_multiplier"), Some("1.00"));
         assert_eq!(find("enable_chop_carry_rv"), Some("true"));
         assert_eq!(find("chop_er_enter_threshold"), Some("0.34"));
         assert_eq!(find("chop_er_exit_threshold"), Some("0.42"));
@@ -1597,7 +1735,7 @@ mod tests {
         assert_eq!(find("enable_breadth_regime_gate"), Some("true"));
         assert_eq!(find("breadth_bull_block_shorts_threshold"), Some("0.68"));
         assert_eq!(find("breadth_bear_block_longs_threshold"), Some("0.32"));
-        assert_eq!(find("breakeven_trigger_r"), Some("0.40"));
+        assert_eq!(find("breakeven_trigger_r"), Some("0.80"));
         assert_eq!(find("breakeven_trigger_max_pct"), Some("0.0"));
         assert_eq!(find("breakeven_lock_r"), Some("0.05"));
         assert_eq!(find("breakeven_min_lock_pct"), Some("0.0"));
@@ -1614,8 +1752,8 @@ mod tests {
             find("hysteresis_s1_support_composite_threshold"),
             Some("0.025")
         );
-        assert_eq!(find("risk_per_trade_equity_pct"), Some("0.01"));
-        assert_eq!(find("max_portfolio_heat_pct"), Some("0.12"));
+        assert_eq!(find("risk_per_trade_equity_pct"), Some("0.006"));
+        assert_eq!(find("max_portfolio_heat_pct"), Some("0.08"));
         assert_eq!(find("signal_timeframe"), Some("4h"));
         assert_eq!(find("wall_clock_normalize_indicators"), Some("true"));
         assert_eq!(find("s3_strict_admission_enabled"), Some("true"));
@@ -1653,6 +1791,10 @@ mod tests {
         assert_eq!(find("ws_stream_status_json"), Some(""));
         assert_eq!(find("live_exchange_maker_fee_bps"), Some("0.0"));
         assert_eq!(find("live_exchange_taker_fee_bps"), Some("0.0"));
+        assert_eq!(find("fee_tier"), Some("wood"));
+        assert_eq!(find("maker_fee_bps"), Some("1.5"));
+        assert_eq!(find("taker_fee_bps"), Some("4.5"));
+        assert_eq!(find("maker_rebate_bps"), Some("0.0"));
 
         // Preserved seeds
         assert_eq!(find("core_min_day_volume_usdc"), Some("2000000.0"));
@@ -1660,8 +1802,8 @@ mod tests {
         assert_eq!(find("max_daily_drawdown_pct"), Some("0.15"));
         assert_eq!(find("web_allow_remote_bind"), Some("false"));
         assert_eq!(find("stop_out_cooldown_sec"), Some("1800"));
-        assert_eq!(find("take_profit_atr_mult"), Some("2.8"));
-        assert_eq!(find("take_profit_default_pct"), Some("0.055"));
+        assert_eq!(find("take_profit_atr_mult"), Some("3.8"));
+        assert_eq!(find("take_profit_default_pct"), Some("0.070"));
         assert_eq!(find("live_vault_info_json"), Some(""));
         assert_eq!(find("hyperliquid_vault_address"), Some(""));
         assert_eq!(find("vault_role"), Some("follower"));
@@ -2265,9 +2407,9 @@ mod tests {
     #[test]
     fn test_config_map_from_defaults() {
         let cfg = ConfigMap::from_defaults();
-        assert_eq!(cfg.risk_tier(), RiskTier::Extreme);
+        assert_eq!(cfg.risk_tier(), RiskTier::Standard);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "2.2.0");
+        assert_eq!(cfg.get_str("platform_version", ""), "2.2.1");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
     }
 
@@ -2392,5 +2534,148 @@ mod tests {
             validate_core_config_key_value("trading_run_mode_updated_at_ms", "12345"),
             Err(AegisError::SecurityViolation(_))
         ));
+    }
+
+    #[test]
+    fn test_hyperliquid_fee_tier_rebate_validation_and_effective_fee_rates() {
+        // 1. HyperliquidFeeTier parsing, serialization, volume mapping, and fee schedules
+        for (raw, tier, as_str, expected_rates) in [
+            ("wood", HyperliquidFeeTier::Wood, "wood", (1.5, 4.5)),
+            (" BRONZE ", HyperliquidFeeTier::Bronze, "bronze", (1.2, 4.0)),
+            ("Silver", HyperliquidFeeTier::Silver, "silver", (0.8, 3.5)),
+            ("GOLD", HyperliquidFeeTier::Gold, "gold", (0.4, 3.0)),
+            (
+                "platinum",
+                HyperliquidFeeTier::Platinum,
+                "platinum",
+                (0.0, 2.8),
+            ),
+            (
+                "Diamond",
+                HyperliquidFeeTier::Diamond,
+                "diamond",
+                (0.0, 2.6),
+            ),
+        ] {
+            assert_eq!(HyperliquidFeeTier::parse(raw), Some(tier));
+            assert_eq!(tier.as_str(), as_str);
+            assert_eq!(tier.perpetual_fee_rates_bps(), expected_rates);
+            let json = serde_json::to_string(&tier).unwrap();
+            assert_eq!(json, format!("\"{as_str}\""));
+            let roundtrip: HyperliquidFeeTier = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, tier);
+        }
+        assert_eq!(HyperliquidFeeTier::parse("custom"), None);
+        assert_eq!(HyperliquidFeeTier::parse(""), None);
+
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(f64::NAN),
+            HyperliquidFeeTier::Wood
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(f64::INFINITY),
+            HyperliquidFeeTier::Wood
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(-100.0),
+            HyperliquidFeeTier::Wood
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(4_999_999.99),
+            HyperliquidFeeTier::Wood
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(5_000_000.0),
+            HyperliquidFeeTier::Bronze
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(25_000_000.0),
+            HyperliquidFeeTier::Silver
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(100_000_000.0),
+            HyperliquidFeeTier::Gold
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(500_000_000.0),
+            HyperliquidFeeTier::Platinum
+        );
+        assert_eq!(
+            HyperliquidFeeTier::from_14d_weighted_volume_usdc(2_000_000_000.0),
+            HyperliquidFeeTier::Diamond
+        );
+
+        // 2. Maker rebate tiers
+        assert_eq!(hyperliquid_maker_rebate_bps(f64::NAN), 0.0);
+        assert_eq!(hyperliquid_maker_rebate_bps(f64::INFINITY), 0.0);
+        assert_eq!(hyperliquid_maker_rebate_bps(-1.0), 0.0);
+        assert_eq!(hyperliquid_maker_rebate_bps(0.49), 0.0);
+        assert!((hyperliquid_maker_rebate_bps(0.5) - 0.1).abs() < 1e-12);
+        assert!((hyperliquid_maker_rebate_bps(1.49) - 0.1).abs() < 1e-12);
+        assert!((hyperliquid_maker_rebate_bps(1.5) - 0.2).abs() < 1e-12);
+        assert!((hyperliquid_maker_rebate_bps(2.99) - 0.2).abs() < 1e-12);
+        assert!((hyperliquid_maker_rebate_bps(3.0) - 0.3).abs() < 1e-12);
+
+        // 3. ConfigMap::effective_fee_rates_bps()
+        assert_eq!(ConfigMap::new().effective_fee_rates_bps(), (1.5, 4.5, 0.0));
+        assert_eq!(
+            ConfigMap::from_defaults().effective_fee_rates_bps(),
+            (1.5, 4.5, 0.0)
+        );
+
+        let mut tier_cfg = ConfigMap::new();
+        tier_cfg.insert("fee_tier", "platinum");
+        tier_cfg.insert("backtest_maker_volume_share_pct", "2.0");
+        assert_eq!(tier_cfg.effective_fee_rates_bps(), (0.0, 2.8, 0.2));
+
+        // Explicit maker_rebate_bps (>0) overrides backtest_maker_volume_share_pct and clamps to 1.0
+        tier_cfg.insert("maker_rebate_bps", "0.25");
+        assert_eq!(tier_cfg.effective_fee_rates_bps(), (0.0, 2.8, 0.25));
+        tier_cfg.insert("maker_rebate_bps", "3.0");
+        assert_eq!(tier_cfg.effective_fee_rates_bps(), (0.0, 2.8, 1.0));
+
+        // Custom / explicit maker_fee_bps and taker_fee_bps fallback
+        let mut custom_cfg = ConfigMap::new();
+        custom_cfg.insert("fee_tier", "custom");
+        assert_eq!(custom_cfg.effective_fee_rates_bps(), (1.5, 4.5, 0.0));
+        custom_cfg.insert("maker_fee_bps", "0.9");
+        custom_cfg.insert("taker_fee_bps", "3.2");
+        assert_eq!(custom_cfg.effective_fee_rates_bps(), (0.9, 3.2, 0.0));
+
+        // Synced live exchange fees supersede static schedule; negative maker fee encodes rebate up to 5.0 bps
+        let mut live_pos = tier_cfg.clone();
+        live_pos.insert("live_exchange_maker_fee_bps", "1.1");
+        live_pos.insert("live_exchange_taker_fee_bps", "3.4");
+        assert_eq!(live_pos.effective_fee_rates_bps(), (1.1, 3.4, 0.0));
+
+        let mut live_rebate = tier_cfg;
+        live_rebate.insert("live_exchange_maker_fee_bps", "-0.3");
+        live_rebate.insert("live_exchange_taker_fee_bps", "2.6");
+        assert_eq!(live_rebate.effective_fee_rates_bps(), (0.0, 2.6, 0.3));
+
+        live_rebate.insert("live_exchange_maker_fee_bps", "-9.0");
+        live_rebate.insert("live_exchange_taker_fee_bps", "150.0");
+        assert_eq!(live_rebate.effective_fee_rates_bps(), (0.0, 100.0, 5.0));
+
+        // 4. Key/value validator coverage for v2.2.1 fee keys
+        for tier in [
+            "wood", "bronze", "silver", "gold", "platinum", "diamond", "custom", "PLATINUM",
+        ] {
+            assert!(validate_core_config_key_value("fee_tier", tier).is_ok());
+        }
+        assert!(validate_core_config_key_value("fee_tier", "titanium").is_err());
+
+        assert!(validate_core_config_key_value("maker_rebate_bps", "0.0").is_ok());
+        assert!(validate_core_config_key_value("maker_rebate_bps", "1.0").is_ok());
+        assert!(validate_core_config_key_value("maker_rebate_bps", "-0.01").is_err());
+        assert!(validate_core_config_key_value("maker_rebate_bps", "1.01").is_err());
+
+        assert!(validate_core_config_key_value("backtest_maker_volume_share_pct", "0.0").is_ok());
+        assert!(validate_core_config_key_value("backtest_maker_volume_share_pct", "3.0").is_ok());
+        assert!(validate_core_config_key_value("backtest_maker_volume_share_pct", "100.0").is_ok());
+        assert!(validate_core_config_key_value("backtest_maker_volume_share_pct", "-0.1").is_err());
+        assert!(
+            validate_core_config_key_value("backtest_maker_volume_share_pct", "100.1").is_err()
+        );
     }
 }

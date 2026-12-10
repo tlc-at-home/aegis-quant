@@ -11,7 +11,6 @@ aegis-core = { workspace = true }
 aegis-db = { workspace = true }
 aegis-execution = { workspace = true }
 aegis-risk = { workspace = true }
-anyhow = { workspace = true }
 axum = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
