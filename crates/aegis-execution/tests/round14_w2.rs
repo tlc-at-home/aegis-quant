@@ -357,6 +357,8 @@ fn test_w2_passive_first_action_reduce_maker_fill_bbo_reprice_tpsl_sync_and_time
         .unwrap();
     db.set_config_value("min_position_hold_sec", "300", None)
         .unwrap();
+    db.set_config_value("max_single_asset_weight", "0.25", None)
+        .unwrap();
 
     let sol = upsert_perp(&db, "SOL", 3, 2, 0.01, 0.01, 102.0);
     let eth = upsert_perp(&db, "ETH", 4, 3, 0.1, 0.001, 2030.0);
@@ -624,6 +626,10 @@ fn test_w2_doge_174622_churn_reproduction_hysteresis_cooldown_and_scale_in_spaci
     db.set_config_value("min_position_hold_sec", "300", None)
         .unwrap();
     db.set_config_value("enable_scale_in_out_rebalance", "true", None)
+        .unwrap();
+    db.set_config_value("max_single_asset_weight", "0.25", None)
+        .unwrap();
+    db.set_config_value("max_net_exposure_ratio_of_gross", "1.0", None)
         .unwrap();
 
     let engine = ExecutionEngine::new(db.clone());
@@ -942,6 +948,8 @@ fn test_w2_resting_working_orders_counted_in_exposure_weight_and_portfolio_heat_
         .unwrap(); // $5,000 max single-asset notional
     db.set_config_value("max_portfolio_heat_pct", "0.05", None)
         .unwrap(); // $500 max portfolio stop-risk budget
+    db.set_config_value("risk_per_trade_equity_pct", "0.015", None)
+        .unwrap();
 
     let engine = ExecutionEngine::new(db.clone());
     let now = now_ms();
