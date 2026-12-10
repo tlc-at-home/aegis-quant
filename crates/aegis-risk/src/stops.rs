@@ -209,8 +209,8 @@ pub fn compute_initial_take_profit(
 
 /// Returns `(trail_mult, lock_mult)` in multiples of `stop_dist` for stepped Chandelier profit-locking:
 /// - `< eff_be_dist` (`min(breakeven_trigger_r * stop_dist, entry * breakeven_trigger_max_pct)`): `None`
-/// - `[eff_be_dist, 0.60R)`: `Some((0.85, breakeven_lock_r))` (`+0.05R` lock)
-/// - `[0.60R, 1.00R)`: `Some((0.75, 0.10))`
+/// - `[eff_be_dist, 0.60R)` (when `eff_be_dist < 0.60R`): `Some((0.85, breakeven_lock_r))` (`+0.05R` lock)
+/// - `[0.60R, 1.00R)` (when `>= eff_be_dist`): `Some((0.75, 0.10))`
 /// - `[1.00R, 1.60R)`: `Some((0.55, 0.45))`
 /// - `>= 1.60R`: `Some((0.40, 1.00))`
 #[inline]
@@ -248,7 +248,7 @@ fn stepped_chandelier_params(
 /// Evaluates the 1-second High-Water Chandelier/ATR trailing stop ratchet on an `OPEN` holding.
 /// - Ratchets the stop monotonically in the direction of profit (`new_stop >= current_stop` for `LONG`,
 ///   `new_stop <= current_stop` for `SHORT`).
-/// - Applies stepped profit locks and progressively tighter trailing stops at `0.4x`, `0.6x`, `1.0x`, and `1.6x` stop distance.
+/// - Applies stepped profit locks and progressively tighter trailing stops at `breakeven_trigger_r` (default `0.80x`), `0.6x`, `1.0x`, and `1.6x` stop distance.
 /// - Detects immediate stop breach when `mark_price <= active_stop` (`LONG`) or `mark_price >= active_stop` (`SHORT`).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_1s_protective_stop(
@@ -487,7 +487,7 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
     let be_trigger = if limits.breakeven_trigger_r.is_finite() {
         limits.breakeven_trigger_r.clamp(0.15, 1.50)
     } else {
-        0.40
+        0.80
     };
     let eff_be_dist =
         if limits.breakeven_trigger_max_pct.is_finite() && limits.breakeven_trigger_max_pct > 0.0 {
@@ -859,35 +859,35 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_take_profit_distance_2_8x_atr_and_fallback() {
+    fn test_resolve_take_profit_distance_3_8x_atr_and_fallback() {
         let limits = RiskLimitsConfig::default();
-        // With ATR=2.0 at ref_px=100: stop_dist=4.4, stop_floor=4.4*1.25=5.5, raw_tp=2.0*2.8=5.6 (not overridden!)
+        // With ATR=2.0 at ref_px=100: stop_dist=4.4, stop_floor=4.4*1.25=5.5, raw_tp=2.0*3.8=7.6 (not overridden!)
         let tp_atr = resolve_take_profit_distance(100.0, Some(2.0), 0.01, &limits);
-        assert!((tp_atr - 5.6).abs() < 1e-9, "got {tp_atr}");
+        assert!((tp_atr - 7.6).abs() < 1e-9, "got {tp_atr}");
 
         let long_tp = compute_initial_take_profit(OrderSide::Long, 100.0, Some(2.0), 0.01, &limits);
         let short_tp =
             compute_initial_take_profit(OrderSide::Short, 100.0, Some(2.0), 0.01, &limits);
-        assert!((long_tp - 105.60).abs() < 1e-9);
-        assert!((short_tp - 94.40).abs() < 1e-9);
+        assert!((long_tp - 107.60).abs() < 1e-9);
+        assert!((short_tp - 92.40).abs() < 1e-9);
 
-        // With ATR=None: default_pct=5.5% > stop_floor (4.0% * 1.25 = 5.0%)
+        // With ATR=None: default_pct=7.0% > stop_floor (4.0% * 1.25 = 5.0%)
         let tp_fallback = resolve_take_profit_distance(100.0, None, 0.01, &limits);
-        assert!((tp_fallback - 5.5).abs() < 1e-9, "got {tp_fallback}");
+        assert!((tp_fallback - 7.0).abs() < 1e-9, "got {tp_fallback}");
 
         // Tiny ATR hits min_tp_dist = 1.2% (1.2 at 100.0) when stop_floor = 0.8% * 1.25 = 1.0% < 1.2%
         let tp_floor = resolve_take_profit_distance(100.0, Some(0.1), 0.01, &limits);
         assert!((tp_floor - 1.2).abs() < 1e-9, "got {tp_floor}");
 
-        // 2.8x ATR TP triggers cleanly in evaluate_1s_position_tpsl
+        // 3.8x ATR TP triggers cleanly in evaluate_1s_position_tpsl
         let tp_hit = evaluate_1s_position_tpsl(
             OrderSide::Long,
             100.0,
-            105.60,
+            107.60,
             5.0,
             95.60,
             0.0,
-            105.60,
+            107.60,
             99.8,
             Some(2.0),
             0.01,
@@ -895,47 +895,53 @@ mod tests {
         );
         assert!(tp_hit.triggered);
         assert_eq!(tp_hit.exit_reason.as_deref(), Some("TAKE_PROFIT_LONG"));
-        assert!((tp_hit.take_profit_px - 105.60).abs() < 1e-9);
+        assert!((tp_hit.take_profit_px - 107.60).abs() < 1e-9);
     }
 
     #[test]
     fn test_stepped_chandelier_all_tiers_and_tick_rounding_long_and_short() {
         let limits = RiskLimitsConfig::default();
         // entry=100, atr=2.0 -> stop_dist=4.4, min_buf=1.1
-        // Tier 0 (< 0.40R = 1.76): excursion = 0.30R (1.32) -> initial stop untouched
-        let l0 = evaluate_1s_position_tpsl(
-            OrderSide::Long,
-            100.0,
-            101.32,
-            5.0,
-            95.60,
-            120.0,
-            101.32,
-            99.5,
-            Some(2.0),
-            0.01,
-            &limits,
-        );
-        assert!(!l0.stop_ratcheted);
-        assert_eq!(l0.new_protective_stop_px, 95.60);
+        // Below default breakeven_trigger_r (0.80R = 3.52): excursion = 0.50R (2.20) & 0.75R (3.30) -> untouched
+        for exc in [1.32, 2.20, 3.30] {
+            let l0 = evaluate_1s_position_tpsl(
+                OrderSide::Long,
+                100.0,
+                100.0 + exc,
+                5.0,
+                95.60,
+                120.0,
+                100.0 + exc,
+                99.5,
+                Some(2.0),
+                0.01,
+                &limits,
+            );
+            assert!(!l0.stop_ratcheted, "exc={exc} should not lock below 0.80R");
+            assert_eq!(l0.new_protective_stop_px, 95.60);
 
-        let s0 = evaluate_1s_position_tpsl(
-            OrderSide::Short,
-            100.0,
-            98.68,
-            5.0,
-            104.40,
-            80.0,
-            100.5,
-            98.68,
-            Some(2.0),
-            0.01,
-            &limits,
-        );
-        assert!(!s0.stop_ratcheted);
-        assert_eq!(s0.new_protective_stop_px, 104.40);
+            let s0 = evaluate_1s_position_tpsl(
+                OrderSide::Short,
+                100.0,
+                100.0 - exc,
+                5.0,
+                104.40,
+                80.0,
+                100.5,
+                100.0 - exc,
+                Some(2.0),
+                0.01,
+                &limits,
+            );
+            assert!(!s0.stop_ratcheted, "exc={exc} should not lock below 0.80R");
+            assert_eq!(s0.new_protective_stop_px, 104.40);
+        }
 
-        // Breakeven Tier ([0.40R, 0.60R)): excursion=0.45R (1.98) -> lock entry +- 0.05R = +-0.22 (100.22 / 99.78)
+        // Custom earlier trigger (0.40R): [0.40R, 0.60R) at 0.45R (1.98) locks entry +- 0.05R = +-0.22 (100.22 / 99.78)
+        let early_be_limits = RiskLimitsConfig {
+            breakeven_trigger_r: 0.40,
+            ..limits.clone()
+        };
         let l_be = evaluate_1s_position_tpsl(
             OrderSide::Long,
             100.0,
@@ -947,7 +953,7 @@ mod tests {
             99.5,
             Some(2.0),
             0.01,
-            &limits,
+            &early_be_limits,
         );
         assert!(l_be.stop_ratcheted);
         assert!((l_be.new_protective_stop_px - 100.22).abs() < 1e-9);
@@ -963,20 +969,20 @@ mod tests {
             98.02,
             Some(2.0),
             0.01,
-            &limits,
+            &early_be_limits,
         );
         assert!(s_be.stop_ratcheted);
         assert!((s_be.new_protective_stop_px - 99.78).abs() < 1e-9);
 
-        // Tier 1 ([0.6R, 1.0R)): excursion=0.70R (3.08) -> lock entry +- 0.10R = +-0.44 (100.44 / 99.56)
+        // Tier 1 ([0.80R, 1.0R)): excursion=0.85R (3.74) -> lock entry +- 0.10R = +-0.44 (100.44 / 99.56)
         let l1 = evaluate_1s_position_tpsl(
             OrderSide::Long,
             100.0,
-            103.08,
+            103.74,
             5.0,
             95.60,
             120.0,
-            103.08,
+            103.74,
             99.5,
             Some(2.0),
             0.01,
@@ -988,12 +994,12 @@ mod tests {
         let s1 = evaluate_1s_position_tpsl(
             OrderSide::Short,
             100.0,
-            96.92,
+            96.26,
             5.0,
             104.40,
             80.0,
             100.5,
-            96.92,
+            96.26,
             Some(2.0),
             0.01,
             &limits,
@@ -1005,11 +1011,11 @@ mod tests {
         let l1_tick = evaluate_1s_position_tpsl(
             OrderSide::Long,
             100.0,
-            103.08,
+            103.74,
             5.0,
             95.60,
             120.0,
-            103.08,
+            103.74,
             99.5,
             Some(2.0),
             0.05,
@@ -1019,12 +1025,12 @@ mod tests {
         let s1_tick = evaluate_1s_position_tpsl(
             OrderSide::Short,
             100.0,
-            96.92,
+            96.26,
             5.0,
             104.40,
             80.0,
             100.5,
-            96.92,
+            96.26,
             Some(2.0),
             0.05,
             &limits,
@@ -1163,19 +1169,44 @@ mod tests {
     }
 
     #[test]
-    fn test_breakeven_04r_lock_and_stagnation_time_stop_long_short() {
+    fn test_breakeven_08r_lock_and_stagnation_time_stop_long_short() {
         let limits = RiskLimitsConfig::default();
-        // entry=100, atr=2.0 -> stop_dist=4.4, 0.40R=1.76, +0.05R lock = +0.22 -> 100.22 / 99.78
-        // 1. Exact 0.40R breakeven lock for LONG and SHORT
+        // entry=100, atr=2.0 -> stop_dist=4.4, 0.80R=3.52, +0.10R lock = +0.44 -> 100.44 / 99.56
+        // 0.50R (102.20) and 0.75R (103.30) must NOT lock breakeven without pct tiers
+        for sub_be_exc in [2.20, 3.30] {
+            let no_lock_long = evaluate_1s_position_lifecycle(
+                &StopEvaluationInput {
+                    side: OrderSide::Long,
+                    entry_price: 100.0,
+                    mark_price: 100.0 + sub_be_exc,
+                    quantity: 5.0,
+                    current_stop_px: 95.60,
+                    current_tp_px: 107.60,
+                    highest_price_seen: 100.0 + sub_be_exc,
+                    lowest_price_seen: 99.80,
+                    atr_opt: Some(2.0),
+                    tick_size: 0.01,
+                    check_tp: true,
+                    held_duration_ms: Some(1_000_000),
+                    entry_r0: None,
+                },
+                &limits,
+            );
+            assert!(!no_lock_long.triggered);
+            assert!(!no_lock_long.stop_ratcheted);
+            assert_eq!(no_lock_long.new_protective_stop_px, 95.60);
+        }
+
+        // 1. Exact 0.80R breakeven lock for LONG and SHORT
         let long_be = evaluate_1s_position_lifecycle(
             &StopEvaluationInput {
                 side: OrderSide::Long,
                 entry_price: 100.0,
-                mark_price: 101.76,
+                mark_price: 103.52,
                 quantity: 5.0,
                 current_stop_px: 95.60,
-                current_tp_px: 105.60,
-                highest_price_seen: 101.76,
+                current_tp_px: 107.60,
+                highest_price_seen: 103.52,
                 lowest_price_seen: 99.80,
                 atr_opt: Some(2.0),
                 tick_size: 0.01,
@@ -1187,18 +1218,18 @@ mod tests {
         );
         assert!(!long_be.triggered);
         assert!(long_be.stop_ratcheted);
-        assert!((long_be.new_protective_stop_px - 100.22).abs() < 1e-9);
+        assert!((long_be.new_protective_stop_px - 100.44).abs() < 1e-9);
 
         let short_be = evaluate_1s_position_lifecycle(
             &StopEvaluationInput {
                 side: OrderSide::Short,
                 entry_price: 100.0,
-                mark_price: 98.24,
+                mark_price: 96.48,
                 quantity: 5.0,
                 current_stop_px: 104.40,
-                current_tp_px: 94.40,
+                current_tp_px: 92.40,
                 highest_price_seen: 100.20,
-                lowest_price_seen: 98.24,
+                lowest_price_seen: 96.48,
                 atr_opt: Some(2.0),
                 tick_size: 0.01,
                 check_tp: true,
@@ -1209,7 +1240,7 @@ mod tests {
         );
         assert!(!short_be.triggered);
         assert!(short_be.stop_ratcheted);
-        assert!((short_be.new_protective_stop_px - 99.78).abs() < 1e-9);
+        assert!((short_be.new_protective_stop_px - 99.56).abs() < 1e-9);
 
         // 2. Below default 12h (5h = 18_000_000 ms) must NOT trigger stagnation time-stop
         let pre_12h_exempt = evaluate_1s_position_lifecycle(
@@ -1404,19 +1435,18 @@ mod tests {
             Some("STAGNATION_TIME_STOP_LONG")
         );
 
-        // 2. Breakeven 0.40 R_0 & Chandelier profit-lock floor under 2x ATR expansion (LONG & SHORT):
-        // excursion = 1.98 (= 0.45 R_0 >= 0.40 R_0, but only 0.225 * 8.80).
-        // With entry_r0 = 4.40 and atr = 4.0 (min_buf = 2.20), at mark = 103.0:
-        // max_safe_stop = 100.80 >= profit_lock = 100.0 + 0.05 * 4.40 = 100.22 -> stop ratchets to 100.22!
+        // 2. Breakeven 0.80 R_0 & Chandelier profit-lock floor under 2x ATR expansion (LONG & SHORT):
+        // With entry_r0 = 4.40 and atr = 4.0 (min_buf = 2.20), at mark = 103.60 (0.82 R_0):
+        // max_safe_stop = 101.40 >= profit_lock = 100.0 + 0.10 * 4.40 = 100.44 -> stop ratchets to 100.44!
         let long_be_frozen = evaluate_1s_position_lifecycle(
             &StopEvaluationInput {
                 side: OrderSide::Long,
                 entry_price: 100.0,
-                mark_price: 103.00,
+                mark_price: 103.60,
                 quantity: 5.0,
                 current_stop_px: 95.60,
                 current_tp_px: 112.00,
-                highest_price_seen: 103.00, // 0.68 R_0 -> tier [0.60, 1.00) -> lock 0.10 R_0 = 100.44
+                highest_price_seen: 103.60, // 0.82 R_0 >= 0.80 R_0 -> lock 0.10 R_0 = 100.44
                 lowest_price_seen: 99.80,
                 atr_opt: Some(4.0),
                 tick_size: 0.01,
@@ -1433,12 +1463,12 @@ mod tests {
             &StopEvaluationInput {
                 side: OrderSide::Short,
                 entry_price: 100.0,
-                mark_price: 97.00,
+                mark_price: 96.40,
                 quantity: 5.0,
                 current_stop_px: 104.40,
                 current_tp_px: 88.00,
                 highest_price_seen: 100.20,
-                lowest_price_seen: 97.00, // 0.68 R_0 -> lock 0.10 R_0 = 99.56
+                lowest_price_seen: 96.40, // 0.82 R_0 >= 0.80 R_0 -> lock 0.10 R_0 = 99.56
                 atr_opt: Some(4.0),
                 tick_size: 0.01,
                 check_tp: true,
@@ -1559,21 +1589,20 @@ mod tests {
         );
 
         // (c) breakeven_min_lock_pct = 0.0035 locks at least +0.35% once excursion >= +0.70%
-        //     rather than scratching at +0.15% (e.g. BTC/SOL with 1R = 3.0% where 0.05R = +0.15%
-        //     or 1R = 1.75% where 0.40R = +0.70% and 0.05R = +0.0875%).
+        //     and eff_be_dist triggers (e.g. 0.80R = 2.40% on 3% stop, or breakeven_trigger_max_pct = 1.80%).
         let unfloored_limits = RiskLimitsConfig::default();
-        // With 1R = 3.0% (atr = 3.0 / 2.2) and +1.20% excursion (0.40R):
-        // default locks +0.15% (100.15), whereas breakeven_min_lock_pct = 0.0035 locks +0.35% (100.35).
+        // With 1R = 3.0% (atr = 3.0 / 2.2) and +2.40% excursion (0.80R):
+        // default locks 0.10R = +0.30% (100.30), whereas breakeven_min_lock_pct = 0.0035 locks +0.35% (100.35).
         let atr_3pct = 3.0 / 2.2;
         let scratch_default = evaluate_1s_position_lifecycle(
             &StopEvaluationInput {
                 side: OrderSide::Long,
                 entry_price: 100.0,
-                mark_price: 101.20,
+                mark_price: 102.40,
                 quantity: 1.0,
                 current_stop_px: 97.00,
                 current_tp_px: 105.00,
-                highest_price_seen: 101.20,
+                highest_price_seen: 102.40,
                 lowest_price_seen: 99.90,
                 atr_opt: Some(atr_3pct),
                 tick_size: 0.01,
@@ -1583,17 +1612,17 @@ mod tests {
             },
             &unfloored_limits,
         );
-        assert!((scratch_default.new_protective_stop_px - 100.15).abs() < 1e-9);
+        assert!((scratch_default.new_protective_stop_px - 100.30).abs() < 1e-9);
 
         let fee_safe_long = evaluate_1s_position_lifecycle(
             &StopEvaluationInput {
                 side: OrderSide::Long,
                 entry_price: 100.0,
-                mark_price: 101.20,
+                mark_price: 102.40,
                 quantity: 1.0,
                 current_stop_px: 97.00,
                 current_tp_px: 105.00,
-                highest_price_seen: 101.20,
+                highest_price_seen: 102.40,
                 lowest_price_seen: 99.90,
                 atr_opt: Some(atr_3pct),
                 tick_size: 0.01,
@@ -1606,18 +1635,18 @@ mod tests {
         assert!(fee_safe_long.stop_ratcheted);
         assert!((fee_safe_long.new_protective_stop_px - 100.35).abs() < 1e-9);
 
-        // Exact +0.70% excursion boundary on 1R = 1.50% (0.40R = 0.60%, min_buf = 0.375, mark = 100.75)
+        // Exact +1.20% excursion boundary on 1R = 1.50% (0.80R = 1.20% < 1.80% cap, min_buf = 0.375, mark = 101.20)
         // locks +0.35% for LONG (100.35) and SHORT (99.65), while respecting min_buf if mark pulls back!
         let atr_1_5pct = 1.50 / 2.2;
         let boundary_long = evaluate_1s_position_lifecycle(
             &StopEvaluationInput {
                 side: OrderSide::Long,
                 entry_price: 100.0,
-                mark_price: 100.75,
+                mark_price: 101.20,
                 quantity: 1.0,
                 current_stop_px: 98.50,
                 current_tp_px: 104.00,
-                highest_price_seen: 100.70, // exact 0.70% = 2 * 0.35% (when mark is 100.75, new_highest = 100.75 >= 100.70)
+                highest_price_seen: 101.20,
                 lowest_price_seen: 99.95,
                 atr_opt: Some(atr_1_5pct),
                 tick_size: 0.01,
@@ -1633,12 +1662,12 @@ mod tests {
             &StopEvaluationInput {
                 side: OrderSide::Short,
                 entry_price: 100.0,
-                mark_price: 99.25,
+                mark_price: 98.80,
                 quantity: 1.0,
                 current_stop_px: 101.50,
                 current_tp_px: 96.00,
                 highest_price_seen: 100.05,
-                lowest_price_seen: 99.25,
+                lowest_price_seen: 98.80,
                 atr_opt: Some(atr_1_5pct),
                 tick_size: 0.01,
                 check_tp: true,
@@ -1649,7 +1678,7 @@ mod tests {
         );
         assert!((boundary_short.new_protective_stop_px - 99.65).abs() < 1e-9);
 
-        // Safety buffer check: if highest reached 100.70 (+0.70%) and mark pulled back to 100.55
+        // Safety buffer check: if highest reached 101.20 (+1.20%) and mark pulled back to 100.55
         // (max_safe_stop = 100.55 - 0.375 = 100.175 -> 100.17), stop never crosses max_safe_stop!
         let pullback_safe = evaluate_1s_position_lifecycle(
             &StopEvaluationInput {
@@ -1659,7 +1688,7 @@ mod tests {
                 quantity: 1.0,
                 current_stop_px: 98.50,
                 current_tp_px: 104.00,
-                highest_price_seen: 100.70,
+                highest_price_seen: 101.20,
                 lowest_price_seen: 99.95,
                 atr_opt: Some(atr_1_5pct),
                 tick_size: 0.01,
@@ -2157,5 +2186,122 @@ mod tests {
             base_flat.exit_reason.as_deref(),
             Some("STAGNATION_TIME_STOP_LONG")
         );
+    }
+
+    #[test]
+    fn test_v221_breakeven_080r_gate_without_pct_tiers_and_3_8_tp_fallback() {
+        let limits = RiskLimitsConfig::default();
+        assert_eq!(limits.breakeven_trigger_max_pct, 0.0);
+        assert_eq!(limits.profit_lock_tier2_trigger_pct, 0.0);
+        assert_eq!(limits.profit_lock_tier3_trigger_pct, 0.0);
+
+        // entry=100, ATR=2.0 -> stop_dist=4.4 (init SL=95.60, init TP=107.60 via 3.8x ATR; no-ATR TP=7.0%)
+        assert!(
+            (compute_initial_take_profit(OrderSide::Long, 100.0, Some(2.0), 0.01, &limits)
+                - 107.60)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (compute_initial_take_profit(OrderSide::Long, 100.0, None, 0.01, &limits) - 107.00)
+                .abs()
+                < 1e-9
+        );
+
+        // 0.50R (2.20) and 0.75R (3.30) must NOT lock breakeven without pct tiers
+        for r_mult in [0.50, 0.75] {
+            let mark = 100.0 + 4.4 * r_mult;
+            let eval = evaluate_1s_position_lifecycle(
+                &StopEvaluationInput {
+                    side: OrderSide::Long,
+                    entry_price: 100.0,
+                    mark_price: mark,
+                    quantity: 2.0,
+                    current_stop_px: 95.60,
+                    current_tp_px: 107.60,
+                    highest_price_seen: mark,
+                    lowest_price_seen: 99.90,
+                    atr_opt: Some(2.0),
+                    tick_size: 0.01,
+                    check_tp: true,
+                    held_duration_ms: Some(1_800_000),
+                    entry_r0: Some(4.40),
+                },
+                &limits,
+            );
+            assert!(
+                !eval.stop_ratcheted,
+                "{r_mult}R must not lock breakeven under 0.80R default"
+            );
+            assert_eq!(eval.new_protective_stop_px, 95.60);
+        }
+
+        // 0.80R (3.52 -> 103.52 LONG / 96.48 SHORT) locks profit cleanly
+        let at_080_long = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 103.52,
+                quantity: 2.0,
+                current_stop_px: 95.60,
+                current_tp_px: 107.60,
+                highest_price_seen: 103.52,
+                lowest_price_seen: 99.90,
+                atr_opt: Some(2.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(1_800_000),
+                entry_r0: Some(4.40),
+            },
+            &limits,
+        );
+        assert!(at_080_long.stop_ratcheted);
+        assert!((at_080_long.new_protective_stop_px - 100.44).abs() < 1e-9);
+
+        let at_080_short = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Short,
+                entry_price: 100.0,
+                mark_price: 96.48,
+                quantity: 2.0,
+                current_stop_px: 104.40,
+                current_tp_px: 92.40,
+                highest_price_seen: 100.10,
+                lowest_price_seen: 96.48,
+                atr_opt: Some(2.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(1_800_000),
+                entry_r0: Some(4.40),
+            },
+            &limits,
+        );
+        assert!(at_080_short.stop_ratcheted);
+        assert!((at_080_short.new_protective_stop_px - 99.56).abs() < 1e-9);
+
+        // Non-finite breakeven_trigger_r falls back safely to 0.80R (0.75R does not lock)
+        let nan_be = RiskLimitsConfig {
+            breakeven_trigger_r: f64::NAN,
+            ..limits
+        };
+        let eval_nan_075 = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 103.30,
+                quantity: 2.0,
+                current_stop_px: 95.60,
+                current_tp_px: 107.60,
+                highest_price_seen: 103.30,
+                lowest_price_seen: 99.90,
+                atr_opt: Some(2.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(1_800_000),
+                entry_r0: Some(4.40),
+            },
+            &nan_be,
+        );
+        assert!(!eval_nan_075.stop_ratcheted);
     }
 }

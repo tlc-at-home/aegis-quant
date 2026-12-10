@@ -322,8 +322,8 @@ export function isPreCapHolding(heldItem, capEpochMs) {
 export function getConfigFloatFromDash(dash, key, fallback) {
   const row = (dash?.system_config || []).find((r) => r.config_key === key);
   if (!row) return fallback;
-  const n = Number(row.config_value);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  const n = toFiniteNumber(row.config_value);
+  return n !== null ? n : fallback;
 }
 
 export function getConfigNonNegFloatFromDash(dash, key, fallback = 0) {
@@ -549,7 +549,7 @@ export function buildClosedPnlBreakdown(p, dash) {
     entryFee = Math.max(0, exactEntryFee);
     exitFee = Math.max(0, exactExitFee);
   } else if (feesPaid > 1e-8) {
-    const makerBps = getConfigNonNegFloatFromDash(dash, 'live_exchange_maker_fee_bps', 1.5);
+    const makerBps = getConfigFloatFromDash(dash, 'live_exchange_maker_fee_bps', 1.5);
     const takerBps = getConfigNonNegFloatFromDash(dash, 'live_exchange_taker_fee_bps', 4.5);
     const entryEstRaw = (entryNotional ?? 0) * (makerBps / 10000.0);
     const exitEstRaw = (exitNotional ?? entryNotional ?? 0) * (takerBps / 10000.0);
@@ -600,8 +600,8 @@ export function buildClosedPnlBreakdown(p, dash) {
     },
     {
       label: `Entry Fee${estSuffix}`,
-      valueText: entryFee > 0.00005 ? fmtSignedPnlUsd(-entryFee) : '$0.00',
-      toneClass: entryFee > 0.00005 ? 'pnl-neg' : 'pnl-flat',
+      valueText: Math.abs(entryFee) > 0.00005 ? fmtSignedPnlUsd(-entryFee) : '$0.00',
+      toneClass: Math.abs(entryFee) > 0.00005 ? pnlCellToneClass(-entryFee) : 'pnl-flat',
     },
     {
       label: `Exit Fee${estSuffix} (HL Fee)`,

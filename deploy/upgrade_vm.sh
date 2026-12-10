@@ -36,7 +36,6 @@ for arg in "$@"; do
       ;;
   esac
 done
-REF="${REF:-v2.2}"
 
 AEGIS_ROOT="${AEGIS_ROOT:-/home/fedora/aegis}"
 export CARGO_TARGET_DIR="${AEGIS_ROOT}/target"
@@ -67,71 +66,81 @@ if [[ ! -d "${AEGIS_ROOT}/.git" ]]; then
   exit 1
 fi
 
-echo "[1/6] Fetching ${REF}"
 git config --global --add safe.directory "${AEGIS_ROOT}" 2>/dev/null || true
+if [[ -z "${REF}" ]]; then
+  REF="$(git -C "${AEGIS_ROOT}" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
+  REF="${REF:-v2.2}"
+fi
+
+echo "[1/6] Fetching ${REF}"
 git -C "${AEGIS_ROOT}" fetch --all --prune
 git -C "${AEGIS_ROOT}" checkout "${REF}"
 git -C "${AEGIS_ROOT}" pull --ff-only
 
 if [[ -n "${AEGIS_TEST_DB_URL:-}" ]]; then
   echo "[2/6] Running full workspace library unit tests (AEGIS_TEST_DB_URL set)"
-  "${CARGO}" test --workspace --lib --manifest-path "${AEGIS_ROOT}/Cargo.toml"
+  "${CARGO}" test --workspace --lib --locked --manifest-path "${AEGIS_ROOT}/Cargo.toml"
 else
   echo "[2/6] Running non-DB workspace library unit tests (set AEGIS_TEST_DB_URL to run DB-backed tests)"
-  "${CARGO}" test -p aegis-core -p aegis-db -p aegis-signals -p aegis-risk -p aegis-backtest -p aegis-web --lib --manifest-path "${AEGIS_ROOT}/Cargo.toml"
+  "${CARGO}" test -p aegis-core -p aegis-db -p aegis-signals -p aegis-risk -p aegis-backtest -p aegis-web --lib --locked --manifest-path "${AEGIS_ROOT}/Cargo.toml"
 fi
 
 echo "[3/6] Building release binary"
-"${CARGO}" build --release --workspace --manifest-path "${AEGIS_ROOT}/Cargo.toml"
+"${CARGO}" build --release --workspace --locked --manifest-path "${AEGIS_ROOT}/Cargo.toml"
 
 echo "[4/6] Backing up previous binary and installing new release binary"
 mkdir -p "${BIN_DIR}"
 if [[ -f "${BIN_DIR}/aegis-quant" ]]; then
+  BACKUP_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
   cp -a "${BIN_DIR}/aegis-quant" "${BIN_DIR}/aegis-quant.prev"
+  cp -a "${BIN_DIR}/aegis-quant" "${BIN_DIR}/aegis-quant.bak.${BACKUP_STAMP}"
 fi
 install -m 0755 "${AEGIS_ROOT}/target/release/aegis-quant" "${BIN_DIR}/aegis-quant"
 chcon -t bin_t "${BIN_DIR}/aegis-quant" 2>/dev/null || true
 
 if [[ "${SYNC_CONFIG}" -eq 1 ]]; then
-  echo "[4b/6] Syncing v2.2 system_config defaults (--sync-config)"
+  echo "[4b/6] Syncing v2.2.1 strategy & risk system_config defaults (--sync-config)"
   "${BIN_DIR}/aegis-quant" --db "${DATA_DIR}/aegis_quant.db" db --init
-  if command -v mariadb >/dev/null 2>&1; then
-    DB_NAME="$(python3 -c '
-import os, re, urllib.parse
-url = os.environ.get("AEGIS_DB_URL", "")
-parsed = urllib.parse.urlparse(url)
-db = parsed.path.lstrip("/") if parsed.path else ""
-print(db if re.fullmatch(r"[A-Za-z0-9_]+", db) else "aegis_quant")
-')"
-    TS_MS="$(date +%s%3N)"
-    mariadb "${DB_NAME}" <<SQL
-UPDATE system_config SET config_value = '0.40', updated_at_ms = ${TS_MS} WHERE config_key = 's1_carry_mom_budget';
-UPDATE system_config SET config_value = '0.35', updated_at_ms = ${TS_MS} WHERE config_key = 's2_trend_breakout_budget';
-UPDATE system_config SET config_value = '0.10', updated_at_ms = ${TS_MS} WHERE config_key = 's3_event_reversion_budget';
-UPDATE system_config SET config_value = '0.15', updated_at_ms = ${TS_MS} WHERE config_key = 's4_carry_budget';
-UPDATE system_config SET config_value = '0.75', updated_at_ms = ${TS_MS} WHERE config_key = 'carry_min_spread_bps';
-UPDATE system_config SET config_value = '3', updated_at_ms = ${TS_MS} WHERE config_key = 'carry_max_pairs';
-SQL
-  fi
+  "${BIN_DIR}/aegis-quant" --db "${DATA_DIR}/aegis_quant.db" config sync-roadmap --dry-run
+  "${BIN_DIR}/aegis-quant" --db "${DATA_DIR}/aegis_quant.db" config sync-roadmap --apply
 fi
 
 echo "[5/6] Restarting ${SERVICE}"
 systemctl restart "${SERVICE}"
 
-echo "[6/6] Verifying service and database health (views_healthy_count == 7)"
+echo "[6/6] Verifying service, WebUI health (/api/v1/health), and database views (views_healthy_count == 7)"
 systemctl is-active "${SERVICE}"
+
+HEALTHY=0
+HEALTH_JSON=""
+for _ in $(seq 1 30); do
+  if HEALTH_JSON="$(curl -fsS http://127.0.0.1:8000/api/v1/health 2>/dev/null)"; then
+    HEALTHY=1
+    break
+  fi
+  sleep 1
+done
+if [[ "${HEALTHY}" -ne 1 ]]; then
+  echo "ERROR: WebUI health probe http://127.0.0.1:8000/api/v1/health failed to respond within 30s." >&2
+  echo "Rollback hint: cp -a \"${BIN_DIR}/aegis-quant.prev\" \"${BIN_DIR}/aegis-quant\" && systemctl restart \"${SERVICE}\"" >&2
+  journalctl -u "${SERVICE}" -n 40 --no-pager >&2 || true
+  exit 1
+fi
+echo "${HEALTH_JSON}"
+
 STATUS_JSON="$("${BIN_DIR}/aegis-quant" --db "${DATA_DIR}/aegis_quant.db" status --json)"
 echo "${STATUS_JSON}"
-VIEWS_HEALTHY="$(printf '%s' "${STATUS_JSON}" | python3 -c '
+read -r VIEWS_HEALTHY ACTIVE_RISK_TIER < <(printf '%s' "${STATUS_JSON}" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 health = data.get("health", data)
-print(health.get("views_healthy_count", -1))
-')"
+tier = str(health.get("risk_tier") or "unknown").strip() or "unknown"
+print(health.get("views_healthy_count", -1), tier)
+')
 if [[ "${VIEWS_HEALTHY}" != "7" ]]; then
   echo "ERROR: Expected views_healthy_count == 7, got '${VIEWS_HEALTHY}'." >&2
   echo "Rollback hint: cp -a \"${BIN_DIR}/aegis-quant.prev\" \"${BIN_DIR}/aegis-quant\" && systemctl restart \"${SERVICE}\"" >&2
   exit 1
 fi
-echo "Verified views_healthy_count == 7"
+echo "Verified /api/v1/health, views_healthy_count == 7, active risk_tier=${ACTIVE_RISK_TIER}"
 journalctl -u "${SERVICE}" -n 20 --no-pager

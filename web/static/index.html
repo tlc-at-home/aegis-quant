@@ -31,7 +31,7 @@
       <div class="brand-titles">
         <div class="brand-name">
           AEGIS QUANT
-          <span class="version-pill" id="platform-version-pill">v2.2.0</span>
+          <span class="version-pill" id="platform-version-pill">v2.2.1</span>
         </div>
         <div class="brand-tagline">Hyperliquid L1 DEX · MariaDB 13.0 InnoDB · 4-Sleeve Event Engine</div>
       </div>
@@ -82,9 +82,9 @@
       <div class="risk-tier-group" id="risk-tier-selector" title="Dynamically Switch Portfolio Leverage Multiplier Tier">
         <span class="risk-tier-label">Risk Tier</span>
         <button type="button" class="tier-btn" data-tier="conservative">Conservative 0.65x</button>
-        <button type="button" class="tier-btn" data-tier="standard">Standard 1.00x</button>
+        <button type="button" class="tier-btn active" data-tier="standard">Standard 1.00x</button>
         <button type="button" class="tier-btn" data-tier="aggressive">Aggressive 1.35x</button>
-        <button type="button" class="tier-btn active" data-tier="extreme">🔥 Extreme 1.85x</button>
+        <button type="button" class="tier-btn" data-tier="extreme">🔥 Extreme 1.85x</button>
       </div>
 
       <button type="button" class="action-btn cycle-btn" id="btn-sync-hyperliquid" title="Synchronize MariaDB 1:1 with Live Hyperliquid Clearinghouse State & Open Orders">
@@ -215,7 +215,7 @@
         <div class="kpi-value" id="kpi-total-equity">$10,000.00</div>
         <div class="kpi-wallet-strip" id="kpi-wallet-summary" hidden></div>
         <div class="kpi-sub">
-          <span id="kpi-tier-badge" class="kpi-tier-badge">🔥 EXTREME (1.85x)</span>
+          <span id="kpi-tier-badge" class="kpi-tier-badge">⚖️ STANDARD (1.00x)</span>
           <span id="kpi-eligible-coins">0 Eligible Perps</span>
         </div>
         <div class="kpi-sub kpi-sync-row" id="kpi-equity-sync-sub" hidden></div>
@@ -296,7 +296,7 @@
           <span class="ruin-halt-pill" id="kpi-ruin-halt-pill" hidden>RUIN HALT</span>
         </div>
         <div class="kpi-sub">
-          <span id="kpi-leverage-target">Target: 1.85x Extreme</span>
+          <span id="kpi-leverage-target">Target: 1.00x Standard</span>
           <span id="kpi-leverage-cap">Cap: 2.50x</span>
         </div>
         <progress id="kpi-leverage-meter" class="kpi-meter-bar amber" max="100" value="0"></progress>

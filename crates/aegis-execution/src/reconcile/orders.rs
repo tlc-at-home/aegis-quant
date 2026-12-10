@@ -2,7 +2,7 @@
 //! orphan cancellation (`aegis-execution::reconcile::orders`).
 
 use crate::http_client::OpenOrdersSnapshot;
-use crate::signing::{derive_hl_cloid_hex, CancelWire};
+use crate::signing::{derive_hl_cloid_hex, CancelWire, HL_SCALE_ORDER_MAX_LEVELS};
 use aegis_core::{
     extract_hl_oid, is_entry_fill_complete, is_hl_trigger_order, normalize_hyperliquid_symbol,
     parse_hl_f64, parse_hl_oid, parse_hl_u64_opt, OrderSide, OrderedAssetView,
@@ -43,9 +43,19 @@ pub(crate) fn candidate_hl_cloids_for_coid(
         return Vec::new();
     }
     let max_c = max_chase_count.min(16).saturating_add(2);
-    let mut out = Vec::with_capacity(3 + (max_c as usize) * 2);
+    let extra_scale = if trimmed.starts_with("v2-scale-") {
+        HL_SCALE_ORDER_MAX_LEVELS
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(3 + (max_c as usize) * 2 + extra_scale);
     out.push(trimmed.to_ascii_lowercase());
     out.push(derive_hl_cloid_hex(trimmed));
+    if trimmed.starts_with("v2-scale-") {
+        for i in 0..HL_SCALE_ORDER_MAX_LEVELS {
+            out.push(derive_hl_cloid_hex(&format!("{trimmed}-{i}")));
+        }
+    }
     for c in 1..=max_c {
         let chase_coid = format!("{trimmed}-c{c}");
         out.push(derive_hl_cloid_hex(&chase_coid));
@@ -53,6 +63,31 @@ pub(crate) fn candidate_hl_cloids_for_coid(
     }
     out.push(derive_hl_cloid_hex(&format!("{trimmed}-ioc")));
     out
+}
+
+/// Resolves all currently resting exchange OIDs belonging to `ordered` across its persisted
+/// `exchange_order_id` and every candidate `cloid` (including multi-rung `v2-scale-*` rungs).
+pub(crate) fn resolve_all_working_entry_oids_with_resting(
+    ordered: &OrderedAssetView,
+    resting_exchange_oids: &HashSet<u64>,
+    cloid_to_oid: &HashMap<String, u64>,
+) -> Vec<u64> {
+    let mut oids = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(oid) = parse_hl_oid(ordered.exchange_order_id.as_deref()) {
+        if resting_exchange_oids.contains(&oid) && seen.insert(oid) {
+            oids.push(oid);
+        }
+    }
+    let cands = candidate_hl_cloids_for_coid(&ordered.client_order_id, ordered.chase_count);
+    for cand in &cands {
+        if let Some(&oid) = cloid_to_oid.get(cand) {
+            if resting_exchange_oids.contains(&oid) && seen.insert(oid) {
+                oids.push(oid);
+            }
+        }
+    }
+    oids
 }
 
 pub(crate) fn resolve_working_entry_oid_with_resting(
@@ -385,21 +420,42 @@ pub(crate) fn build_orphan_cancel_plan(
                 }
             }
         }
+        let protect_all_oids = |tracked: &mut HashSet<u64>,
+                                all_resting: &[u64],
+                                fallback_oid: Option<u64>,
+                                require_resting: bool| {
+            tracked.extend(all_resting.iter().copied());
+            if let Some(oid) = fallback_oid {
+                if !require_resting || index.resting_exchange_oids.contains(&oid) {
+                    tracked.insert(oid);
+                }
+            }
+        };
         for o in local_ordered {
             let coin_upper = o.coin.to_ascii_uppercase();
-            let entry_oid = resolve_working_entry_oid_with_resting(
+            let all_resting_oids = resolve_all_working_entry_oids_with_resting(
                 o,
                 &index.resting_exchange_oids,
                 &index.cloid_to_oid,
             );
+            let entry_oid = all_resting_oids.first().copied().or_else(|| {
+                resolve_working_entry_oid_with_resting(
+                    o,
+                    &index.resting_exchange_oids,
+                    &index.cloid_to_oid,
+                )
+            });
             let age_ms = snapshot_ts_ms.saturating_sub(o.created_at_ms);
 
             // W1: Same-side WORKING scale-in (`INCREASE`) orders alongside an active OPEN parent
             // are ALWAYS protected while resting on Hyperliquid (and do not block OPEN parent sync).
             if held_same_side.contains(&(coin_upper.clone(), o.side.to_ascii_uppercase())) {
-                if let Some(oid) = entry_oid {
-                    tracked_protected_oids.insert(oid);
-                }
+                protect_all_oids(
+                    &mut tracked_protected_oids,
+                    &all_resting_oids,
+                    entry_oid,
+                    false,
+                );
                 continue;
             }
 
@@ -420,14 +476,20 @@ pub(crate) fn build_orphan_cancel_plan(
             );
             match disposition {
                 WorkingOrderReconcileDisposition::ProtectPending => {
-                    if let Some(oid) = entry_oid {
-                        tracked_protected_oids.insert(oid);
-                    }
+                    protect_all_oids(
+                        &mut tracked_protected_oids,
+                        &all_resting_oids,
+                        entry_oid,
+                        false,
+                    );
                 }
                 WorkingOrderReconcileDisposition::ProtectActivePartial => {
-                    if let Some(oid) = entry_oid {
-                        tracked_protected_oids.insert(oid);
-                    }
+                    protect_all_oids(
+                        &mut tracked_protected_oids,
+                        &all_resting_oids,
+                        entry_oid,
+                        false,
+                    );
                     active_chasing_partial_coins.insert(coin_upper);
                 }
                 WorkingOrderReconcileDisposition::AdoptOrExpire => {
@@ -435,11 +497,12 @@ pub(crate) fn build_orphan_cancel_plan(
                     if exch_szi.is_none_or(|s| s.abs() <= 1e-9)
                         && age_ms < MAX_MAKER_ONLY_REST_PROTECT_MS
                     {
-                        if let Some(oid) = entry_oid {
-                            if index.resting_exchange_oids.contains(&oid) {
-                                tracked_protected_oids.insert(oid);
-                            }
-                        }
+                        protect_all_oids(
+                            &mut tracked_protected_oids,
+                            &all_resting_oids,
+                            entry_oid,
+                            true,
+                        );
                     }
                 }
             }
@@ -900,5 +963,161 @@ mod tests {
             !plan.active_chasing_partial_coins.contains("DOGE"),
             "Same-side scale-in WORKING order must not block OPEN parent sync"
         );
+    }
+
+    #[test]
+    fn test_scale_order_cloid_candidates_and_multi_rung_orphan_protection() {
+        let base_coid = "v2-scale-sol-long-123";
+        let cands = candidate_hl_cloids_for_coid(base_coid, 0);
+        for i in 0..HL_SCALE_ORDER_MAX_LEVELS {
+            let expected = derive_hl_cloid_hex(&format!("{base_coid}-{i}"));
+            assert!(
+                cands.contains(&expected),
+                "missing scale rung -{i} cloid in candidates"
+            );
+        }
+
+        let sol_asset = aegis_core::ExchangeAsset {
+            id: 3,
+            symbol: "SOL-USDC".to_string(),
+            coin: "SOL".to_string(),
+            asset_index: 3,
+            sz_decimals: 2,
+            tick_size: 0.01,
+            lot_step_size: 0.01,
+            max_leverage: 20.0,
+            mark_price: 150.0,
+            mid_price: 150.0,
+            oracle_price: 150.0,
+            funding_rate_hourly: 0.0001,
+            day_volume_usdc: 50_000_000.0,
+            open_interest_usdc: 20_000_000.0,
+            prev_day_price: 148.0,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: true,
+            created_at_ms: 1_795_190_000_000,
+            updated_at_ms: 1_795_200_000_000,
+        };
+        let created_ts = 1_795_200_000_000i64;
+        let ordered_scale = OrderedAssetView {
+            position_id: 9001,
+            asset_id: 3,
+            symbol: "SOL-USDC".to_string(),
+            coin: "SOL".to_string(),
+            client_order_id: base_coid.to_string(),
+            side: "LONG".to_string(),
+            fsm_state: "WORKING_ALO".to_string(),
+            limit_price: 149.90,
+            mid_price: 150.0,
+            mark_price: 150.0,
+            distance_from_mid_bps: 6.67,
+            requested_quantity: 4.0,
+            filled_quantity: 0.0,
+            reserved_margin_usdc: 300.0,
+            s1_weight_contrib: 0.05,
+            s2_weight_contrib: 0.10,
+            s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
+            protective_stop_px: 142.0,
+            take_profit_px: 165.0,
+            chase_count: 0,
+            exchange_order_id: Some("hl-81000".to_string()),
+            created_at_ms: created_ts,
+            updated_at_ms: created_ts,
+        };
+        let assets_by_id: HashMap<i64, aegis_core::ExchangeAsset> =
+            [(3i64, sol_asset.clone())].into_iter().collect();
+        let assets_by_sym: HashMap<String, aegis_core::ExchangeAsset> = [
+            ("SOL-USDC".to_string(), sol_asset.clone()),
+            ("SOL".to_string(), sol_asset),
+        ]
+        .into_iter()
+        .collect();
+
+        let mk_rung_json = |i: usize, oid: u64, px: &str| {
+            json!({
+                "coin": "SOL",
+                "oid": oid,
+                "side": "B",
+                "limitPx": px,
+                "sz": "1.0",
+                "reduceOnly": false,
+                "isTrigger": false,
+                "orderType": "Limit",
+                "cloid": derive_hl_cloid_hex(&format!("{base_coid}-{i}")),
+                "timestamp": created_ts as u64
+            })
+        };
+
+        // Case 1: All 4 rungs resting, unfilled (within MakerOnly rest window past ENTRY_PARTIAL_GRACE_MS)
+        let snap_all_4 = OpenOrdersSnapshot {
+            orders: vec![
+                mk_rung_json(0, 81_000, "149.97"),
+                mk_rung_json(1, 81_001, "149.92"),
+                mk_rung_json(2, 81_002, "149.87"),
+                mk_rung_json(3, 81_003, "149.82"),
+            ],
+            metadata_complete: true,
+        };
+        let index_all_4 = index_open_orders(&snap_all_4.orders);
+        assert_eq!(
+            resolve_all_working_entry_oids_with_resting(
+                &ordered_scale,
+                &index_all_4.resting_exchange_oids,
+                &index_all_4.cloid_to_oid,
+            ),
+            vec![81_000, 81_001, 81_002, 81_003]
+        );
+        let plan_unfilled = build_orphan_cancel_plan(
+            &snap_all_4,
+            &index_all_4,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            std::slice::from_ref(&ordered_scale),
+            &assets_by_id,
+            &assets_by_sym,
+            created_ts + ENTRY_PARTIAL_GRACE_MS + 10_000,
+            false,
+        );
+        assert_eq!(plan_unfilled.orphan_count, 0);
+        assert!(plan_unfilled.batch_cancels.is_empty());
+
+        // Case 2: Rung 0 (hl-81000) already filled (szi=1.0), rungs 1-3 remain resting -> all 3 protected!
+        let snap_rungs_1_3 = OpenOrdersSnapshot {
+            orders: vec![
+                mk_rung_json(1, 81_001, "149.92"),
+                mk_rung_json(2, 81_002, "149.87"),
+                mk_rung_json(3, 81_003, "149.82"),
+            ],
+            metadata_complete: true,
+        };
+        let index_1_3 = index_open_orders(&snap_rungs_1_3.orders);
+        assert_eq!(
+            resolve_all_working_entry_oids_with_resting(
+                &ordered_scale,
+                &index_1_3.resting_exchange_oids,
+                &index_1_3.cloid_to_oid,
+            ),
+            vec![81_001, 81_002, 81_003]
+        );
+        let open_coins: HashSet<String> = ["SOL".to_string()].into_iter().collect();
+        let open_szi: HashMap<String, f64> = [("SOL".to_string(), 1.0)].into_iter().collect();
+        let plan_partial = build_orphan_cancel_plan(
+            &snap_rungs_1_3,
+            &index_1_3,
+            &open_coins,
+            &open_szi,
+            &[],
+            std::slice::from_ref(&ordered_scale),
+            &assets_by_id,
+            &assets_by_sym,
+            created_ts + 10_000,
+            false,
+        );
+        assert_eq!(plan_partial.orphan_count, 0);
+        assert!(plan_partial.batch_cancels.is_empty());
+        assert!(plan_partial.active_chasing_partial_coins.contains("SOL"));
     }
 }

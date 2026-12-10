@@ -791,7 +791,7 @@ impl RiskEngine {
     ) -> OpenCommitmentSummary {
         let committed_notional_usdc = compute_committed_notional_usdc(fill_price, filled_quantity);
         let fee_bps = if is_maker {
-            self.limits.maker_fee_bps
+            self.limits.effective_maker_fee_bps()
         } else {
             self.limits.taker_fee_bps
         };
@@ -1061,7 +1061,7 @@ impl RiskEngine {
         {
             self.limits.max_portfolio_heat_pct
         } else {
-            0.12
+            0.08
         };
         if heat_pct > max_heat + 1e-9 {
             return Err(AegisError::Validation(format!(
@@ -1106,8 +1106,8 @@ mod tests {
     #[test]
     fn test_order_to_open_capital_reservation_and_commitment() {
         let risk = RiskEngine::default();
-        assert_eq!(risk.limits.risk_tier, RiskTier::Extreme);
-        assert!((risk.limits.target_leverage_multiplier - 1.85).abs() < 1e-9);
+        assert_eq!(risk.limits.risk_tier, RiskTier::Standard);
+        assert!((risk.limits.target_leverage_multiplier - 1.00).abs() < 1e-9);
 
         let sol = sample_sol_asset();
         let initial_ledger = risk.evaluate_ledger(10_000.0, &[]);
@@ -1443,10 +1443,10 @@ mod tests {
 
     #[test]
     fn test_risk_parity_sizing_interacts_with_weight_and_gross_caps() {
-        // 1. Default Extreme tier: 25% single-asset cap, 1.0% per-trade risk budget
-        let extreme = RiskEngine::default();
-        assert!((extreme.limits.max_single_asset_weight - 0.25).abs() < 1e-9);
-        assert!((extreme.limits.risk_per_trade_equity_pct - 0.01).abs() < 1e-9);
+        // 1. Default Standard tier: 15% single-asset cap, 0.6% per-trade risk budget
+        let standard = RiskEngine::default();
+        assert!((standard.limits.max_single_asset_weight - 0.15).abs() < 1e-9);
+        assert!((standard.limits.risk_per_trade_equity_pct - 0.006).abs() < 1e-9);
 
         let mut asset = sample_sol_asset();
         asset.mark_price = 100.0;
@@ -1454,6 +1454,43 @@ mod tests {
         asset.oracle_price = 100.0;
         asset.tick_size = 0.01;
         asset.lot_step_size = 0.01;
+        let standard_ledger = standard.evaluate_ledger(1_000.0, &[]);
+
+        // On 4% stop (atr = None): risk-parity = $6 / 0.04 = $150, equal to the 15% weight cap
+        let std_med = standard.size_working_order_from_weights(
+            &asset,
+            0.15,
+            0.0,
+            0.15,
+            0.0,
+            0.0,
+            &standard_ledger,
+            None,
+        );
+        assert!(std_med.approved);
+        assert!((std_med.risk_budget_usdc - 6.0).abs() < 1e-6);
+        assert!((std_med.target_notional_usdc - 150.0).abs() < 1.5);
+
+        // On 10% stop (atr = 10.0 / 2.2): risk-parity = $6 / 0.10 = $60 (< $150 weight cap)
+        let std_wide = standard.size_working_order_from_weights(
+            &asset,
+            0.15,
+            0.0,
+            0.15,
+            0.0,
+            0.0,
+            &standard_ledger,
+            Some(10.0 / 2.2),
+        );
+        assert!(std_wide.approved);
+        assert!((std_wide.target_notional_usdc - 60.0).abs() < 1.5);
+
+        // Explicit Extreme tier: 25% single-asset cap, 1.0% per-trade risk budget
+        let mut ext_cfg = ConfigMap::new();
+        ext_cfg.insert("risk_tier", "extreme");
+        let extreme = RiskEngine::from_config_map(&ext_cfg);
+        assert!((extreme.limits.max_single_asset_weight - 0.25).abs() < 1e-9);
+        assert!((extreme.limits.risk_per_trade_equity_pct - 0.01).abs() < 1e-9);
         let extreme_ledger = extreme.evaluate_ledger(1_000.0, &[]);
 
         // On 4% stop (atr = None): risk-parity = $10 / 0.04 = $250, equal to the 25% weight cap
@@ -1546,13 +1583,13 @@ mod tests {
     #[test]
     fn test_correlation_aware_heat_diversifies_independent_bets() {
         let risk = RiskEngine::from_config_map(&aegis_core::ConfigMap::new());
-        // Six 200 USDC stop risks: sum-of-stops heat is 12.0%, while the correlation-aware
-        // measure at rho=0.60 is about 9.8%, so a diversified book passes the 12% cap.
-        let risks = vec![200.0; 6];
+        // Six 150 USDC stop risks: sum-of-stops heat is 9.0%, while the correlation-aware
+        // measure at rho=0.60 is about 7.35%, so a diversified book passes the 8% cap.
+        let risks = vec![150.0; 6];
         risk.check_portfolio_heat_and_gross_at_fill_with_risks(10_000.0, 20_000.0, &risks)
             .expect("diversified six-position book should pass the correlation-aware heat cap");
-        // A single 1,300 USDC risk is 13% of equity and must fail.
-        let single = vec![1_300.0];
+        // A single 900 USDC risk is 9% of equity and must fail.
+        let single = vec![900.0];
         assert!(risk
             .check_portfolio_heat_and_gross_at_fill_with_risks(10_000.0, 20_000.0, &single)
             .is_err());
@@ -1561,8 +1598,40 @@ mod tests {
     #[test]
     fn test_eff_min_delta_tier_scaling_and_portfolio_heat_gross_check() {
         let asset = sample_sol_asset();
-        // 1. Extreme tier (1.85x): eff_min_delta = 0.025 * 1.85 = 0.04625 -> delta 0.04 rejected, 0.05 approved
-        let ext = RiskEngine::default();
+        // 1. Default Standard tier (1.00x): eff_min_delta = 0.025 * 1.00 = 0.025 -> delta 0.02 rejected, 0.03 approved
+        let std_risk = RiskEngine::default();
+        let std_ledger = std_risk.evaluate_ledger(10_000.0, &[]);
+        let too_small_std = std_risk.size_working_order_from_weights(
+            &asset,
+            0.02,
+            0.0,
+            0.02,
+            0.0,
+            0.0,
+            &std_ledger,
+            None,
+        );
+        assert!(!too_small_std.approved);
+        assert!(too_small_std
+            .rejection_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("DELTA_BELOW_THRESHOLD")));
+        let big_enough_std = std_risk.size_working_order_from_weights(
+            &asset,
+            0.03,
+            0.0,
+            0.03,
+            0.0,
+            0.0,
+            &std_ledger,
+            None,
+        );
+        assert!(big_enough_std.approved);
+
+        // Extreme tier (1.85x): eff_min_delta = 0.025 * 1.85 = 0.04625 -> delta 0.04 rejected, 0.05 approved
+        let mut ext_cfg = ConfigMap::new();
+        ext_cfg.insert("risk_tier", "extreme");
+        let ext = RiskEngine::from_config_map(&ext_cfg);
         let ext_ledger = ext.evaluate_ledger(10_000.0, &[]);
         let too_small_ext = ext.size_working_order_from_weights(
             &asset,
@@ -1625,23 +1694,23 @@ mod tests {
         );
         assert!(tiny_ok.approved);
 
-        // 2. check_portfolio_heat_and_gross_at_fill: boundary passes, breach fails
-        assert!(ext
-            .check_portfolio_heat_and_gross_at_fill(10_000.0, 25_000.0, 1_200.0)
+        // 2. check_portfolio_heat_and_gross_at_fill: boundary passes (8%), breach fails (> 8%)
+        assert!(std_risk
+            .check_portfolio_heat_and_gross_at_fill(10_000.0, 25_000.0, 800.0)
             .is_ok());
-        assert!(ext
-            .check_portfolio_heat_and_gross_at_fill(10_000.0, 25_001.0, 1_000.0)
+        assert!(std_risk
+            .check_portfolio_heat_and_gross_at_fill(10_000.0, 25_001.0, 700.0)
             .is_err());
-        assert!(ext
-            .check_portfolio_heat_and_gross_at_fill(10_000.0, 20_000.0, 1_201.0)
+        assert!(std_risk
+            .check_portfolio_heat_and_gross_at_fill(10_000.0, 20_000.0, 801.0)
             .is_err());
-        assert!(ext
+        assert!(std_risk
             .check_portfolio_heat_and_gross_at_fill(0.0, 0.0, 0.0)
             .is_err());
-        assert!(ext
+        assert!(std_risk
             .check_portfolio_heat_and_gross_at_fill(10_000.0, f64::NAN, 100.0)
             .is_err());
-        assert!(ext
+        assert!(std_risk
             .check_portfolio_heat_and_gross_at_fill(10_000.0, 100.0, -1.0)
             .is_err());
     }
@@ -2283,5 +2352,58 @@ mod tests {
             0.15,
         );
         assert_eq!(cfg_tier, DrawdownTier::Normal);
+    }
+
+    #[test]
+    fn test_confirm_order_fill_to_open_credits_negative_maker_rebate_cash() {
+        let mut cfg = ConfigMap::new();
+        cfg.insert("fee_tier", "platinum");
+        cfg.insert("backtest_maker_volume_share_pct", "3.0");
+        let risk = RiskEngine::from_config_map(&cfg);
+        assert!((risk.limits.effective_maker_fee_bps() - (-0.3)).abs() < 1e-12);
+
+        let ledger = CapitalLedgerState {
+            total_equity_usdc: 10_000.0,
+            available_cash_usdc: 5_000.0,
+            reserved_order_cash_usdc: 5_000.0,
+            committed_notional_usdc: 0.0,
+            ..CapitalLedgerState::default()
+        };
+
+        // Maker fill of $10,000 notional at -0.3 bps rebate -> fees_paid_usdc = -$0.30,
+        // releasing $5,000 reserved margin and committing $10,000 notional (at 1.00x leverage),
+        // leaving $5,000 + $5,000 - $10,000 - (-$0.30) = $0.30 available cash.
+        let maker_commit = risk.confirm_order_fill_to_open(
+            OrderSide::Long,
+            100.0,
+            100.0,
+            5_000.0,
+            true,
+            0.01,
+            Some(2.0),
+            &ledger,
+        );
+        assert!((maker_commit.fees_paid_usdc - (-0.3)).abs() < 1e-9);
+        assert!((maker_commit.available_cash_after_usdc - 0.3).abs() < 1e-9);
+
+        // Taker fill still charges Platinum taker fee (2.8 bps = $2.80 on $10,000)
+        let taker_ledger = CapitalLedgerState {
+            total_equity_usdc: 20_000.0,
+            available_cash_usdc: 15_000.0,
+            reserved_order_cash_usdc: 5_000.0,
+            ..CapitalLedgerState::default()
+        };
+        let taker_commit = risk.confirm_order_fill_to_open(
+            OrderSide::Long,
+            100.0,
+            100.0,
+            5_000.0,
+            false,
+            0.01,
+            Some(2.0),
+            &taker_ledger,
+        );
+        assert!((taker_commit.fees_paid_usdc - 2.8).abs() < 1e-9);
+        assert!((taker_commit.available_cash_after_usdc - 9_997.2).abs() < 1e-9);
     }
 }

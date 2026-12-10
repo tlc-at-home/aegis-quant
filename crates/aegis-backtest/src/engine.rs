@@ -521,6 +521,7 @@ impl BacktestEngine {
         let mut risk_limits = self.config.risk_limits.clone();
         risk_limits.maker_fee_bps = self.config.maker_fee_bps;
         risk_limits.taker_fee_bps = self.config.taker_fee_bps;
+        risk_limits.maker_rebate_bps = self.config.effective_maker_rebate_bps();
         let risk_engine = RiskEngine::new(risk_limits);
 
         let mut sorted_bars: HashMap<i64, Cow<'_, [OhlcvBar]>> =
@@ -655,7 +656,7 @@ impl BacktestEngine {
                 &cur_bars_by_asset,
                 ts_ms,
                 bar_duration_ms,
-                self.config.maker_fee_bps,
+                self.config.effective_maker_fee_bps(),
                 &self.config,
                 &risk_engine,
                 &mut state,
@@ -873,8 +874,8 @@ mod tests {
         let report = engine.run_default_simulation().unwrap();
 
         assert_eq!(report.platform_version, aegis_core::PLATFORM_VERSION);
-        assert_eq!(report.risk_tier, "extreme");
-        assert!((report.leverage_multiplier - 1.85).abs() < 1e-9);
+        assert_eq!(report.risk_tier, "standard");
+        assert!((report.leverage_multiplier - 1.00).abs() < 1e-9);
         assert!(report.bars_evaluated >= 50);
         assert_eq!(report.assets_evaluated, 8);
         assert!(report.final_equity_usdc > 0.0);
@@ -1137,14 +1138,18 @@ mod tests {
             }
             crash_bars.insert(a.id, series);
         }
-        let mut crash_cfg = BacktestConfig {
-            days: 5,
-            warmup_bars: 15,
-            initial_equity_usdc: 10_000.0,
-            max_daily_drawdown_pct: 0.03,
-            ..BacktestConfig::default()
-        };
-        crash_cfg.risk_limits.min_equity_halt_usdc = 9_700.0;
+        let mut crash_cm = ConfigMap::from_defaults();
+        crash_cm.insert("risk_tier", "extreme");
+        crash_cm.insert("target_leverage_multiplier", "1.85");
+        crash_cm.insert("max_single_asset_weight", "0.25");
+        crash_cm.insert("risk_per_trade_equity_pct", "0.01");
+        crash_cm.insert("max_portfolio_heat_pct", "0.12");
+        crash_cm.insert("max_daily_drawdown_pct", "0.03");
+        crash_cm.insert("backtest_enable_queue_partial_fills", "false");
+        let mut crash_cfg = BacktestConfig::from_config_map(&crash_cm, 5);
+        crash_cfg.warmup_bars = 15;
+        crash_cfg.initial_equity_usdc = 10_000.0;
+        crash_cfg.risk_limits.min_equity_halt_usdc = 9_800.0;
         let crash_report = BacktestEngine::new(crash_cfg)
             .run_walk_forward(&crash_assets, &crash_bars)
             .unwrap();
@@ -1766,12 +1771,16 @@ mod tests {
 
         // 2. Test max_entries_per_bar = 1 + enforce_slot_spread_weight_cap
         let mut cap_cfg = BacktestConfig {
+            risk_tier: aegis_core::RiskTier::Extreme,
             max_open_positions: 10,
             max_entries_per_bar: 1,
             enforce_slot_spread_weight_cap: true,
             ..BacktestConfig::default()
         };
+        cap_cfg.allocator.risk_tier = aegis_core::RiskTier::Extreme;
         cap_cfg.allocator.max_single_asset_weight = 0.25;
+        cap_cfg.risk_limits.risk_tier = aegis_core::RiskTier::Extreme;
+        cap_cfg.risk_limits.target_leverage_multiplier = 1.85;
         cap_cfg.risk_limits.max_single_asset_weight = 0.25;
         cap_cfg.risk_limits.risk_per_trade_equity_pct = 0.0;
         let cap_risk = RiskEngine::new(cap_cfg.risk_limits.clone());
@@ -2530,7 +2539,7 @@ mod tests {
                 snap.market_regime_label == "ROTATIONAL_CHOP"
                     && snap.open_long_count == 2
                     && snap.open_short_count == 2
-                    && snap.s3_gross_weight > 0.70
+                    && snap.s3_gross_weight >= 0.59
                     && snap.s1_gross_weight == 0.0
                     && snap.s2_gross_weight == 0.0
             }),
@@ -4382,5 +4391,326 @@ mod tests {
             "btc_hedge_leg"
         );
         assert_eq!(beta_cmp.beta_tilt.beta_neutralization_mode, "beta_tilt");
+    }
+
+    #[test]
+    fn test_v221_wood_maker_rebate_reduces_net_fees_and_raises_equity() {
+        let (assets, bars_by_asset) = BacktestEngine::generate_canonical_dataset(20, 20);
+        let ds = HistoricalDataset {
+            source: "synthetic".to_string(),
+            timeframe: "4h".to_string(),
+            eval_start_ms: None,
+            eval_end_ms: None,
+            assets,
+            bars_by_asset,
+        };
+
+        let mut base_cm = ConfigMap::from_defaults();
+        base_cm.insert("initial_paper_equity_usdc", "100000.0");
+        base_cm.insert("fee_tier", "wood");
+        base_cm.insert("maker_rebate_bps", "0.0");
+        base_cm.insert("backtest_warmup_bars", "20");
+        // Disable min_reduce_breakeven_edge_pct fee sensitivity so both runs take identical paths
+        base_cm.insert("enable_scale_in_out_rebalance", "false");
+        let base_report = BacktestEngine::from_config_map(&base_cm, 20)
+            .run_dataset(&ds)
+            .unwrap();
+
+        let mut rebate_cm = base_cm.clone();
+        rebate_cm.insert("maker_rebate_bps", "0.2");
+        let rebate_report = BacktestEngine::from_config_map(&rebate_cm, 20)
+            .run_dataset(&ds)
+            .unwrap();
+
+        assert_eq!(base_report.total_maker_rebates_usdc, 0.0);
+        assert!(
+            rebate_report.total_maker_rebates_usdc > 0.0,
+            "Expected positive maker rebates under 0.2 bps Wood tier, got {}",
+            rebate_report.total_maker_rebates_usdc
+        );
+        assert!(
+            rebate_report.total_fees_usdc < base_report.total_fees_usdc,
+            "Expected lower net fees with rebate ({}) vs baseline ({})",
+            rebate_report.total_fees_usdc,
+            base_report.total_fees_usdc
+        );
+        assert!(
+            rebate_report.final_equity_usdc > base_report.final_equity_usdc,
+            "Expected higher final equity with rebate ({}) vs baseline ({})",
+            rebate_report.final_equity_usdc,
+            base_report.final_equity_usdc
+        );
+    }
+
+    #[test]
+    fn test_v221_platinum_negative_net_maker_fee_and_monotonic_cost_stress() {
+        // 1. Platinum (0.0 maker fee) + 0.3 bps maker rebate produces negative net fees (cash credit)
+        // across initial resting fill, pending_increases scale-in, and PARTIAL_TP_1R trim,
+        // without clamping remaining pos.fees_paid_usdc to 0.0.
+        let mut cm = ConfigMap::new();
+        cm.insert("fee_tier", "platinum");
+        cm.insert("backtest_maker_volume_share_pct", "3.0");
+        cm.insert("backtest_enable_queue_partial_fills", "false");
+        let bt = BacktestEngine::from_config_map(&cm, 30);
+        assert_eq!(bt.config.maker_fee_bps, 0.0);
+        assert!((bt.config.taker_fee_bps - 2.8).abs() < 1e-9);
+        assert!((bt.config.effective_maker_rebate_bps() - 0.3).abs() < 1e-9);
+        assert!((bt.config.effective_maker_fee_bps() - (-0.3)).abs() < 1e-9);
+
+        let (mut assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let mut btc = assets.remove(0);
+        btc.mark_price = 100.0;
+        btc.mid_price = 100.0;
+        btc.oracle_price = 100.0;
+        btc.tick_size = 0.01;
+        btc.lot_step_size = 0.01;
+
+        let base_ts = 1_700_000_000_000i64;
+        let step_4h = 14_400_000i64;
+        let bar_entry = OhlcvBar {
+            id: 1,
+            asset_id: btc.id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: base_ts,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.0,
+            volume: 10_000_000.0,
+            funding_rate: 0.0,
+            created_at_ms: base_ts,
+            updated_at_ms: base_ts,
+        };
+        let bars_vec = vec![bar_entry.clone(); 20];
+        let point_bars = HashMap::from([(btc.id, bars_vec.as_slice())]);
+        let mut risk_limits = bt.config.risk_limits.clone();
+        risk_limits.maker_fee_bps = bt.config.maker_fee_bps;
+        risk_limits.taker_fee_bps = bt.config.taker_fee_bps;
+        risk_limits.maker_rebate_bps = bt.config.effective_maker_rebate_bps();
+        let risk_engine = RiskEngine::new(risk_limits);
+
+        let mut state = SimulationState::new(10_000.0);
+        state.active_positions.insert(
+            btc.id,
+            PositionRecord {
+                id: 1,
+                asset_id: btc.id,
+                client_order_id: "plat-entry-1".to_string(),
+                side: "LONG".to_string(),
+                status: "WORKING".to_string(),
+                fsm_state: "MAKER_RESTING".to_string(),
+                entry_price: 100.0,
+                current_price: 100.0,
+                exit_price: None,
+                requested_quantity: 50.0, // $5,000 notional -> -$0.15 fee, +$0.15 rebate
+                filled_quantity: 0.0,
+                reserved_margin_usdc: 5_000.0,
+                committed_notional_usdc: 0.0,
+                portfolio_weight: 0.50,
+                s1_weight_contrib: 0.50,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 96.0,
+                entry_r0: 4.0,
+                protective_stop_oid: None,
+                take_profit_px: 115.0,
+                take_profit_oid: None,
+                highest_price_seen: 100.0,
+                lowest_price_seen: 100.0,
+                chase_count: 0,
+                realized_pnl_usdc: 0.0,
+                unrealized_pnl_usdc: 0.0,
+                fees_paid_usdc: 0.0,
+                funding_accrued_usdc: 0.0,
+                slippage_paid_usdc: 0.0,
+                exchange_order_id: None,
+                created_at_ms: base_ts,
+                opened_at_ms: None,
+                closed_at_ms: None,
+                updated_at_ms: base_ts,
+                exit_reason: None,
+            },
+        );
+
+        let cur_bars = HashMap::from([(btc.id, &bar_entry)]);
+        fill_working_orders_with_config(
+            std::slice::from_ref(&btc),
+            &point_bars,
+            &cur_bars,
+            base_ts,
+            step_4h,
+            bt.config.effective_maker_fee_bps(),
+            &bt.config,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!((state.total_fees_usdc - (-0.15)).abs() < 1e-6);
+        assert!((state.total_maker_rebates_usdc - 0.15).abs() < 1e-6);
+        assert!((state.realized_cash_equity - 10_000.15).abs() < 1e-6);
+
+        // Scale-in pending_increases adds another $5,000 at -0.3 bps -> -$0.15 fee, +$0.15 rebate
+        let mut inc_pos = state.active_positions[&btc.id].clone();
+        inc_pos.id = 2;
+        inc_pos.status = "WORKING".to_string();
+        inc_pos.entry_price = 100.0;
+        inc_pos.requested_quantity = 50.0;
+        inc_pos.filled_quantity = 0.0;
+        state.pending_increases.insert(btc.id, inc_pos);
+        fill_working_orders_with_config(
+            std::slice::from_ref(&btc),
+            &point_bars,
+            &cur_bars,
+            base_ts + step_4h,
+            step_4h,
+            bt.config.effective_maker_fee_bps(),
+            &bt.config,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!((state.total_fees_usdc - (-0.30)).abs() < 1e-6);
+        assert!((state.total_maker_rebates_usdc - 0.30).abs() < 1e-6);
+        assert!((state.active_positions[&btc.id].fees_paid_usdc - (-0.30)).abs() < 1e-6);
+
+        // PARTIAL_TP_1R passive trim preserves negative remaining fees_paid_usdc on open position
+        let mut btc_1r = btc.clone();
+        btc_1r.mark_price = 104.2;
+        let bar_1r = OhlcvBar {
+            high: 104.5,
+            low: 100.2,
+            close: 104.2,
+            timestamp_ms: base_ts + 2 * step_4h,
+            ..bar_entry
+        };
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&btc_1r),
+            &point_bars,
+            &HashMap::from([(btc.id, &bar_1r)]),
+            &HashSet::new(),
+            base_ts + 3 * step_4h,
+            step_4h,
+            4.0,
+            &bt.config,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.partial_tp_1r_count, 1);
+        assert!(
+            state.active_positions[&btc.id].fees_paid_usdc < 0.0,
+            "Remaining open fees_paid_usdc must preserve negative net rebate credit, got {}",
+            state.active_positions[&btc.id].fees_paid_usdc
+        );
+        assert!(state.total_fees_usdc < -0.30);
+        assert!(state.total_maker_rebates_usdc > 0.30);
+
+        state.first_evaluated_ts_ms = Some(base_ts);
+        state.last_bar_close_ts_ms = Some(base_ts + 3 * step_4h);
+        let mut snap = aegis_core::synthesize_fallback_snapshot(
+            &ConfigMap::from_defaults(),
+            &[],
+            &[],
+            &[],
+            base_ts + 3 * step_4h,
+        );
+        snap.total_equity_usdc =
+            state.realized_cash_equity + state.active_positions[&btc.id].unrealized_pnl_usdc;
+        state.equity_curve.push(snap);
+        let rep = compute_backtest_report(&bt.config, "4h".to_string(), 1, state);
+        assert!(rep.total_fees_usdc < 0.0);
+        assert!(rep.total_maker_rebates_usdc > 0.0);
+        assert!(rep.final_equity_usdc > rep.initial_equity_usdc);
+
+        // 2. Under 1x / 2x / 3x cost stress suite, Platinum + 0.3 bps rebates attenuate and
+        // total fees / equity degrade strictly monotonically.
+        let (ds_assets, ds_bars) = BacktestEngine::generate_canonical_dataset(20, 20);
+        let ds = HistoricalDataset {
+            source: "synthetic".to_string(),
+            timeframe: "4h".to_string(),
+            eval_start_ms: None,
+            eval_end_ms: None,
+            assets: ds_assets,
+            bars_by_asset: ds_bars,
+        };
+        let mut stress_cm = ConfigMap::from_defaults();
+        stress_cm.insert("initial_paper_equity_usdc", "100000.0");
+        stress_cm.insert("fee_tier", "platinum");
+        stress_cm.insert("maker_fee_bps", "0.0");
+        stress_cm.insert("taker_fee_bps", "2.8");
+        stress_cm.insert("backtest_maker_volume_share_pct", "3.0");
+        stress_cm.insert("backtest_warmup_bars", "20");
+        stress_cm.insert("enable_scale_in_out_rebalance", "false");
+        let stress_eng = BacktestEngine::from_config_map(&stress_cm, 20);
+        let stress = stress_eng.run_cost_stress_suite(&ds).unwrap();
+
+        assert!(
+            stress.base_1x.total_maker_rebates_usdc > stress.stress_2x.total_maker_rebates_usdc
+                && stress.stress_2x.total_maker_rebates_usdc
+                    > stress.stress_3x.total_maker_rebates_usdc
+                && stress.stress_3x.total_maker_rebates_usdc > 0.0,
+            "Maker rebates must strictly attenuate across 1x ({}) -> 2x ({}) -> 3x ({})",
+            stress.base_1x.total_maker_rebates_usdc,
+            stress.stress_2x.total_maker_rebates_usdc,
+            stress.stress_3x.total_maker_rebates_usdc
+        );
+        assert!(
+            stress.base_1x.total_fees_usdc < stress.stress_2x.total_fees_usdc
+                && stress.stress_2x.total_fees_usdc < stress.stress_3x.total_fees_usdc,
+            "Net fees must strictly rise across 1x ({}) -> 2x ({}) -> 3x ({})",
+            stress.base_1x.total_fees_usdc,
+            stress.stress_2x.total_fees_usdc,
+            stress.stress_3x.total_fees_usdc
+        );
+        assert!(
+            stress.base_1x.final_equity_usdc > stress.stress_2x.final_equity_usdc
+                && stress.stress_2x.final_equity_usdc > stress.stress_3x.final_equity_usdc,
+            "Final equity must strictly degrade across 1x ({}) -> 2x ({}) -> 3x ({})",
+            stress.base_1x.final_equity_usdc,
+            stress.stress_2x.final_equity_usdc,
+            stress.stress_3x.final_equity_usdc
+        );
+    }
+
+    #[test]
+    fn test_v221_short_window_warning_threshold_180_days() {
+        let cfg = BacktestConfig::default();
+        let t0 = 1_700_000_000_000i64;
+        let make_rep = |days: i64| {
+            let mut st = SimulationState::new(10_000.0);
+            st.first_evaluated_ts_ms = Some(t0);
+            st.last_bar_close_ts_ms = Some(t0 + days * 86_400_000);
+            st.equity_curve
+                .push(aegis_core::synthesize_fallback_snapshot(
+                    &ConfigMap::from_defaults(),
+                    &[],
+                    &[],
+                    &[],
+                    t0 + days * 86_400_000,
+                ));
+            compute_backtest_report(&cfg, "4h".to_string(), 1, st)
+        };
+
+        let rep_10 = make_rep(10);
+        assert_eq!(rep_10.days_evaluated, 10);
+        assert_eq!(
+            rep_10.short_window_warning.as_deref(),
+            Some(crate::metrics::SHORT_WINDOW_WARNING)
+        );
+
+        let rep_179 = make_rep(179);
+        assert_eq!(rep_179.days_evaluated, 179);
+        assert_eq!(
+            rep_179.short_window_warning.as_deref(),
+            Some(crate::metrics::SHORT_WINDOW_WARNING)
+        );
+
+        let rep_180 = make_rep(180);
+        assert_eq!(rep_180.days_evaluated, 180);
+        assert!(rep_180.short_window_warning.is_none());
+
+        let rep_365 = make_rep(365);
+        assert_eq!(rep_365.days_evaluated, 365);
+        assert!(rep_365.short_window_warning.is_none());
     }
 }

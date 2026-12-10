@@ -12,6 +12,10 @@ use std::collections::BTreeMap;
 pub const SURVIVORSHIP_BIAS_WARNING: &str =
     "Universe reflects current live contracts without delisted history; long-horizon returns may be biased upward.";
 
+/// Short evaluation-window notice attached when simulated span is under 180 days (`v2.2.1`).
+pub const SHORT_WINDOW_WARNING: &str =
+    "Evaluation window is shorter than 180 days; run >= 365-730 days with walk-forward folds and cost stress before drawing strategy conclusions.";
+
 /// Abramowitz & Stegun 7.1.26 rational approximation to `erf(x)` (max error < 1.5e-7).
 fn erf_approx(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
@@ -425,6 +429,7 @@ pub fn compute_backtest_report(
         attr.gross_pnl_usdc = round_dp(attr.gross_pnl_usdc, 2);
         attr.fees_usdc = round_dp(attr.fees_usdc, 2);
         attr.funding_usdc = round_dp(attr.funding_usdc, 2);
+        attr.maker_rebates_usdc = round_dp(attr.maker_rebates_usdc, 2);
     }
 
     BacktestReport {
@@ -457,6 +462,7 @@ pub fn compute_backtest_report(
         sleeve_breakdown,
         deflated_sharpe_ratio,
         survivorship_bias_warning: Some(SURVIVORSHIP_BIAS_WARNING.to_string()),
+        short_window_warning: (days_evaluated < 180).then(|| SHORT_WINDOW_WARNING.to_string()),
         partial_fill_count: state.partial_fill_count,
         avg_walk_cost_bps,
         beta_neutralization_mode: config
@@ -465,6 +471,7 @@ pub fn compute_backtest_report(
             .as_str()
             .to_string(),
         total_fees_usdc: round_dp(state.total_fees_usdc, 2),
+        total_maker_rebates_usdc: round_dp(state.total_maker_rebates_usdc, 2),
         total_funding_usdc: round_dp(state.total_funding_usdc, 2),
         bars_evaluated: state.equity_curve.len(),
         assets_evaluated,

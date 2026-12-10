@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Aegis Quant v2.0 — Automated Fedora Minimal Bootstrap (MariaDB 13.0 Rolling)
+# Aegis Quant v2.2 — Automated Fedora Minimal Bootstrap (MariaDB 13.0 Rolling)
 # Target Root: /home/fedora/aegis
 # =============================================================================
 set -euo pipefail
@@ -202,9 +202,9 @@ fi
 
 sudo mariadb aegis_quant < "${SQL_SCHEMA}"
 
-echo "[5/8] Building or updating Aegis Quant v2.0 Rust binary (${BIN_DIR}/aegis-quant)..."
+echo "[5/8] Building or updating Aegis Quant v2.2 Rust binary (${BIN_DIR}/aegis-quant)..."
 if [ ! -x "${BIN_DIR}/aegis-quant" ] || [ "${AEGIS_REBUILD:-0}" = "1" ]; then
-    cargo build --release --manifest-path "${AEGIS_ROOT}/Cargo.toml"
+    cargo build --release --locked --manifest-path "${AEGIS_ROOT}/Cargo.toml"
     cp "${AEGIS_ROOT}/target/release/aegis-quant" "${BIN_DIR}/aegis-quant"
 fi
 chmod 755 "${BIN_DIR}/aegis-quant"
@@ -243,7 +243,7 @@ sudo chmod 750 /usr/local/bin/aegis-mariadb-backup.sh
 
 sudo tee "${SYSTEMD_DIR}/aegis-mariadb-backup.service" >/dev/null <<'EOF'
 [Unit]
-Description=Daily compressed mariadb-dump backup for Aegis Quant v2.0
+Description=Daily compressed mariadb-dump backup for Aegis Quant v2.2
 After=mariadb.service
 
 [Service]
@@ -257,7 +257,7 @@ sudo chmod 644 "${SYSTEMD_DIR}/aegis-mariadb-backup.service"
 
 sudo tee "${SYSTEMD_DIR}/aegis-mariadb-backup.timer" >/dev/null <<'EOF'
 [Unit]
-Description=Daily timer for Aegis Quant v2.0 MariaDB logical backups
+Description=Daily timer for Aegis Quant v2.2 MariaDB logical backups
 
 [Timer]
 OnCalendar=daily
@@ -280,7 +280,7 @@ sudo systemctl enable --now aegis-mariadb-backup.timer
 sudo systemctl enable aegis-quant.service
 sudo systemctl restart aegis-quant.service
 
-echo "Waiting for Aegis Quant v2.0 WebUI server on http://127.0.0.1:8000/api/v1/health..."
+echo "Waiting for Aegis Quant v2.2 WebUI server on http://127.0.0.1:8000/api/v1/health..."
 HEALTHY=0
 for _ in $(seq 1 30); do
     if curl -fsS http://127.0.0.1:8000/api/v1/health >/dev/null 2>&1; then
@@ -291,7 +291,7 @@ for _ in $(seq 1 30); do
 done
 
 if [ "${HEALTHY}" -ne 1 ]; then
-    echo "ERROR: Aegis Quant v2.0 health endpoint failed to respond within 30s" >&2
+    echo "ERROR: Aegis Quant v2.2 health endpoint failed to respond within 30s" >&2
     sudo journalctl -u aegis-quant.service -n 40 --no-pager || true
     exit 1
 fi

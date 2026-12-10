@@ -13,8 +13,8 @@ use aegis_backtest::{
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
     default_v2_system_config_seeds, is_immutable_security_config_key, is_sensitive_config_key,
-    now_ms, resolve_project_root, AegisError, AlertQueueRecord, ConfigMap, Result, RiskTier,
-    PLATFORM_VERSION,
+    now_ms, resolve_project_root, AegisError, AlertQueueRecord, ConfigMap, HyperliquidFeeTier,
+    Result, RiskTier, PLATFORM_VERSION,
 };
 use aegis_db::{
     create_mariadb_backup, generate_fernet_key, master_key_file_for_db, validate_fernet_key,
@@ -205,7 +205,7 @@ enum Commands {
     /// Run Multi-Sleeve (S1 Carry-Mom, S2 Trend-Breakout, S3 Event-Reversion, S4 Carry) walk-forward backtest
     Backtest {
         /// Historical simulation window in days (1-1460)
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 730)]
         days: usize,
 
         /// Historical data source (`db` loads MariaDB; `mainnet` fetches Hyperliquid Mainnet public API; `synthetic` uses deterministic generator)
@@ -351,6 +351,18 @@ enum Commands {
         /// Number of independent strategy trials evaluated for Deflated Sharpe Ratio adjustment (`1..=10000`)
         #[arg(long, default_value_t = 1)]
         trials: usize,
+
+        /// Optional Hyperliquid perpetual fee tier override (`wood`, `bronze`, `silver`, `gold`, `platinum`, `diamond`)
+        #[arg(long)]
+        fee_tier: Option<String>,
+
+        /// Optional explicit maker rebate override in basis points (0.0-1.0)
+        #[arg(long)]
+        maker_rebate_bps: Option<f64>,
+
+        /// Optional 14-day maker volume share percentage for backtest rebate tier resolution (0.0-100.0)
+        #[arg(long)]
+        maker_volume_share_pct: Option<f64>,
     },
 
     /// Print live MariaDB 13.0 health, 7 SQL Views summary, risk tier, and portfolio snapshot status
@@ -948,6 +960,9 @@ struct BacktestRunOptions {
     beta_mode: Option<BacktestBetaMode>,
     compare_beta_modes: bool,
     trials: usize,
+    fee_tier: Option<String>,
+    maker_rebate_bps: Option<f64>,
+    maker_volume_share_pct: Option<f64>,
 }
 
 enum BacktestCommandOutcome {
@@ -1173,6 +1188,33 @@ fn apply_backtest_config_overrides(cfg: &mut ConfigMap, opts: &BacktestRunOption
         cfg.insert("enable_beta_neutralization", "true");
         cfg.insert("beta_neutralization_mode", mode.as_str());
     }
+    if let Some(ref tier_raw) = opts.fee_tier {
+        let tier = HyperliquidFeeTier::parse(tier_raw).ok_or_else(|| {
+            AegisError::Validation(format!(
+                "Invalid --fee-tier '{tier_raw}' (expected wood, bronze, silver, gold, platinum, or diamond)"
+            ))
+        })?;
+        let (maker_bps, taker_bps) = tier.perpetual_fee_rates_bps();
+        cfg.insert("fee_tier", tier.as_str());
+        cfg.insert("maker_fee_bps", format!("{maker_bps:.1}"));
+        cfg.insert("taker_fee_bps", format!("{taker_bps:.1}"));
+    }
+    if let Some(v) = opts.maker_rebate_bps {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --maker-rebate-bps '{v}': must be finite and within 0.0..=1.0"
+            )));
+        }
+        cfg.insert("maker_rebate_bps", format!("{v}"));
+    }
+    if let Some(v) = opts.maker_volume_share_pct {
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --maker-volume-share-pct '{v}': must be finite and within 0.0..=100.0"
+            )));
+        }
+        cfg.insert("backtest_maker_volume_share_pct", format!("{v}"));
+    }
     Ok(())
 }
 
@@ -1394,6 +1436,9 @@ fn run_backtest_blocking(
             beta_mode: None,
             compare_beta_modes: false,
             trials: 1,
+            fee_tier: None,
+            maker_rebate_bps: None,
+            maker_volume_share_pct: None,
         },
     )
 }
@@ -1929,6 +1974,9 @@ async fn main() -> anyhow::Result<()> {
         beta_mode,
         compare_beta_modes,
         trials,
+        fee_tier,
+        maker_rebate_bps,
+        maker_volume_share_pct,
     }) = cli.command.clone()
     {
         let anchor_clone = cli.db.clone();
@@ -1983,6 +2031,9 @@ async fn main() -> anyhow::Result<()> {
                         beta_mode,
                         compare_beta_modes,
                         trials,
+                        fee_tier,
+                        maker_rebate_bps,
+                        maker_volume_share_pct,
                     },
                 )?;
                 Ok(outcome)
@@ -2037,8 +2088,9 @@ async fn main() -> anyhow::Result<()> {
                         report.s4_attribution_usdc
                     );
                     println!(
-                        "Costs   : Fees ${:.2} | Funding ${:+.2} | AvgWalk {:.2}bps | PartialFills {} | Stops {} | Stag {} | Assets {} | Bars {}",
+                        "Costs   : Fees ${:.2} | Rebates ${:+.2} | Funding ${:+.2} | AvgWalk {:.2}bps | PartialFills {} | Stops {} | Stag {} | Assets {} | Bars {}",
                         report.total_fees_usdc,
+                        report.total_maker_rebates_usdc,
                         report.total_funding_usdc,
                         report.avg_walk_cost_bps,
                         report.partial_fill_count,
@@ -2089,6 +2141,9 @@ async fn main() -> anyhow::Result<()> {
                                 summary.net_pnl_usdc
                             );
                         }
+                    }
+                    if let Some(ref w) = report.short_window_warning {
+                        println!("Notice  : {w}");
                     }
                     if let Some(ref warning) = report.survivorship_bias_warning {
                         println!("Notice  : {warning}");
@@ -2537,6 +2592,9 @@ mod tests {
                 beta_mode: None,
                 compare_beta_modes: false,
                 trials: 1,
+                fee_tier: None,
+                maker_rebate_bps: None,
+                maker_volume_share_pct: None,
             })
         ));
 
@@ -2552,9 +2610,12 @@ mod tests {
         assert!(matches!(
             cli_bt_db.command,
             Some(Commands::Backtest {
-                days: 30,
+                days: 730,
                 source: BacktestSource::Db,
                 timeframe: BacktestTimeframe::H1,
+                fee_tier: None,
+                maker_rebate_bps: None,
+                maker_volume_share_pct: None,
                 ..
             })
         ));
@@ -2612,6 +2673,12 @@ mod tests {
             "--funding-timing",
             "--max-entries-per-bar",
             "4",
+            "--fee-tier",
+            "platinum",
+            "--maker-rebate-bps",
+            "0.25",
+            "--maker-volume-share-pct",
+            "3.0",
         ])
         .unwrap();
         match cli_bt_mainnet.command {
@@ -2653,6 +2720,9 @@ mod tests {
                 beta_mode: _,
                 compare_beta_modes: _,
                 trials: _,
+                fee_tier,
+                maker_rebate_bps,
+                maker_volume_share_pct,
             }) => {
                 assert_eq!(days, 7);
                 assert_eq!(source, BacktestSource::Mainnet);
@@ -2681,6 +2751,9 @@ mod tests {
                 assert_eq!(maker_first_entries, Some(true));
                 assert_eq!(funding_timing, Some(true));
                 assert_eq!(max_entries_per_bar, Some(4));
+                assert_eq!(fee_tier.as_deref(), Some("platinum"));
+                assert_eq!(maker_rebate_bps, Some(0.25));
+                assert_eq!(maker_volume_share_pct, Some(3.0));
             }
             _ => panic!("expected Backtest command"),
         }
@@ -2757,6 +2830,9 @@ mod tests {
             beta_mode: None,
             compare_beta_modes: false,
             trials: 1,
+            fee_tier: None,
+            maker_rebate_bps: None,
+            maker_volume_share_pct: None,
         };
 
         let mut cfg = ConfigMap::from_defaults();
@@ -2777,7 +2853,15 @@ mod tests {
         valid_opts.chop_short_exit_breadth = Some(0.58);
         valid_opts.regime_confirm_bars = Some(2);
         valid_opts.max_entry_72h_ext = Some(0.12);
+        valid_opts.fee_tier = Some("GOLD".to_string());
+        valid_opts.maker_rebate_bps = Some(0.2);
+        valid_opts.maker_volume_share_pct = Some(1.5);
         apply_backtest_config_overrides(&mut cfg, &valid_opts).unwrap();
+        assert_eq!(cfg.get_str("fee_tier", ""), "gold");
+        assert!((cfg.get_f64("maker_fee_bps", -1.0) - 0.4).abs() < 1e-9);
+        assert!((cfg.get_f64("taker_fee_bps", -1.0) - 3.0).abs() < 1e-9);
+        assert!((cfg.get_f64("maker_rebate_bps", -1.0) - 0.2).abs() < 1e-9);
+        assert!((cfg.get_f64("backtest_maker_volume_share_pct", -1.0) - 1.5).abs() < 1e-9);
         assert_eq!(cfg.get_i64("backtest_warmup_bars", 0), 480);
         assert_eq!(cfg.get_usize("max_open_positions", 0), 10);
         assert_eq!(cfg.get_i64("min_entry_interval_sec", -1), 0);
@@ -2804,6 +2888,24 @@ mod tests {
         assert!(bt.config.maker_first_low_urgency_entries);
         assert!(bt.config.funding_entry_timing_enabled);
         assert_eq!(bt.config.max_entries_per_bar, 2);
+        assert_eq!(bt.config.fee_tier, Some(HyperliquidFeeTier::Gold));
+        assert!((bt.config.maker_fee_bps - 0.4).abs() < 1e-9);
+        assert!((bt.config.taker_fee_bps - 3.0).abs() < 1e-9);
+        assert!((bt.config.effective_maker_rebate_bps() - 0.2).abs() < 1e-9);
+        assert!((bt.config.effective_maker_fee_bps() - 0.2).abs() < 1e-9);
+
+        // Volume-share fallback applies when explicit maker_rebate_bps is not provided
+        let mut share_cfg = ConfigMap::from_defaults();
+        let share_opts = BacktestRunOptions {
+            fee_tier: Some("platinum".to_string()),
+            maker_volume_share_pct: Some(3.0),
+            ..base_opts()
+        };
+        apply_backtest_config_overrides(&mut share_cfg, &share_opts).unwrap();
+        let share_bt = BacktestEngine::from_config_map(&share_cfg, 14);
+        assert_eq!(share_bt.config.fee_tier, Some(HyperliquidFeeTier::Platinum));
+        assert!((share_bt.config.effective_maker_rebate_bps() - 0.3).abs() < 1e-9);
+        assert!((share_bt.config.effective_maker_fee_bps() - (-0.3)).abs() < 1e-9);
 
         // Tier-sync verification: Conservative -> 0.4% risk_per_trade & 0.15 max_single_asset_weight;
         // Standard -> 0.6% & 0.15; Aggressive -> 0.8% & 0.20; Extreme -> 1.0% & 0.25;
@@ -2999,6 +3101,38 @@ mod tests {
             },
             BacktestRunOptions {
                 max_entry_72h_ext: Some(0.51),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                fee_tier: Some("titanium".to_string()),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                fee_tier: Some("custom".to_string()),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                maker_rebate_bps: Some(-0.01),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                maker_rebate_bps: Some(1.01),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                maker_rebate_bps: Some(f64::NAN),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                maker_volume_share_pct: Some(-0.1),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                maker_volume_share_pct: Some(100.1),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                maker_volume_share_pct: Some(f64::INFINITY),
                 ..base_opts()
             },
         ];
@@ -3469,6 +3603,7 @@ mod tests {
         assert!(matches!(
             cli_cap.command,
             Some(Commands::Backtest {
+                days: 730,
                 capacity_curve: true,
                 ..
             })
@@ -3531,6 +3666,9 @@ mod tests {
             beta_mode: None,
             compare_beta_modes: false,
             trials: 1,
+            fee_tier: None,
+            maker_rebate_bps: None,
+            maker_volume_share_pct: None,
         };
 
         let mut cfg_ok = ConfigMap::from_defaults();
@@ -3735,18 +3873,20 @@ mod tests {
         assert_eq!(by_key["partial_tp_1r_enabled"].target_value, "true");
         assert!(!by_key.contains_key("s2_trend_breakout_budget"));
 
-        // Verify Appendix A defaults stay intact in roadmap sync targets
-        db_cfg.insert("risk_tier", "standard");
-        db_cfg.insert("take_profit_atr_mult", "2.0");
-        db_cfg.insert("breakeven_trigger_r", "0.75");
+        // Verify v2.2.1 defaults stay intact in roadmap sync targets
+        db_cfg.insert("risk_tier", "extreme");
+        db_cfg.insert("take_profit_atr_mult", "2.8");
+        db_cfg.insert("breakeven_trigger_r", "0.40");
+        db_cfg.insert("enable_scale_order_entries", "false");
         let app_a = compute_sync_roadmap_diff(&db_cfg, false);
         let app_map: BTreeMap<&str, &str> = app_a
             .changes
             .iter()
             .map(|c| (c.key.as_str(), c.target_value.as_str()))
             .collect();
-        assert_eq!(app_map["risk_tier"], "extreme");
-        assert_eq!(app_map["take_profit_atr_mult"], "2.8");
-        assert_eq!(app_map["breakeven_trigger_r"], "0.40");
+        assert_eq!(app_map["risk_tier"], "standard");
+        assert_eq!(app_map["take_profit_atr_mult"], "3.8");
+        assert_eq!(app_map["breakeven_trigger_r"], "0.80");
+        assert_eq!(app_map["enable_scale_order_entries"], "true");
     }
 }

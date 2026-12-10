@@ -615,7 +615,7 @@ impl AuxiliarySyncWorker {
         let _ = self.db.set_config_value(
             "live_exchange_maker_fee_bps",
             &format!("{:.4}", round_dp(maker_bps, 4)),
-            Some("Synced account Hyperliquid maker fee tier in bps (0 falls back to static maker_fee_bps; read-only)"),
+            Some("Synced account Hyperliquid maker fee tier in bps (signed; negative values credit maker rebates when live_exchange_taker_fee_bps > 0; read-only)"),
         );
         let _ = self.db.set_config_value(
             "live_exchange_taker_fee_bps",

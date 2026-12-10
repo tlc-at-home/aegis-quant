@@ -160,7 +160,7 @@ fn resolve_target_tpsl_prices(
         .get_f64("protective_stop_default_pct", 0.04)
         .clamp(0.005, 0.35);
     let default_tp_pct = cfg
-        .get_f64("take_profit_default_pct", 0.055)
+        .get_f64("take_profit_default_pct", 0.070)
         .clamp(0.01, 0.80);
 
     let stop_px = if desired_stop_px.is_finite()
@@ -667,7 +667,7 @@ pub fn sync_tpsl_batch_for_positions(
     }
 
     let wallet = cfg.get_str("wallet_address", "");
-    let taker_fee_bps = cfg.get_f64("taker_fee_bps", 4.5);
+    let taker_fee_bps = cfg.effective_fee_rates_bps().1;
     let sl_band_bps = cfg
         .get_f64(
             "sl_trigger_limit_band_bps",

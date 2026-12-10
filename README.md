@@ -1,6 +1,6 @@
-# Aegis Quant (`v2.2.0`) — Hyperliquid L1 Four-Sleeve Quantitative Trading Platform
+# Aegis Quant (`v2.2.1`) — Hyperliquid L1 Four-Sleeve Quantitative Trading Platform
 
-**Aegis Quant v2.2** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1**.
+**Aegis Quant v2.2.1** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1**.
 
 ---
 
@@ -27,7 +27,7 @@ Capital is allocated dynamically across four complementary sleeves and scaled by
   - **Settlement Entry/Exit Timing**: `funding_entry_timing_enabled = true` defers adverse entries within `funding_entry_defer_window_sec = 900` of `:00 UTC` settlement; `funding_exit_timing_enabled = true` defers favorable-carry non-emergency exits within `funding_exit_defer_window_sec = 900` and accelerates severe adverse closes to immediate IOC.
 
 ### 1.3 Risk Tiers, Portfolio Covariance Ceiling, Graduated Drawdown & 1R Partial TP
-- **Selectable Risk Tiers (`POST /api/v1/risk-tier`)**: `conservative` (`0.65x`), `standard` (`1.00x`, fallback default for unknown tier strings), `aggressive` (`1.35x`), `extreme` (`1.85x`, default seed), and `custom` (`0.10x`–`3.00x`), paired with `take_profit_atr_mult = 2.8` and `breakeven_trigger_r = 0.40`.
+- **Selectable Risk Tiers (`POST /api/v1/risk-tier`)**: `conservative` (`0.65x`), `standard` (`1.00x`, default seed and fallback default: `max_single_asset_weight = 0.15`, `risk_per_trade_equity_pct = 0.006`, `max_portfolio_heat_pct = 0.08`), `aggressive` (`1.35x`), `extreme` (`1.85x`), and `custom` (`0.10x`–`3.00x`), paired with `take_profit_atr_mult = 3.8`, `take_profit_default_pct = 0.070`, and `breakeven_trigger_r = 0.80`.
 - **Capital Sizing Cap & Cutoff Epoch (`risk_capital_cap_usdc`, `risk_capital_cap_updated_at_ms`)**: `live_exchange_equity_usdc` tracks Hyperliquid Perp `marginSummary.accountValue`. Operators can cap sizing equity via `risk_capital_cap_usdc` (`0` disables, `1000.0` default); pre-cap holdings (`opened_at_ms < risk_capital_cap_updated_at_ms`) remain isolated from cap-driven deleveraging while daily drawdown and ruin-halt limits evaluate against **uncapped** wallet equity.
 - **30-Day Empirical Covariance Sigma Gate (`max_portfolio_sigma_pct = 0.55`)**: `compute_covariance_matrix_30d` computes trailing 30-day Ledoit-Wolf-shrunk covariance toward `portfolio_risk_correlation = 0.60` while filtering corrupt single-bar price discontinuities (`|ln(r)| > 1.10`). `apply_covariance_sigma_gate` scales down oversized entries, blocks risk-increasing additions at the ceiling, and still permits variance-reducing hedges.
 - **Graduated Drawdown State Machine**: Tracks uncapped `drawdown_high_watermark_usdc` with strictly upward-ratcheting tiers (`DrawdownTier`): Tier 0 (`1.0x`), Tier 1 `-5%` (`drawdown_tier1_pct = 0.05`, `0.50x` gross), Tier 2 `-10%` (`drawdown_tier2_pct = 0.10`, `0.25x` gross + freezes weakest rolling-Sharpe sleeve), Tier 3 `-15%` (`max_daily_drawdown_pct = 0.15`, halts new entries), resetting only when uncapped equity reclaims the high-watermark.
@@ -38,7 +38,8 @@ Capital is allocated dynamically across four complementary sleeves and scaled by
 - **Two-Tier Runtime Loops**:
   - **1s Priority Loop**: Monitors `WORKING` Maker Limit Chaser (`Alo`) orders (margin reserved in `reserved_margin_usdc`), promotes fills to `OPEN` (`committed_notional_usdc`), manages Hyperliquid Stop-Limit & Take-Profit-Limit triggers (`protective_stop_oid` & `take_profit_oid`), runs 1R partial TP trims, and ratchets profit-gated trailing stops.
   - **3s Exchange Scanner**: Consumes Hyperliquid 2-connection WebSocket (`Market` + `User`) streams with weight-governed REST fallback across 150+ perpetuals, refreshes OI history and funding feeds, runs S1–S4 evaluation, and dispatches rebalances.
-- **Walk-Cost L2 Sizing, Native TWAP & Scale-Order Routing**: `cap_order_notional_by_walk_cost` caps single-shot notional (`walk_cost_impact_coeff_bps = 8.0`) against 15-bps L2 depth so walk cost stays within `50%` of expected edge, routes qualifying orders through native Hyperliquid `twapOrder` / `twapCancel` (`enable_twap_execution = true`, `twap_min_notional_usdc = 50000.0`, `twap_min_depth_fraction = 0.05`, `twap_duration_minutes = 15`, `twap_randomize = true`), and optionally splits passive S2 entries via laddered `Alo` scale orders (`enable_scale_order_entries = false`).
+- **Walk-Cost L2 Sizing, Native TWAP & Scale-Order Routing**: `cap_order_notional_by_walk_cost` caps single-shot notional (`walk_cost_impact_coeff_bps = 8.0`) against 15-bps L2 depth so walk cost stays within `50%` of expected edge, routes qualifying orders through native Hyperliquid `twapOrder` / `twapCancel` (`enable_twap_execution = true`, `twap_min_notional_usdc = 50000.0`, `twap_min_depth_fraction = 0.05`, `twap_duration_minutes = 15`, `twap_randomize = true`), and splits qualifying passive S2 entries across laddered post-only `Alo` scale orders (`enable_scale_order_entries = true`) with multi-rung protection and batch cancellation.
+- **Hyperliquid 6-Tier Fee Schedule & Maker Rebates**: `fee_tier` (`wood` default, `bronze`, `silver`, `gold`, `platinum`, `diamond`, or `custom`) applies Hyperliquid's 14-day weighted volume perp schedule (`1.5/4.5` down to `0.0/2.6` bps maker/taker), alongside `0.1-0.3 bps` passive maker rebates via `maker_rebate_bps` (or `backtest_maker_volume_share_pct` in backtests; live `userFees` sync preserves signed negative `live_exchange_maker_fee_bps` rebates).
 - **1:1 Reconciliation (`aegis-quant cutover` / `POST /api/v1/reconcile`)**: Reconciles `clearinghouseState`, `frontendOpenOrders`/`openOrders`, `userFillsByTime`, and `userFunding` (`cumFunding.sinceOpen`), preserving true `opened_at_ms`, funding attribution, multi-IOC close-epoch aggregation, opening+closing fees, and local `order_audit` history.
 
 ---
@@ -124,7 +125,7 @@ Subcommands:
 ./bin/aegis-quant db --migrate-legacy-key
 ./bin/aegis-quant db --backup
 
-# Compare or apply non-secret v2.2 strategy defaults in system_config (defaults to --dry-run)
+# Compare or apply non-secret v2.2.1 strategy defaults in system_config (defaults to --dry-run)
 ./bin/aegis-quant config sync-roadmap --dry-run
 ./bin/aegis-quant config sync-roadmap --apply
 
@@ -137,21 +138,22 @@ Subcommands:
 ./bin/aegis-quant alert --test
 
 # Multi-sleeve walk-forward backtest (synthetic, persisted MariaDB, or Mainnet API history)
-./bin/aegis-quant backtest --days 30
-./bin/aegis-quant backtest --days 30 --source db --timeframe 1h
-./bin/aegis-quant backtest --days 30 --source mainnet --timeframe 4h --cost-stress-suite --trials 12
-./bin/aegis-quant backtest --days 30 --source mainnet --capacity-curve
-./bin/aegis-quant backtest --days 30 --source mainnet --compare-carry
-./bin/aegis-quant backtest --days 30 --source mainnet --compare-beta-modes
-./bin/aegis-quant backtest --days 30 --beta-mode btc_hedge_leg --walk-forward-folds 4
-./bin/aegis-quant backtest --days 30 --sensitivity-grid
+./bin/aegis-quant backtest --days 365
+./bin/aegis-quant backtest --days 365 --source db --timeframe 1h
+./bin/aegis-quant backtest --days 730 --source mainnet --timeframe 4h --cost-stress-suite --trials 12
+./bin/aegis-quant backtest --days 730 --source mainnet --fee-tier platinum --maker-volume-share-pct 3.0
+./bin/aegis-quant backtest --days 365 --source mainnet --capacity-curve
+./bin/aegis-quant backtest --days 730 --source mainnet --compare-carry
+./bin/aegis-quant backtest --days 365 --source mainnet --compare-beta-modes
+./bin/aegis-quant backtest --days 365 --beta-mode btc_hedge_leg --walk-forward-folds 4
+./bin/aegis-quant backtest --days 365 --sensitivity-grid
 
 # Print live MariaDB health, 7 SQL Views counts & snapshot status
 ./bin/aegis-quant status --json
 ```
 
 ### 4.3 Web Dashboard & REST/SSE API (`crates/aegis-web`)
-- **UI (`web/static/{index.html,styles.css,app.js,js/*.js}`)**: Modular vanilla ES modules (`script-src 'self'`), zero `innerHTML` or inline `style=` attributes (`style-src 'self'; style-src-attr 'none'`), local browser timestamps, Sleeve 4 Carry Pairs tab (`v_assets_sleeve_s4`), drawdown tier and maintenance-margin buffer readouts, `beta_neutralization_mode` dropdown in Config, confirmation prompts on position/order closes, active `v_assets_in_cooldown` blocks, MariaDB outage & surveillance alert banners, uncapped vs capped equity comparison, and bearer login modal on `401`/`auth_expired`.
+- **UI (`web/static/{index.html,styles.css,app.js,js/*.js}`)**: Modular vanilla ES modules (`script-src 'self'`), zero `innerHTML` or inline `style=` attributes (`style-src 'self'; style-src-attr 'none'`), local browser timestamps, Sleeve 4 Carry Pairs tab (`v_assets_sleeve_s4`), drawdown tier and maintenance-margin buffer readouts, `fee_tier` and `beta_neutralization_mode` dropdowns in Config, confirmation prompts on position/order closes, active `v_assets_in_cooldown` blocks, MariaDB outage & surveillance alert banners, uncapped vs capped equity comparison, and bearer login modal on `401`/`auth_expired`.
 - **Unauthenticated Probe**: `GET /api/v1/health` (returns HTTP `503 Service Unavailable` with sanitized correlation ID if MariaDB ping/query fails).
 - **Authentication (Loopback Auth-by-Default)**: `POST /api/v1/auth/login` (exchanges `web_api_token` for `HttpOnly; SameSite=Strict` `aegis_session` cookie) and `POST /api/v1/auth/logout`. Authentication is required on **all** `/api/v1/*` routes (`GET` and `POST`, except `/api/v1/health` and `/api/v1/auth/login`) **including on `127.0.0.1` loopback**, unless explicitly disabled via DB-immutable `web_auth_enabled=false`. `aegis-quant db --init` auto-provisions a random 32-byte Fernet-encrypted `web_api_token` if unset/empty and displays it once during provisioning (never logged in steady-state daemon runs). Forwarded proxy headers (`X-Forwarded-For`, `X-Forwarded-Proto`) are accepted right-to-left only from `web_trusted_proxies` CIDRs.
 - **Read & Stream Endpoints**: `GET /api/v1/dashboard`, `GET /api/v1/state`, `GET /api/v1/stream` (shared 1.5s `watch` SSE broadcaster with continuous session re-validation). Payloads include `v_assets_sleeve_s4`, `s4_gross_weight`, `drawdown_breaker`, `maintenance_margin_usdc`, `maintenance_margin_buffer_x`, and `beta_neutralization_mode`.
@@ -166,7 +168,8 @@ Subcommands:
 - [`deploy/99-aegis-mariadb.cnf`](deploy/99-aegis-mariadb.cnf): Binds MariaDB to `127.0.0.1`, enforces `default_time_zone = '+00:00'`, **`innodb_flush_log_at_trx_commit = 1`** (full per-transaction ACID durability), **`innodb_log_file_size = 256M`** (MariaDB 10.9–13.0.2's active dynamically-resizeable redo-log variable; note `innodb_redo_log_size` does not exist in MariaDB 13.0.2 and `innodb_redo_log_capacity` applies only to Oracle MySQL 8), and `innodb_lock_wait_timeout = 10`.
 - [`deploy/aegis-quant.service`](deploy/aegis-quant.service): Hardened `systemd` unit loading `AEGIS_DB_URL` from `0600` `/etc/aegis-quant.env`, `LoadCredential=aegis_master_key:...`, `ProtectClock=true`, `ProtectKernelLogs=true`, `SystemCallFilter=@system-service`, and socket-only MariaDB access (`-/var/lib/mysql/mysql.sock`).
 - [`deploy/bootstrap_vm.sh`](deploy/bootstrap_vm.sh): Automates `chronyd`, `firewalld`, Btrfs `chattr +C /var/lib/mysql`, GPG-verified MariaDB installation (`gpgcheck=1`, `repo_gpgcheck=1`, verified MariaDB signing key fingerprint `177F4010FE56CA3336300305F1656F24C74CD1D8`), `LimitNOFILE=65536`, 36-char CSPRNG DB password in `0600` `/etc/aegis-quant.env`, least-privilege `aegis_quant.*` grants (no `DROP`, `SUPER`, `FILE`, `PROCESS`, or wildcard test grants unless `--enable-dev-test-grants`), daily compressed `mariadb-dump` timer (`aegis-mariadb-backup.timer`), and `aegis-quant.service` verification.
-- [`deploy/upgrade_vm.sh`](deploy/upgrade_vm.sh): Automates safe in-place upgrades (`sudo deploy/upgrade_vm.sh [branch-or-ref] [--sync-config]`), building a locked release binary on build hosts (with SELinux `bin_t` labeling), preserving `/home/fedora/aegis/bin/aegis-quant.bak.*` backups, optionally applying `config sync-roadmap --apply`, restarting `aegis-quant.service`, and verifying `/api/v1/health`. On minimal runtime-only VMs without `rustc`/`cargo`, deploy a locally built locked release binary over SSH to `/home/fedora/aegis/bin/aegis-quant` with `chcon -t bin_t`.
+- [`deploy/upgrade_vm.sh`](deploy/upgrade_vm.sh): Automates safe in-place upgrades (`sudo deploy/upgrade_vm.sh [branch-or-ref] [--sync-config]`), resolving the default branch dynamically from `origin/HEAD` (falling back to `v2.2`), building a locked release binary on build hosts (with SELinux `bin_t` labeling), creating timestamped backups (`/home/fedora/aegis/bin/aegis-quant.bak.<UTC>` alongside `aegis-quant.prev`), optionally syncing non-secret `v2.2.1` defaults via `--sync-config` (`db --init`, `config sync-roadmap --dry-run`, `config sync-roadmap --apply`), restarting `aegis-quant.service`, and verifying `/api/v1/health` (up to 30s) plus `status --json` (`views_healthy_count == 7` and active `risk_tier`). On minimal runtime-only VMs without `rustc`/`cargo`, deploy a locally built locked release binary over SSH to `/home/fedora/aegis/bin/aegis-quant` with `chcon -t bin_t`.
+- **Branch Protection (`~DEFAULT_BRANCH`)**: Protect `~DEFAULT_BRANCH` using a GitHub repository ruleset requiring pull requests and the `rust-test-and-build` CI check from [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ### 5.2 Hyperliquid API Agent Wallet & Monitoring-Only Vault Configuration
 - **Trade-Only API Agent Wallet Setup & Expiry Best Practice**:

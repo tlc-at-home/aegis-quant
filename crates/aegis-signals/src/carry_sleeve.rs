@@ -164,10 +164,11 @@ impl CarrySleeveConfig {
 }
 
 /// Computes the pair round-trip cost in bps of leg notional: both legs enter and exit once
-/// (`2 * (maker_fee_bps + taker_fee_bps)`), falling back to the 1.5 / 4.5 bps fee defaults.
+/// (`2 * (maker_fee_bps + taker_fee_bps)`), clamping `maker_fee_bps` in `-5.0..=100.0` (signed
+/// rebates allowed) and flooring final cost at `0.0`.
 pub fn carry_round_trip_cost_bps(maker_fee_bps: f64, taker_fee_bps: f64) -> f64 {
     let maker = if maker_fee_bps.is_finite() {
-        maker_fee_bps.clamp(0.0, 100.0)
+        maker_fee_bps.clamp(-5.0, 100.0)
     } else {
         1.5
     };
@@ -176,7 +177,7 @@ pub fn carry_round_trip_cost_bps(maker_fee_bps: f64, taker_fee_bps: f64) -> f64 
     } else {
         4.5
     };
-    2.0 * (maker + taker)
+    (2.0 * (maker + taker)).max(0.0)
 }
 
 /// A matched long/short carry pair with signed portfolio weights.
@@ -768,6 +769,9 @@ mod tests {
         let parsed: CarrySleeveConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, d);
         assert!((carry_round_trip_cost_bps(1.5, 4.5) - 12.0).abs() < 1e-12);
+        assert!((carry_round_trip_cost_bps(-0.3, 2.8) - 5.0).abs() < 1e-12);
+        assert_eq!(carry_round_trip_cost_bps(-5.0, 0.0), 0.0);
+        assert_eq!(carry_round_trip_cost_bps(-20.0, 1.0), 0.0);
         assert!((carry_round_trip_cost_bps(f64::NAN, f64::NAN) - 12.0).abs() < 1e-12);
     }
 

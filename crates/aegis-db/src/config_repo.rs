@@ -17,8 +17,8 @@ use zeroize::{Zeroize, Zeroizing};
 const CRITICAL_SECRET_KEYS: &[&str] = &["web_api_token", "private_key"];
 
 impl DatabaseManager {
-    /// Seeds all default v2.0 `system_config` entries (`risk_tier = "extreme"`, `target_leverage_multiplier = "1.85"`, etc.)
-    /// without overwriting existing customized values.
+    /// Seeds all default v2.2.1 `system_config` entries (`risk_tier = "standard"`, `target_leverage_multiplier = "1.00"`, etc.)
+    /// without overwriting existing customized values, while refreshing seed descriptions.
     pub fn seed_default_config(&self) -> Result<()> {
         let mut conn = self.get_conn()?;
         let ts = now_ms();
@@ -36,6 +36,21 @@ impl DatabaseManager {
                 },
             )
             .map_err(|e| AegisError::Database(format!("Failed to seed config key '{k}': {e}")))?;
+            conn.exec_drop(
+                r#"UPDATE system_config
+                   SET description = :desc
+                   WHERE config_key = :key
+                     AND description <> :desc"#,
+                params! {
+                    "key" => k,
+                    "desc" => desc,
+                },
+            )
+            .map_err(|e| {
+                AegisError::Database(format!(
+                    "Failed refreshing description for config key '{k}': {e}"
+                ))
+            })?;
         }
         conn.exec_drop(
             r#"UPDATE system_config
@@ -46,7 +61,7 @@ impl DatabaseManager {
                  AND config_value <> :ver"#,
             params! {
                 "ver" => PLATFORM_VERSION,
-                "desc" => "Aegis Quant v2.2 Modular Multi-Sleeve Engine",
+                "desc" => "Aegis Quant v2.2.1 Modular Multi-Sleeve Engine",
                 "ts" => ts,
             },
         )
