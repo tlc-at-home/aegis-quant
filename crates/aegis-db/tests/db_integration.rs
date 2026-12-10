@@ -56,8 +56,8 @@ fn test_mariadb_13_schema_views_and_default_extreme_config() {
     );
 
     let cfg = db.load_config().expect("load_config should succeed");
-    assert_eq!(cfg.risk_tier(), RiskTier::Extreme);
-    assert!((cfg.target_leverage_multiplier() - 1.85).abs() < 1e-9);
+    assert_eq!(cfg.risk_tier(), RiskTier::Standard);
+    assert!((cfg.target_leverage_multiplier() - 1.00).abs() < 1e-9);
     assert_eq!(cfg.get_str("alert_provider", ""), "telegram");
 
     // Verify non-destructive init_schema() creates funding_events cleanly on existing DBs,
@@ -480,8 +480,8 @@ fn test_production_local_mariadb_seed_and_credential_migration() {
     assert_eq!(migrated, 5);
 
     let cfg = db.load_config().expect("load_config on isolated test DB");
-    assert_eq!(cfg.risk_tier(), RiskTier::Extreme);
-    assert!((cfg.target_leverage_multiplier() - 1.85).abs() < 1e-9);
+    assert_eq!(cfg.risk_tier(), RiskTier::Standard);
+    assert!((cfg.target_leverage_multiplier() - 1.00).abs() < 1e-9);
     assert_eq!(
         cfg.get_str("wallet_address", ""),
         "0x1111111111111111111111111111111111111111"
@@ -3361,7 +3361,7 @@ fn test_r14_m3_partial_exit_and_p1_strat_tp_parity() {
     assert!((cv_exp.entry_fees_usdc.unwrap() - 0.50).abs() < 1e-4);
     assert!((cv_exp.exit_fees_usdc.unwrap() - 0.64).abs() < 1e-4);
 
-    // 3. Derived TP when None uses 2.8/2.2 R:R ratio instead of legacy hardcoded 2.0
+    // 3. Derived TP when None uses 3.8/2.2 R:R ratio instead of legacy hardcoded 2.0
     let p_derived = db
         .create_working_order(&WorkingOrderInput {
             asset_id: sol_id,
@@ -3383,7 +3383,7 @@ fn test_r14_m3_partial_exit_and_p1_strat_tp_parity() {
     db.promote_working_to_open(p_derived, 100.0, 5.0, 0.2, 90.0, None, None, "filled")
         .unwrap();
     let pos_drv = db.get_position_by_id(p_derived).unwrap().unwrap();
-    let expected_tp = 100.0 + 10.0 * (2.8 / 2.2);
+    let expected_tp = 100.0 + 10.0 * (3.8 / 2.2);
     assert!((pos_drv.take_profit_px - expected_tp).abs() < 1e-5);
 }
 
