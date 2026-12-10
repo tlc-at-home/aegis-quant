@@ -11,7 +11,7 @@ use crate::http_client::{CrossMarginCheckOutcome, HyperliquidHttpClient, OpenOrd
 use crate::lock_guard::acquire_execution_lock;
 use crate::signing::{
     build_limit_order_wire, derive_hl_cloid_hex, effective_hl_tick_size, format_hl_wire_price,
-    snap_to_lot, snap_to_tick, HL_TWAP_MIN_NOTIONAL_USDC,
+    snap_to_lot, snap_to_tick, CancelWire, HL_TWAP_MIN_NOTIONAL_USDC,
 };
 use crate::tpsl_sync::{ensure_exchange_tpsl_orders_detailed, TpslSyncRequest};
 use crate::ws_client::WsStateCache;
@@ -159,9 +159,90 @@ pub fn cap_order_notional_by_walk_cost(
 const REJECT_WINDOW_MS: i64 = 900_000; // 15m sliding window
 const EXPIRY_WINDOW_MS: i64 = 1_800_000; // 30m sliding window
 
+#[derive(Debug, PartialEq, Eq)]
 enum CancelEntryOutcome {
     Proceed { saw_filled_hint: bool },
     Aborted,
+}
+
+fn match_open_order_oids_for_coid(
+    open_orders: &[Value],
+    client_order_id: &str,
+    chase_count: u32,
+) -> Vec<u64> {
+    let cand_cloids: HashSet<String> =
+        crate::reconcile::orders::candidate_hl_cloids_for_coid(client_order_id, chase_count)
+            .into_iter()
+            .collect();
+    if cand_cloids.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for ord in open_orders {
+        let Some(cloid) = ord
+            .get("cloid")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if cand_cloids.contains(&cloid) {
+            if let Some(oid) = extract_order_oid(ord) {
+                matched.push(oid);
+            }
+        }
+    }
+    matched
+}
+
+fn evaluate_cancel_entry_batch_response(
+    symbol: &str,
+    oids: &[u64],
+    resp: &Value,
+) -> CancelEntryOutcome {
+    if resp.get("status").and_then(Value::as_str) != Some("ok") {
+        tracing::warn!(
+            symbol = %symbol,
+            oids = ?oids,
+            response = %resp,
+            "Hyperliquid cancel returned non-ok status; deferring chase/finalize"
+        );
+        return CancelEntryOutcome::Aborted;
+    }
+    let mut saw_filled_hint = false;
+    if let Some(statuses) = resp
+        .pointer("/response/data/statuses")
+        .and_then(Value::as_array)
+    {
+        for st in statuses {
+            if let Some(err_str) = st.get("error").and_then(Value::as_str) {
+                let err_lower = err_str.to_ascii_lowercase();
+                if err_lower.contains("filled") {
+                    saw_filled_hint = true;
+                    continue;
+                }
+                if !err_lower.contains("canceled")
+                    && !err_lower.contains("cancelled")
+                    && !err_lower.contains("never placed")
+                {
+                    tracing::warn!(
+                        symbol = %symbol,
+                        oids = ?oids,
+                        error = %err_str,
+                        "Hyperliquid cancel returned unexpected error; deferring chase/finalize"
+                    );
+                    return CancelEntryOutcome::Aborted;
+                }
+            } else if st.to_string().to_ascii_lowercase().contains("filled") {
+                saw_filled_hint = true;
+            }
+        }
+    }
+    if !saw_filled_hint {
+        saw_filled_hint = resp.to_string().to_ascii_lowercase().contains("filled");
+    }
+    CancelEntryOutcome::Proceed { saw_filled_hint }
 }
 
 #[derive(Debug, Default)]
@@ -226,8 +307,11 @@ impl ChaserConfig {
             alo_expiry_backoff_threshold: cfg
                 .get_usize("alo_expiry_backoff_threshold", 2)
                 .clamp(1, 10),
-            maker_fee_bps: cfg.get_f64("maker_fee_bps", 1.5).max(0.0),
-            taker_fee_bps: cfg.get_f64("taker_fee_bps", 4.5).max(0.0),
+            maker_fee_bps: {
+                let (m, _, r) = cfg.effective_fee_rates_bps();
+                m - r
+            },
+            taker_fee_bps: cfg.effective_fee_rates_bps().1,
         }
     }
 }
@@ -487,6 +571,7 @@ pub struct OrderChaser {
     working_entry_urgencies: Arc<Mutex<HashMap<i64, EntryUrgency>>>,
     working_chop_positions: Arc<Mutex<HashSet<i64>>>,
     working_carry_positions: Arc<Mutex<HashSet<i64>>>,
+    working_scale_oids: Arc<Mutex<HashMap<i64, Vec<u64>>>>,
     asset_failure_counters: Arc<Mutex<HashMap<i64, AssetFailureCounters>>>,
     scale_in_anchors: Arc<Mutex<HashMap<i64, (f64, i64)>>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
@@ -503,6 +588,7 @@ impl OrderChaser {
             working_entry_urgencies: Arc::new(Mutex::new(HashMap::new())),
             working_chop_positions: Arc::new(Mutex::new(HashSet::new())),
             working_carry_positions: Arc::new(Mutex::new(HashSet::new())),
+            working_scale_oids: Arc::new(Mutex::new(HashMap::new())),
             asset_failure_counters: Arc::new(Mutex::new(HashMap::new())),
             scale_in_anchors: Arc::new(Mutex::new(HashMap::new())),
             alert_wakeup_tx: None,
@@ -534,11 +620,30 @@ impl OrderChaser {
                 == Some(TRIGGER_CARRY_PAIR)
     }
 
-    fn clear_working_tracking_state(&self, position_id: i64) {
+    /// Registers all accepted Hyperliquid rung OIDs for a multi-rung `v2-scale-*` `WORKING` order.
+    pub fn register_scale_order_oids(&self, position_id: i64, oids: Vec<u64>) {
+        let mut clean = Vec::with_capacity(oids.len());
+        let mut seen = HashSet::new();
+        for oid in oids {
+            if oid > 0 && seen.insert(oid) {
+                clean.push(oid);
+            }
+        }
+        if !clean.is_empty() {
+            self.working_scale_oids.lock().insert(position_id, clean);
+        }
+    }
+
+    fn is_scale_working_order(ordered: &OrderedAssetView) -> bool {
+        ordered.client_order_id.trim().starts_with("v2-scale-")
+    }
+
+    pub(crate) fn clear_working_tracking_state(&self, position_id: i64) {
         self.working_initial_limits.lock().remove(&position_id);
         self.working_entry_urgencies.lock().remove(&position_id);
         self.working_chop_positions.lock().remove(&position_id);
         self.working_carry_positions.lock().remove(&position_id);
+        self.working_scale_oids.lock().remove(&position_id);
     }
 
     /// Returns the latest in-memory `(fill_price, ts_ms)` recorded when a `WORKING` scale-in merged into `open_position_id` (`R14-W2`).
@@ -576,6 +681,9 @@ impl OrderChaser {
     }
 
     fn resolve_entry_urgency(&self, ordered: &OrderedAssetView, cfg: &ConfigMap) -> EntryUrgency {
+        if Self::is_scale_working_order(ordered) {
+            return EntryUrgency::MakerOnly;
+        }
         if let Some(&urg) = self
             .working_entry_urgencies
             .lock()
@@ -772,6 +880,9 @@ impl OrderChaser {
         self.working_carry_positions
             .lock()
             .retain(|pid| active_working_ids.contains(pid));
+        self.working_scale_oids
+            .lock()
+            .retain(|pid, _| active_working_ids.contains(pid));
 
         let now = now_ms();
         let mut counters = self.asset_failure_counters.lock();
@@ -1593,6 +1704,7 @@ impl OrderChaser {
         } else {
             0.0
         };
+        let is_scale_order = Self::is_scale_working_order(ordered);
         let entry_urgency = self.resolve_entry_urgency(ordered, &cfg);
         let is_maker_only = entry_urgency == EntryUrgency::MakerOnly;
         let age_ms = now_ms().saturating_sub(ordered.created_at_ms);
@@ -1614,8 +1726,9 @@ impl OrderChaser {
         if is_live_exchange
             && !is_expired
             && !partial_grace_expired
-            && ((ordered.chase_count < ccfg.max_chases
-                && abs_dist_bps < effective_chase_threshold_bps)
+            && (is_scale_order
+                || (ordered.chase_count < ccfg.max_chases
+                    && abs_dist_bps < effective_chase_threshold_bps)
                 || (is_maker_only && ordered.chase_count >= ccfg.max_chases))
         {
             if let Some(outcome) = self.try_finalize_existing_exchange_fill(
@@ -1661,6 +1774,15 @@ impl OrderChaser {
                 position_id: ordered.position_id,
                 symbol: ordered.symbol.clone(),
                 reason: "HL_ALO_EXPIRED_CANCELLED".to_string(),
+            });
+        }
+
+        if is_scale_order {
+            return Ok(ChaseStepOutcome::Resting {
+                position_id: ordered.position_id,
+                symbol: ordered.symbol.clone(),
+                limit_price: ordered.limit_price,
+                distance_from_mid_bps: abs_dist_bps,
             });
         }
 
@@ -2913,69 +3035,99 @@ impl OrderChaser {
         })
     }
 
+    pub(crate) fn collect_scale_cancel_oids(
+        &self,
+        position_id: i64,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+        chase_count: u32,
+        cfg: &ConfigMap,
+    ) -> Vec<u64> {
+        let mut oids = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_oid = |oid: u64| {
+            if oid > 0 && seen.insert(oid) {
+                oids.push(oid);
+            }
+        };
+        if let Some(reg) = self.working_scale_oids.lock().get(&position_id) {
+            for &oid in reg {
+                push_oid(oid);
+            }
+        }
+        if let Some(eoid) = parse_hl_oid(exchange_order_id) {
+            push_oid(eoid);
+        }
+        let wallet = cfg.get_str("wallet_address", "").trim().to_string();
+        if !wallet.is_empty() {
+            let open_orders_opt = self
+                .ws_cache
+                .as_ref()
+                .and_then(|c| c.get_fresh_open_orders())
+                .map(|s| s.orders)
+                .or_else(|| self.http.fetch_open_orders(&wallet, cfg).ok());
+            if let Some(open_orders) = open_orders_opt {
+                for oid in
+                    match_open_order_oids_for_coid(&open_orders, client_order_id, chase_count)
+                {
+                    push_oid(oid);
+                }
+            }
+        }
+        oids
+    }
+
     fn cancel_working_entry_oid(
         &self,
         ordered: &OrderedAssetView,
         asset: &ExchangeAsset,
         cfg: &ConfigMap,
     ) -> CancelEntryOutcome {
-        let Some(old_oid) = parse_hl_oid(ordered.exchange_order_id.as_deref()) else {
+        let oids = if Self::is_scale_working_order(ordered) {
+            self.collect_scale_cancel_oids(
+                ordered.position_id,
+                &ordered.client_order_id,
+                ordered.exchange_order_id.as_deref(),
+                ordered.chase_count,
+                cfg,
+            )
+        } else {
+            parse_hl_oid(ordered.exchange_order_id.as_deref())
+                .into_iter()
+                .collect()
+        };
+        if oids.is_empty() {
             return CancelEntryOutcome::Proceed {
                 saw_filled_hint: false,
             };
-        };
+        }
         let pk = cfg.get_str("private_key", "");
         if pk.trim().is_empty() {
             tracing::error!(
                 symbol = %ordered.symbol,
-                oid = old_oid,
+                oids = ?oids,
                 "private_key is empty/missing in live mode; aborting WORKING order cancel"
             );
             return CancelEntryOutcome::Aborted;
         }
+        let cancels: Vec<CancelWire> = oids
+            .iter()
+            .map(|&o| CancelWire {
+                a: asset.asset_index,
+                o,
+            })
+            .collect();
         match self
             .http
-            .cancel_order_wire(asset.asset_index, old_oid, &pk, Some(&self.db), cfg)
+            .cancel_orders_batch(cancels, &pk, Some(&self.db), cfg)
         {
-            Ok(resp) => {
-                if resp.get("status").and_then(Value::as_str) != Some("ok") {
-                    tracing::warn!(
-                        symbol = %ordered.symbol,
-                        oid = old_oid,
-                        response = %resp,
-                        "Hyperliquid cancel returned non-ok status; deferring chase/finalize"
-                    );
-                    return CancelEntryOutcome::Aborted;
-                }
-                if let Some(err_str) = resp
-                    .pointer("/response/data/statuses/0/error")
-                    .and_then(Value::as_str)
-                {
-                    let err_lower = err_str.to_ascii_lowercase();
-                    if !err_lower.contains("filled")
-                        && !err_lower.contains("canceled")
-                        && !err_lower.contains("never placed")
-                    {
-                        tracing::warn!(
-                            symbol = %ordered.symbol,
-                            oid = old_oid,
-                            error = %err_str,
-                            "Hyperliquid cancel returned unexpected error; deferring chase/finalize"
-                        );
-                        return CancelEntryOutcome::Aborted;
-                    }
-                }
-                let resp_lower = resp.to_string().to_ascii_lowercase();
-                CancelEntryOutcome::Proceed {
-                    saw_filled_hint: resp_lower.contains("filled"),
-                }
-            }
+            Ok(resp) => evaluate_cancel_entry_batch_response(&ordered.symbol, &oids, &resp),
             Err(e) => {
                 tracing::warn!(
                     symbol = %ordered.symbol,
-                    oid = old_oid,
+                    oids = ?oids,
                     error = %e,
-                    "cancel_order_wire failed; keeping WORKING to prevent over-fill"
+                    "cancel_orders_batch failed; keeping WORKING to prevent over-fill"
                 );
                 CancelEntryOutcome::Aborted
             }
@@ -3257,7 +3409,7 @@ impl OrderChaser {
                         fill_px
                     },
                     l2_bbo,
-                    taker_fee_bps: cfg.get_f64("taker_fee_bps", 4.5).max(0.0),
+                    taker_fee_bps: cfg.effective_fee_rates_bps().1,
                     cloid_prefix: "dust-flat",
                     max_slippage_pct: None,
                     allow_passive_fallback: false,
@@ -4017,7 +4169,7 @@ mod tests {
         assert!(db.is_asset_in_cooldown(sol.id).unwrap());
 
         // 2. Clear cooldown, place order, fill at 105.0 (above initial 99.99):
-        //    must recompute protective_stop_px from 105.0 (NOT keep stale 95.6!) and honor 2.8x ATR TP
+        //    must recompute protective_stop_px from 105.0 (NOT keep stale 95.6!) and honor 3.8x ATR TP
         //    WITHOUT forcing a 2.0 * stop_dist override!
         let eth = seed_test_asset(&db, "ETH", 1, 100.0, 0.01);
         let eth_bars: Vec<BarUpsertInput> = (0..20)
@@ -4070,8 +4222,8 @@ mod tests {
         // ATR=2.0 -> stop_dist = 2.2 * 2.0 = 4.4 -> stop = 105.0 - 4.4 = 100.60 (NOT stale 95.6!)
         assert!((recomputed_stop - 100.60).abs() < 0.05);
         assert!((pos2.protective_stop_px - recomputed_stop).abs() < 1e-6);
-        // ATR=2.0 -> tp_dist = 2.8 * 2.0 = 5.6 -> tp = 105.0 + 5.6 = 110.60 (NOT 105 + 2*4.4 = 113.8!)
-        assert!((pos2.take_profit_px - 110.60).abs() < 0.05);
+        // ATR=2.0 -> tp_dist = 3.8 * 2.0 = 7.6 -> tp = 105.0 + 7.6 = 112.60 (NOT 105 + 2*4.4 = 113.8!)
+        assert!((pos2.take_profit_px - 112.60).abs() < 0.05);
     }
 
     #[test]
@@ -5980,5 +6132,269 @@ mod tests {
             cap_order_notional_by_walk_cost(f64::NAN, 2.0, 100_000.0, 8.0, 20.0, 50_000.0, 0.05),
             (0.0, false)
         );
+    }
+
+    #[test]
+    fn test_scale_order_chaser_helpers_and_fee_hydration() {
+        let mut live_rebate_cfg = ConfigMap::new();
+        live_rebate_cfg.insert("live_exchange_maker_fee_bps", "-0.2");
+        live_rebate_cfg.insert("live_exchange_taker_fee_bps", "2.8");
+        let ccfg = ChaserConfig::from_config(&live_rebate_cfg);
+        assert!((ccfg.maker_fee_bps - (-0.2)).abs() < 1e-9);
+        assert!((ccfg.taker_fee_bps - 2.8).abs() < 1e-9);
+
+        let mut tier_cfg = ConfigMap::new();
+        tier_cfg.insert("fee_tier", "platinum");
+        tier_cfg.insert("maker_rebate_bps", "0.3");
+        let tier_ccfg = ChaserConfig::from_config(&tier_cfg);
+        assert!((tier_ccfg.maker_fee_bps - (-0.3)).abs() < 1e-9);
+        assert!((tier_ccfg.taker_fee_bps - 2.8).abs() < 1e-9);
+
+        let base_coid = "v2-scale-sol-long-1700000000";
+        let open_orders = vec![
+            json!({ "coin": "SOL", "oid": 9100u64, "cloid": derive_hl_cloid_hex(&format!("{base_coid}-0")) }),
+            json!({ "coin": "SOL", "oid": 9101u64, "cloid": derive_hl_cloid_hex(&format!("{base_coid}-1")) }),
+            json!({ "coin": "SOL", "oid": 9102u64, "cloid": derive_hl_cloid_hex(&format!("{base_coid}-2")) }),
+            json!({ "coin": "SOL", "oid": 9103u64, "cloid": derive_hl_cloid_hex(&format!("{base_coid}-3")) }),
+            json!({ "coin": "BTC", "oid": 9999u64, "cloid": derive_hl_cloid_hex("v2-btc-other-1") }),
+        ];
+        assert_eq!(
+            match_open_order_oids_for_coid(&open_orders, base_coid, 0),
+            vec![9100, 9101, 9102, 9103]
+        );
+
+        let mixed_resp = json!({
+            "status": "ok",
+            "response": {
+                "type": "cancel",
+                "data": {
+                    "statuses": [
+                        { "error": "Order was never placed, already canceled, or filled." },
+                        "success",
+                        "success",
+                        "success"
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            evaluate_cancel_entry_batch_response(
+                "SOL-USDC",
+                &[9100, 9101, 9102, 9103],
+                &mixed_resp
+            ),
+            CancelEntryOutcome::Proceed {
+                saw_filled_hint: true
+            }
+        );
+
+        let err_resp = json!({
+            "status": "ok",
+            "response": {
+                "type": "cancel",
+                "data": {
+                    "statuses": [
+                        "success",
+                        { "error": "Rate limit exceeded" }
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            evaluate_cancel_entry_batch_response("SOL-USDC", &[9100, 9101], &err_resp),
+            CancelEntryOutcome::Aborted
+        );
+    }
+
+    #[test]
+    fn test_v2_scale_order_maker_only_never_chases_and_batch_cancels_all_rungs_on_expiry() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        let sol = seed_test_asset(&db, "SOL", 3, 150.0, 0.01);
+
+        let base_coid_1 = "v2-scale-sol-long-1001";
+        let base_coid_2 = "v2-scale-sol-long-1002";
+        let cancelled_batches: Arc<Mutex<Vec<Vec<u64>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancelled_srv = Arc::clone(&cancelled_batches);
+        let order_submissions = Arc::new(Mutex::new(0usize));
+        let order_srv = Arc::clone(&order_submissions);
+        let open_orders_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let oo_srv = Arc::clone(&open_orders_payload);
+
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let act = req
+                    .json_body
+                    .pointer("/action/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if act == "cancel" {
+                    let oids: Vec<u64> = req
+                        .json_body
+                        .pointer("/action/cancels")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| c.get("o").and_then(Value::as_u64))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let statuses: Vec<Value> = oids.iter().map(|_| json!("success")).collect();
+                    cancelled_srv.lock().push(oids);
+                    return MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": { "type": "cancel", "data": { "statuses": statuses } }
+                    }));
+                }
+                *order_srv.lock() += 1;
+                return MockHttpResponse::ok_json(&json!({ "status": "ok" }));
+            }
+            let typ = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match typ {
+                "openOrders" | "frontendOpenOrders" => {
+                    MockHttpResponse::ok_json(&Value::Array(oo_srv.lock().clone()))
+                }
+                "clearinghouseState" => MockHttpResponse::ok_json(&json!({
+                    "marginSummary": { "accountValue": "5000.0" },
+                    "assetPositions": []
+                })),
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &srv.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value(
+            "wallet_address",
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+            None,
+        )
+        .unwrap();
+        db.set_config_value(
+            "private_key",
+            "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+            None,
+        )
+        .unwrap();
+        db.set_config_value("maker_only_rest_ttl_ms", "30000", None)
+            .unwrap();
+        db.set_config_value("max_alo_chase_ticks", "1", None)
+            .unwrap();
+        db.set_config_value("alo_chase_threshold_bps", "5.0", None)
+            .unwrap();
+        db.set_config_value("maker_first_low_urgency_entries", "false", None)
+            .unwrap();
+
+        let chaser = OrderChaser::new(
+            db.clone(),
+            HyperliquidHttpClient::new(5),
+            AlertEngine::new(db.clone()),
+        );
+        let cfg = db.load_config().unwrap();
+
+        // 1. Scale order is unconditionally MakerOnly and never chases/escalates on price drift
+        let pid1 = db
+            .create_working_order(&WorkingOrderInput {
+                asset_id: sol.id,
+                client_order_id: base_coid_1.to_string(),
+                side: OrderSide::Long,
+                limit_price: 149.90,
+                requested_quantity: 4.0,
+                reserved_margin_usdc: 300.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.10,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 142.0,
+                take_profit_px: Some(165.0),
+                exchange_order_id: Some("hl-9100".to_string()),
+                reason: "LIVE_BREAKOUT_SURGE".to_string(),
+            })
+            .unwrap();
+        chaser.register_scale_order_oids(pid1, vec![9100, 9101, 9101, 9102, 9103, 0]);
+        db.update_asset_live_quote(sol.id, 152.0, 152.0).unwrap();
+
+        let mut ord1 = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == pid1)
+            .unwrap();
+        assert_eq!(
+            chaser.resolve_entry_urgency(&ord1, &cfg),
+            EntryUrgency::MakerOnly
+        );
+        let drift_out = chaser.advance_working_order(&ord1).unwrap();
+        assert!(matches!(drift_out, ChaseStepOutcome::Resting { .. }));
+        assert_eq!(*order_submissions.lock(), 0);
+        assert!(cancelled_batches.lock().is_empty());
+
+        // 2. Expiry batch-cancels all 4 registered rungs in one cancel_orders_batch call
+        ord1.created_at_ms -= 35_000;
+        let exp_out = chaser.advance_working_order(&ord1).unwrap();
+        assert!(matches!(
+            exp_out,
+            ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "HL_ALO_EXPIRED_CANCELLED"
+        ));
+        assert_eq!(
+            *cancelled_batches.lock(),
+            vec![vec![9100, 9101, 9102, 9103]]
+        );
+        assert!(chaser.working_scale_oids.lock().get(&pid1).is_none());
+
+        // 3. Restart recovery: fresh OrderChaser recovers remaining rungs from openOrders by cloid
+        cancelled_batches.lock().clear();
+        let pid2 = db
+            .create_working_order(&WorkingOrderInput {
+                asset_id: sol.id,
+                client_order_id: base_coid_2.to_string(),
+                side: OrderSide::Long,
+                limit_price: 149.90,
+                requested_quantity: 4.0,
+                reserved_margin_usdc: 300.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.10,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 142.0,
+                take_profit_px: Some(165.0),
+                exchange_order_id: Some("hl-9200".to_string()),
+                reason: "OPEN_LONG".to_string(),
+            })
+            .unwrap();
+        *open_orders_payload.lock() = vec![
+            json!({ "coin": "SOL", "oid": 9201u64, "cloid": derive_hl_cloid_hex(&format!("{base_coid_2}-1")) }),
+            json!({ "coin": "SOL", "oid": 9202u64, "cloid": derive_hl_cloid_hex(&format!("{base_coid_2}-2")) }),
+            json!({ "coin": "SOL", "oid": 9203u64, "cloid": derive_hl_cloid_hex(&format!("{base_coid_2}-3")) }),
+        ];
+        let restarted_chaser = OrderChaser::new(
+            db.clone(),
+            HyperliquidHttpClient::new(5),
+            AlertEngine::new(db.clone()),
+        );
+        let mut ord2 = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.position_id == pid2)
+            .unwrap();
+        ord2.created_at_ms -= 35_000;
+        let restart_exp = restarted_chaser.advance_working_order(&ord2).unwrap();
+        assert!(matches!(
+            restart_exp,
+            ChaseStepOutcome::Cancelled { ref reason, .. } if reason == "HL_ALO_EXPIRED_CANCELLED"
+        ));
+        assert_eq!(
+            *cancelled_batches.lock(),
+            vec![vec![9200, 9201, 9202, 9203]]
+        );
+        assert_eq!(*order_submissions.lock(), 0);
     }
 }

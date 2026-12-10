@@ -877,9 +877,9 @@ pub fn compute_min_scale_in_spacing_pct(
     ref_price: f64,
     atr_opt: Option<f64>,
 ) -> f64 {
-    let maker_bps = cfg.get_f64("maker_fee_bps", 1.5).clamp(0.0, 100.0);
-    let taker_bps = cfg.get_f64("taker_fee_bps", 4.5).clamp(0.0, 100.0);
-    let round_trip_cost_pct = (maker_bps + taker_bps) / 10_000.0;
+    let (raw_maker_bps, taker_bps, rebate_bps) = cfg.effective_fee_rates_bps();
+    let maker_bps = raw_maker_bps - rebate_bps;
+    let round_trip_cost_pct = (maker_bps + taker_bps).max(0.0) / 10_000.0;
     let atr_mult = cfg.get_f64("scale_in_min_atr_mult", 0.25).clamp(0.0, 5.0);
     let floor_pct = cfg
         .get_f64("scale_in_min_spacing_bps", 15.0)
@@ -996,12 +996,12 @@ pub fn evaluate_reduce_hysteresis_gate(
             }
         }
     }
-    let maker_bps = cfg.get_f64("maker_fee_bps", 1.5).clamp(0.0, 100.0);
-    let taker_bps = cfg.get_f64("taker_fee_bps", 4.5).clamp(0.0, 100.0);
+    let (raw_maker_bps, taker_bps, rebate_bps) = cfg.effective_fee_rates_bps();
+    let maker_bps = raw_maker_bps - rebate_bps;
     let net_edge_bps = cfg
         .get_f64("reduce_min_net_edge_bps", 8.0)
         .clamp(0.0, 500.0);
-    let min_edge_pct = (maker_bps + taker_bps + net_edge_bps) / 10_000.0;
+    let min_edge_pct = ((maker_bps + taker_bps).max(0.0) + net_edge_bps) / 10_000.0;
 
     let entry_edge = ((trim_price - entry_price) / entry_price) * side.sign();
     if entry_edge + 1e-12 < min_edge_pct {
@@ -2731,7 +2731,8 @@ impl ExecutionEngine {
         } else {
             pos.current_price.max(pos.entry_price)
         };
-        let maker_fee_bps = fresh_cfg.get_f64("maker_fee_bps", 1.5).clamp(0.0, 100.0);
+        let (raw_maker_bps, _, rebate_bps) = fresh_cfg.effective_fee_rates_bps();
+        let maker_fee_bps = raw_maker_bps - rebate_bps;
         let cd_sec = cooldown_seconds.unwrap_or(300).max(0);
 
         if !is_live_exchange {
@@ -3010,8 +3011,8 @@ impl ExecutionEngine {
         {
             return Ok(None);
         }
-        let maker_fee_bps = fresh_cfg.get_f64("maker_fee_bps", 1.5).clamp(0.0, 100.0);
-        let taker_fee_bps = fresh_cfg.get_f64("taker_fee_bps", 4.5).clamp(0.0, 100.0);
+        let (raw_maker_bps, taker_fee_bps, rebate_bps) = fresh_cfg.effective_fee_rates_bps();
+        let maker_fee_bps = raw_maker_bps - rebate_bps;
         let passive_rest_sec = fresh_cfg
             .get_i64("passive_close_rest_sec", DEFAULT_PASSIVE_CLOSE_REST_SEC)
             .clamp(0, 120);
@@ -3021,7 +3022,7 @@ impl ExecutionEngine {
             let net_edge_bps = fresh_cfg
                 .get_f64("reduce_min_net_edge_bps", 8.0)
                 .clamp(0.0, 500.0);
-            let min_edge_pct = (maker_fee_bps + taker_fee_bps + net_edge_bps) / 10_000.0;
+            let min_edge_pct = ((maker_fee_bps + taker_fee_bps).max(0.0) + net_edge_bps) / 10_000.0;
             match side {
                 OrderSide::Long => {
                     let base_px = anchors
@@ -3321,7 +3322,7 @@ impl ExecutionEngine {
         let signal_exit_min_net_profit_pct = cfg
             .get_f64("signal_exit_min_net_profit_pct", 0.0025)
             .clamp(0.0, 0.50);
-        let taker_fee_bps = cfg.get_f64("taker_fee_bps", 4.5).clamp(0.0, 100.0);
+        let taker_fee_bps = cfg.effective_fee_rates_bps().1;
         let passive_rest_sec = cfg
             .get_i64("passive_close_rest_sec", DEFAULT_PASSIVE_CLOSE_REST_SEC)
             .clamp(0, 120);
@@ -4189,7 +4190,7 @@ impl ExecutionEngine {
         let twap_duration_minutes =
             cfg.get_i64("twap_duration_minutes", 15).clamp(5, 10_080) as u32;
         let twap_randomize = cfg.get_bool("twap_randomize", true);
-        let enable_scale_order_entries = cfg.get_bool("enable_scale_order_entries", false);
+        let enable_scale_order_entries = cfg.get_bool("enable_scale_order_entries", true);
         let cached_predicted_fundings = self.watcher.cached_predicted_fundings();
         let cov_bar_limit = if signal_tf == "1h" { 720 } else { 180 };
         let mut cov_bars_by_asset: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
@@ -4899,21 +4900,31 @@ impl ExecutionEngine {
                                     .and_then(Value::as_u64)
                                     .unwrap_or(0);
                                 if accepted > 0 {
-                                    let first_oid = scale_resp
+                                    let accepted_oids: Vec<u64> = scale_resp
                                         .get("acks")
                                         .and_then(Value::as_array)
-                                        .and_then(|arr| {
-                                            arr.iter().find_map(|a| {
-                                                a.get("accepted")
-                                                    .and_then(Value::as_bool)
-                                                    .filter(|&ok| ok)
-                                                    .and_then(|_| {
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter(|a| {
+                                                    a.get("accepted").and_then(Value::as_bool)
+                                                        == Some(true)
+                                                })
+                                                .filter_map(|a| {
+                                                    aegis_core::parse_hl_oid(
                                                         a.get("exchange_order_id")
-                                                            .and_then(Value::as_str)
-                                                            .map(str::to_string)
+                                                            .and_then(Value::as_str),
+                                                    )
+                                                    .or_else(|| {
+                                                        a.get("exchange_order_id")
+                                                            .and_then(Value::as_u64)
+                                                            .filter(|&o| o > 0)
                                                     })
-                                            })
-                                        });
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let first_oid =
+                                        accepted_oids.first().map(|o| format!("hl-{o}"));
                                     let pos_id_res = {
                                         let _guard = acquire_execution_lock();
                                         let res =
@@ -4944,6 +4955,8 @@ impl ExecutionEngine {
                                         res
                                     };
                                     if let Ok(pos_id) = pos_id_res {
+                                        self.chaser
+                                            .register_scale_order_oids(pos_id, accepted_oids);
                                         report.working_orders_placed += 1;
                                         report.placed_position_ids.push(pos_id);
                                         break;
@@ -5231,46 +5244,62 @@ impl ExecutionEngine {
             return true;
         }
         let mut cancels = Vec::new();
-        if let Some(oid) = pos
-            .exchange_order_id
-            .as_deref()
-            .map(str::trim)
-            .and_then(|s| s.strip_prefix("hl-").or(Some(s)))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&o| o > 0)
-        {
-            cancels.push(CancelWire {
-                a: asset.asset_index,
-                o: oid,
-            });
-        } else if wallet.trim().is_empty() {
-            tracing::warn!(
-                position_id = pos.id,
-                symbol = %asset.symbol,
-                "Working order lacks numeric exchange_order_id and wallet_address is empty in live mode; keeping WORKING"
-            );
-            return true;
-        } else {
-            match self.http.fetch_open_orders_with_metadata(&wallet, cfg) {
-                Ok(snap) => {
-                    if !snap.metadata_complete {
+        if pos.client_order_id.trim().starts_with("v2-scale-") {
+            for oid in self.chaser.collect_scale_cancel_oids(
+                pos.id,
+                &pos.client_order_id,
+                pos.exchange_order_id.as_deref(),
+                pos.chase_count,
+                cfg,
+            ) {
+                cancels.push(CancelWire {
+                    a: asset.asset_index,
+                    o: oid,
+                });
+            }
+        }
+        if cancels.is_empty() {
+            if let Some(oid) = pos
+                .exchange_order_id
+                .as_deref()
+                .map(str::trim)
+                .and_then(|s| s.strip_prefix("hl-").or(Some(s)))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&o| o > 0)
+            {
+                cancels.push(CancelWire {
+                    a: asset.asset_index,
+                    o: oid,
+                });
+            } else if wallet.trim().is_empty() {
+                tracing::warn!(
+                    position_id = pos.id,
+                    symbol = %asset.symbol,
+                    "Working order lacks numeric exchange_order_id and wallet_address is empty in live mode; keeping WORKING"
+                );
+                return true;
+            } else {
+                match self.http.fetch_open_orders_with_metadata(&wallet, cfg) {
+                    Ok(snap) => {
+                        if !snap.metadata_complete {
+                            tracing::warn!(
+                                position_id = pos.id,
+                                symbol = %asset.symbol,
+                                "openOrders metadata incomplete for unlinked WORKING order cancel; keeping WORKING (R14-M7)"
+                            );
+                            return true;
+                        }
+                        cancels = collect_coin_non_trigger_cancels(&snap, asset, None);
+                    }
+                    Err(e) => {
                         tracing::warn!(
                             position_id = pos.id,
                             symbol = %asset.symbol,
-                            "openOrders metadata incomplete for unlinked WORKING order cancel; keeping WORKING (R14-M7)"
+                            error = %e,
+                            "Failed to fetch openOrders for unlinked WORKING order; keeping WORKING"
                         );
                         return true;
                     }
-                    cancels = collect_coin_non_trigger_cancels(&snap, asset, None);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        position_id = pos.id,
-                        symbol = %asset.symbol,
-                        error = %e,
-                        "Failed to fetch openOrders for unlinked WORKING order; keeping WORKING"
-                    );
-                    return true;
                 }
             }
         }
@@ -5303,6 +5332,7 @@ impl ExecutionEngine {
                 }
             }
         }
+        self.chaser.clear_working_tracking_state(pos.id);
         false
     }
 
@@ -5318,7 +5348,7 @@ impl ExecutionEngine {
         } else {
             pos.current_price.max(pos.entry_price)
         };
-        let taker_fee_bps = cfg.get_f64("taker_fee_bps", 4.5);
+        let taker_fee_bps = cfg.effective_fee_rates_bps().1;
         let closed_qty = pos.filled_quantity;
         let fee_usdc = round_dp(exit_px * closed_qty * (taker_fee_bps / 10_000.0), 4);
         let pk = cfg.get_str("private_key", "");
@@ -5592,7 +5622,7 @@ impl ExecutionEngine {
                     } else {
                         pos.current_price.max(pos.entry_price)
                     };
-                    let taker_fee_bps = cfg.get_f64("taker_fee_bps", 4.5);
+                    let taker_fee_bps = cfg.effective_fee_rates_bps().1;
                     let qty = pos.filled_quantity;
                     let fee = round_dp(px * qty * (taker_fee_bps / 10_000.0), 4);
                     OpenPositionCloseOutcome {
@@ -7893,5 +7923,43 @@ mod tests {
         .expect("Wave 3 BTC 185->66120 discontinuity must not block SOL entry");
         assert!((wave3_qty - 1.32).abs() < 1e-9);
         assert!(wave3_ntl > 200.0);
+    }
+
+    #[test]
+    fn test_v221_effective_fee_rates_scale_spacing_and_reduce_hysteresis() {
+        let mut cfg = ConfigMap::new();
+        cfg.insert("scale_in_min_spacing_bps", "0.0");
+        cfg.insert("scale_in_min_atr_mult", "0.0");
+        cfg.insert("reduce_min_net_edge_bps", "8.0");
+        cfg.insert("scale_in_reduce_cooldown_sec", "0");
+
+        // Live signed maker rebate (-0.2 bps) + 2.8 bps taker = 2.6 bps net round-trip -> 5.2 bps min spacing
+        cfg.insert("live_exchange_maker_fee_bps", "-0.2");
+        cfg.insert("live_exchange_taker_fee_bps", "2.8");
+        let spacing = compute_min_scale_in_spacing_pct(&cfg, 100.0, None);
+        assert!((spacing * 10_000.0 - 5.2).abs() < 1e-9);
+
+        // Reduce hysteresis: 2.6 + 8.0 = 10.6 bps -> 10.0 bps rejected, 11.0 bps accepted
+        let anchors = PositionScaleAnchors::default();
+        assert!(evaluate_reduce_hysteresis_gate(
+            OrderSide::Long,
+            100.0,
+            100.100,
+            &anchors,
+            1_700_000_000_000,
+            &cfg,
+            false,
+        )
+        .is_err());
+        assert!(evaluate_reduce_hysteresis_gate(
+            OrderSide::Long,
+            100.0,
+            100.110,
+            &anchors,
+            1_700_000_000_000,
+            &cfg,
+            false,
+        )
+        .is_ok());
     }
 }

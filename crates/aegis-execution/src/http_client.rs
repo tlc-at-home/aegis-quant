@@ -1189,8 +1189,8 @@ pub fn parse_exchange_order_acks_batch(
 pub fn parse_user_fee_rates_bps(raw: &Value) -> Option<(f64, f64)> {
     let taker_rate = parse_hl_f64_opt(raw.get("userCrossRate"))?;
     let maker_rate = parse_hl_f64_opt(raw.get("userAddRate"))?;
-    let taker_bps = round_dp((taker_rate * 10_000.0).max(0.0), 4);
-    let maker_bps = round_dp((maker_rate * 10_000.0).max(0.0), 4);
+    let taker_bps = round_dp((taker_rate * 10_000.0).clamp(0.0, 100.0), 4);
+    let maker_bps = round_dp((maker_rate * 10_000.0).clamp(-5.0, 100.0), 4);
     if taker_bps.is_finite() && maker_bps.is_finite() {
         Some((maker_bps, taker_bps))
     } else {
@@ -2357,7 +2357,8 @@ impl HyperliquidHttpClient {
         db: Option<&DatabaseManager>,
         cfg: &ConfigMap,
     ) -> Result<Value> {
-        let maker_fee_bps = cfg.get_f64("maker_fee_bps", 1.5).max(0.0);
+        let (m, _, r) = cfg.effective_fee_rates_bps();
+        let maker_fee_bps = m - r;
         let orders_meta: Vec<(f64, f64, f64)> = wires
             .iter()
             .map(|w| {
@@ -4199,5 +4200,36 @@ mod tests {
                 .map(Vec::len),
             Some(4)
         );
+    }
+
+    #[test]
+    fn test_parse_user_fee_rates_bps_tiers_and_maker_rebates() {
+        // Wood tier: 1.5 bps maker / 4.5 bps taker
+        let wood = json!({
+            "userAddRate": "0.00015",
+            "userCrossRate": "0.00045"
+        });
+        assert_eq!(parse_user_fee_rates_bps(&wood), Some((1.5, 4.5)));
+
+        // Platinum tier: 0.0 bps maker / 2.8 bps taker
+        let platinum = json!({
+            "userAddRate": "0.0",
+            "userCrossRate": "0.00028"
+        });
+        assert_eq!(parse_user_fee_rates_bps(&platinum), Some((0.0, 2.8)));
+
+        // Signed maker rebate: -0.00002 -> -0.2 bps maker rebate preserved
+        let rebate = json!({
+            "userAddRate": "-0.00002",
+            "userCrossRate": "0.00028"
+        });
+        assert_eq!(parse_user_fee_rates_bps(&rebate), Some((-0.2, 2.8)));
+
+        // Clamping bounds: maker in [-5.0, 100.0], taker in [0.0, 100.0]
+        let extreme = json!({
+            "userAddRate": "-0.001",
+            "userCrossRate": "-0.0001"
+        });
+        assert_eq!(parse_user_fee_rates_bps(&extreme), Some((-5.0, 0.0)));
     }
 }

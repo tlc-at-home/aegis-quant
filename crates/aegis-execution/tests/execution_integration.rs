@@ -241,8 +241,8 @@ fn test_unified_single_cycle_and_manual_close() {
 
     let cycle = engine.run_single_cycle(true).unwrap();
     assert!(cycle.signals_evaluated >= 15);
-    assert_eq!(cycle.snapshot.risk_tier, "extreme");
-    assert!((cycle.snapshot.leverage_multiplier - 1.85).abs() < 1e-9);
+    assert_eq!(cycle.snapshot.risk_tier, "standard");
+    assert!((cycle.snapshot.leverage_multiplier - 1.00).abs() < 1e-9);
 
     // Verify sleeve views are populated
     let s1_view = db.get_sleeve_s1_view().unwrap();
@@ -7045,6 +7045,9 @@ fn test_unbounded_sum_realized_pnl_and_scale_in_reduce_caps_bars() {
         .unwrap();
 
     // 2. Test enforce_slot_spread_weight_cap (false default -> max_single_asset_weight 0.25 vs true -> capped)
+    db.set_config_value("risk_tier", "extreme", None).unwrap();
+    db.set_config_value("max_single_asset_weight", "0.25", None)
+        .unwrap();
     db.set_config_value("max_open_positions", "12", None)
         .unwrap();
     // Target weight = 0.24 (< 0.25 max_single_asset_weight, > ((1.85/12)*1.25 = 0.1927))

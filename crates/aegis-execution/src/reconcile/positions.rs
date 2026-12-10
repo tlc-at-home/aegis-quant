@@ -10,7 +10,7 @@ use crate::reconcile::ledger::{
 };
 use crate::reconcile::orders::{
     candidate_hl_cloids_for_coid, lookup_resting_entry_order_by_oid,
-    resolve_working_entry_oid_with_resting,
+    resolve_all_working_entry_oids_with_resting, resolve_working_entry_oid_with_resting,
 };
 use crate::signing::infer_tick_size;
 use crate::tpsl_sync::{sync_tpsl_batch_for_positions, TpslSyncRequest};
@@ -441,13 +441,20 @@ pub(crate) fn commit_positions_and_ledger_locked(
     if let Ok(local_ordered) = db.get_assets_ordered() {
         for o in local_ordered {
             let coin_upper = o.coin.to_ascii_uppercase();
-            let resolved_oid =
-                resolve_working_entry_oid_with_resting(&o, resting_exchange_oids, cloid_to_oid);
-            let is_resting = !close_legacy_positions
-                && resolved_oid.is_some_and(|oid| resting_exchange_oids.contains(&oid));
+            let all_resting_oids = resolve_all_working_entry_oids_with_resting(
+                &o,
+                resting_exchange_oids,
+                cloid_to_oid,
+            );
+            let resolved_oid = all_resting_oids.first().copied().or_else(|| {
+                resolve_working_entry_oid_with_resting(&o, resting_exchange_oids, cloid_to_oid)
+            });
+            let is_resting = !close_legacy_positions && !all_resting_oids.is_empty();
             if is_resting {
-                let oid = resolved_oid.unwrap();
-                handled_resting_oids.insert(oid);
+                for &oid in &all_resting_oids {
+                    handled_resting_oids.insert(oid);
+                }
+                let oid = all_resting_oids[0];
                 let canonical_eoid = format!("hl-{oid}");
                 if o.exchange_order_id.as_deref() != Some(canonical_eoid.as_str()) {
                     let _ = db.set_working_order_exchange_id(o.position_id, &canonical_eoid);
