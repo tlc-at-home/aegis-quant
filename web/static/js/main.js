@@ -81,7 +81,7 @@ import {
 } from '/js/modals.js';
 
 function updateRiskTierButtons(activeTier) {
-  const norm = String(activeTier || 'extreme').toLowerCase();
+  const norm = String(activeTier || 'standard').toLowerCase();
   document.querySelectorAll('.tier-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-tier') === norm);
   });
@@ -96,7 +96,7 @@ function renderHealthAndTopBar(health, dash) {
   const platformVer =
     (health && health.platform_version) ||
     (activeDash && activeDash.platform_version) ||
-    '2.2.0';
+    '2.2.1';
   const verPill = getEl('platform-version-pill');
   if (verPill) verPill.textContent = `v${platformVer}`;
 
@@ -250,7 +250,7 @@ function renderHealthAndTopBar(health, dash) {
     (activeDash && activeDash.risk_tier) ||
     (activeDash && activeDash.snapshot && activeDash.snapshot.risk_tier) ||
     (health && health.risk_tier) ||
-    'extreme';
+    'standard';
   updateRiskTierButtons(tier);
 }
 
@@ -414,9 +414,9 @@ function renderKpiCards(dash, force = false) {
   const netNotional = Number(snap.net_notional_usdc ?? 0.0);
   const grossLev = Number(snap.gross_leverage_x ?? 0.0);
   const netLev = Number(snap.net_leverage_x ?? 0.0);
-  const tier = String(snap.risk_tier || dash.risk_tier || 'extreme').toUpperCase();
+  const tier = String(snap.risk_tier || dash.risk_tier || 'standard').toUpperCase();
   const mult = Number(
-    snap.leverage_multiplier ?? dash.target_leverage_multiplier ?? 1.85
+    snap.leverage_multiplier ?? dash.target_leverage_multiplier ?? 1.0
   );
   const breadth = Number(snap.market_breadth_bull ?? 0.5);
   const beta = Number(snap.market_beta_exposure ?? 0.0);

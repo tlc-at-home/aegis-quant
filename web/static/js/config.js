@@ -52,6 +52,9 @@ const PRIORITY_CONFIG_KEYS = [
   'twap_randomize',
   'enable_scale_order_entries',
   'walk_cost_impact_coeff_bps',
+  'fee_tier',
+  'maker_rebate_bps',
+  'backtest_maker_volume_share_pct',
   'enable_funding_hold_cost_gate',
   'expected_directional_hold_hours',
   'funding_exit_timing_enabled',
@@ -182,6 +185,9 @@ export function classifyConfigKeyCategory(key) {
     k.startsWith('enable_twap_') ||
     k.startsWith('twap_') ||
     k === 'enable_scale_order_entries' ||
+    k === 'fee_tier' ||
+    k === 'maker_rebate_bps' ||
+    k === 'backtest_maker_volume_share_pct' ||
     k.startsWith('walk_cost_') ||
     k.startsWith('max_alo_') ||
     k.startsWith('alo_') ||
@@ -307,6 +313,8 @@ function buildInlineConfigControlNode(row, idPrefix, rowIdx = 0) {
     enumOptions = ['disjunctive', 'bear_conjunctive', 'conjunctive'];
   } else if (key === 'beta_neutralization_mode') {
     enumOptions = ['subspace_projection', 'btc_hedge_leg', 'beta_tilt'];
+  } else if (key === 'fee_tier') {
+    enumOptions = ['wood', 'bronze', 'silver', 'gold', 'platinum', 'diamond', 'custom'];
   } else if (vtype === 'bool' || val === 'true' || val === 'false') {
     enumOptions = ['true', 'false'];
   }

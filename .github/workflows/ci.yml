@@ -2,9 +2,9 @@ name: Aegis Quant Rust CI Pipeline
 
 on:
   push:
-    branches: [ main, v2.0, v2.1, v2.2 ]
+    branches: [ main, 'v*' ]
   pull_request:
-    branches: [ main, v2.0, v2.1, v2.2 ]
+    branches: [ main, 'v*' ]
 
 permissions:
   contents: read
@@ -78,6 +78,10 @@ jobs:
               node --input-type=module --check < "$f"
             done
           fi
+      - name: Deployment Script Syntax Verification
+        run: |
+          bash -n deploy/bootstrap_vm.sh
+          bash -n deploy/upgrade_vm.sh
       - name: Provision MariaDB CI User & Test Database Grants
         run: |
           sudo apt-get update -qq
@@ -104,11 +108,11 @@ jobs:
       - name: Check Code Formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy Linter
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Workspace Unit & Integration Tests (Enforce >= 329 Tests)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Workspace Unit & Integration Tests (Enforce >= 340 Tests)
         run: |
           set -o pipefail
-          cargo test --workspace -- --test-threads=4 | tee /tmp/aegis_test_output.txt
+          cargo test --workspace --locked -- --test-threads=4 | tee /tmp/aegis_test_output.txt
           TOTAL=$(python3 -c '
           import re
           with open("/tmp/aegis_test_output.txt") as f:
@@ -116,9 +120,9 @@ jobs:
           counts = [int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed; 0 failed", text)]
           total = sum(counts)
           print(total)
-          if total < 329:
-              raise SystemExit(f"Expected >= 329 passing workspace tests, observed {total}")
+          if total < 340:
+              raise SystemExit(f"Expected >= 340 passing workspace tests, observed {total}")
           ')
           echo "Verified ${TOTAL} passing workspace tests"
       - name: Build Optimized Release Binary
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked

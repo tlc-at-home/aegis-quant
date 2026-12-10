@@ -1324,7 +1324,7 @@ export function renderVaultReadinessCard(dash) {
   );
 
   const stopAtr = getConfigFloatFromDash(dash, 'protective_stop_atr_mult', 2.2);
-  const tpAtr = getConfigFloatFromDash(dash, 'take_profit_atr_mult', 2.8);
+  const tpAtr = getConfigFloatFromDash(dash, 'take_profit_atr_mult', 3.8);
   const attachedTpsl = Number(dash?.attached_tpsl_order_count ?? 0);
   const tpslItem = createReadinessItem(
     'Hard SL/TP Orders',
