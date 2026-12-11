@@ -1834,4 +1834,19 @@ mod tests {
         assert!(validate_config_key_value("backtest_maker_volume_share_pct", "-0.1").is_err());
         assert!(validate_config_key_value("backtest_maker_volume_share_pct", "100.1").is_err());
     }
+
+    #[test]
+    fn test_validate_s4_carry_pair_and_emergency_stop_config_keys() {
+        assert!(validate_config_key_value("carry_pair_sl_pct", "0.030").is_ok());
+        assert!(validate_config_key_value("carry_pair_sl_pct", "0.0").is_ok());
+        assert!(validate_config_key_value("carry_pair_sl_pct", "0.15").is_ok());
+        assert!(validate_config_key_value("carry_pair_sl_pct", "-0.001").is_err());
+        assert!(validate_config_key_value("carry_pair_sl_pct", "0.151").is_err());
+
+        assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.060").is_ok());
+        assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.02").is_ok());
+        assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.25").is_ok());
+        assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.019").is_err());
+        assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.251").is_err());
+    }
 }

@@ -18,7 +18,7 @@ use crate::event_reversion::{
 };
 use crate::features::{BarCloseCache, CarryLegState, CycleFeatureCache};
 use crate::funding_forecast::{
-    compute_premium_index, forecast_hourly_funding, FundingForecastInputs,
+    compute_premium_index_opt, forecast_hourly_funding, FundingForecastInputs,
 };
 use crate::trend_breakout::evaluate_sleeve_s2_with_features;
 use aegis_core::{
@@ -43,6 +43,9 @@ pub struct SignalCycleOutput {
     pub s4_gross_weight: f64,
     pub total_gross_weight: f64,
     pub total_net_weight: f64,
+    /// Maps each non-conflicted active carry leg `asset_id` to its paired `partner_asset_id`.
+    #[serde(default)]
+    pub carry_partner_by_asset: HashMap<i64, i64>,
 }
 
 /// Optional portfolio-level context passed into [`SignalEngine::evaluate_cycle_with_portfolio_context`].
@@ -56,6 +59,9 @@ pub struct PortfolioCycleContext {
     pub venue_predicted_funding_by_asset: HashMap<i64, f64>,
     /// Optional explicit cycle timestamp (epoch ms); falls back to bar/asset timestamps when `None`.
     pub now_ms: Option<i64>,
+    /// `true` when `mark_price` and `oracle_price` are independent live venue feeds.
+    /// Left `false` in OHLCV backtests where `mark_price == oracle_price == close`.
+    pub has_live_oracle_premium: bool,
 }
 
 /// Primary Aegis Quant v2.0 Multi-Sleeve Signal Engine.
@@ -244,10 +250,14 @@ impl SignalEngine {
                     let venue_pred = portfolio_ctx
                         .and_then(|p| p.venue_predicted_funding_by_asset.get(&asset.id).copied())
                         .filter(|v| v.is_finite());
+                    let live_premium = portfolio_ctx
+                        .is_some_and(|p| p.has_live_oracle_premium)
+                        .then(|| compute_premium_index_opt(asset.mark_price, asset.oracle_price))
+                        .flatten();
                     forecast_hourly_funding(&FundingForecastInputs {
                         spot_funding: asset.funding_rate_hourly,
                         ewma_24h,
-                        premium_index: compute_premium_index(asset.mark_price, asset.oracle_price),
+                        premium_index: live_premium,
                         oi_change_1h_pct: oi_chg,
                         venue_predicted_funding: venue_pred,
                     })
@@ -487,9 +497,13 @@ impl SignalEngine {
             .map(|leg| leg.asset_id)
             .collect();
 
+        let mut carry_partner_by_asset: HashMap<i64, i64> = HashMap::new();
         for leg in carry_legs {
             if conflicted_carry_ids.contains(&leg.asset_id) {
                 continue;
+            }
+            if let Some(partner_id) = leg.partner_asset_id {
+                carry_partner_by_asset.insert(leg.asset_id, partner_id);
             }
             let symbol = assets
                 .iter()
@@ -639,6 +653,7 @@ impl SignalEngine {
             s4_gross_weight: round_dp(s4_gross, 4),
             total_gross_weight: round_dp(total_gross, 4),
             total_net_weight: round_dp(total_net, 4),
+            carry_partner_by_asset,
         }
     }
 
@@ -3060,5 +3075,140 @@ mod tests {
         assert_eq!(engine.oi_change_1h_pct(42), None);
         engine.record_open_interest(42, t0 + 3_600_000, 8_800_000.0);
         assert!((engine.oi_change_1h_pct(42).unwrap() - (-0.12)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_signal_engine_carry_partner_map_and_live_oracle_premium_flag() {
+        let mut long_leg = sample_asset(101, "SOL", 150.0, 150.0, -0.0012, 30_000_000.0);
+        long_leg.open_interest_usdc = 25_000_000.0;
+        let mut short_leg = sample_asset(102, "AVAX", 35.0, 35.0, 0.0014, 28_000_000.0);
+        short_leg.open_interest_usdc = 22_000_000.0;
+        let mut neutral = sample_asset(103, "BTC", 90_000.0, 90_000.0, 0.00001, 80_000_000.0);
+        neutral.open_interest_usdc = 60_000_000.0;
+
+        let mut sol_bars = build_trend_bars(101, 150.0, 0.0, 25, 1.0);
+        for b in &mut sol_bars {
+            b.funding_rate = -0.0012;
+        }
+        let mut avax_bars = build_trend_bars(102, 35.0, 0.0, 25, 1.0);
+        for b in &mut avax_bars {
+            b.funding_rate = 0.0014;
+        }
+        let mut bars_by_asset = HashMap::new();
+        bars_by_asset.insert(101, sol_bars);
+        bars_by_asset.insert(102, avax_bars);
+        bars_by_asset.insert(103, build_trend_bars(103, 90_000.0, 0.0, 25, 1.0));
+
+        let carry_cfg = AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: true,
+                budget: 0.16,
+                min_spread_bps: 10.0,
+                min_oi_usdc: 15_000_000.0,
+                min_day_volume_usdc: 2_000_000.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let carry_engine = SignalEngine::new(carry_cfg);
+        let carry_out = carry_engine.evaluate_universe(
+            &[long_leg.clone(), short_leg.clone(), neutral.clone()],
+            &bars_by_asset,
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(carry_out.carry_partner_by_asset.get(&101), Some(&102));
+        assert_eq!(carry_out.carry_partner_by_asset.get(&102), Some(&101));
+        assert!(!carry_out.carry_partner_by_asset.contains_key(&103));
+
+        // Verify live oracle premium gating on PortfolioCycleContext
+        let s1_cfg = AllocatorConfig {
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            enable_funding_forecast_model: true,
+            ..Default::default()
+        };
+        let s1_engine = SignalEngine::new(s1_cfg);
+        let mut prem_btc = sample_asset(1, "BTC", 90_000.0, 90_000.0, 0.00010, 80_000_000.0);
+        prem_btc.oracle_price = 90_000.0;
+        let mut prem_sol = sample_asset(2, "SOL", 100.5, 100.0, 0.00010, 30_000_000.0);
+        // +50 bps live mark-vs-oracle premium
+        prem_sol.oracle_price = 100.0;
+
+        let mut prem_bars = HashMap::new();
+        let mut b1 = build_trend_bars(1, 90_000.0, 0.0, 25, 1.0);
+        for b in &mut b1 {
+            b.funding_rate = 0.00010;
+        }
+        let mut b2 = build_trend_bars(2, 100.0, 0.0, 25, 1.0);
+        for b in &mut b2 {
+            b.funding_rate = 0.00010;
+        }
+        prem_bars.insert(1, b1);
+        prem_bars.insert(2, b2);
+
+        let ctx_no_prem = PortfolioCycleContext {
+            has_live_oracle_premium: false,
+            ..Default::default()
+        };
+        let out_no_prem = s1_engine.evaluate_cycle_with_portfolio_context(
+            &[prem_btc.clone(), prem_sol.clone()],
+            &prem_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_no_prem,
+        );
+        let s1_sol_no_prem = out_no_prem
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 2)
+            .unwrap();
+
+        let ctx_live_prem = PortfolioCycleContext {
+            has_live_oracle_premium: true,
+            ..Default::default()
+        };
+        let out_live_prem = s1_engine.evaluate_cycle_with_portfolio_context(
+            &[prem_btc.clone(), prem_sol.clone()],
+            &prem_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_live_prem,
+        );
+        let s1_sol_live_prem = out_live_prem
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 2)
+            .unwrap();
+
+        // With live oracle premium enabled, +50 bps mark>oracle premium yields positive clamped
+        // forecast (0.005 - 0.0005)/8 = 0.0005625 >> spot/ewma (0.00010), lowering s1_carry_score.
+        assert!(
+            s1_sol_no_prem.s1_carry_score > s1_sol_live_prem.s1_carry_score + 0.1,
+            "has_live_oracle_premium=false ({}) must ignore mark-vs-oracle premium while true ({}) uses it",
+            s1_sol_no_prem.s1_carry_score,
+            s1_sol_live_prem.s1_carry_score
+        );
+
+        // Changing oracle_price when has_live_oracle_premium=false must have zero effect on s1_carry_score
+        prem_sol.oracle_price = 100.5;
+        let out_no_prem_flat = s1_engine.evaluate_cycle_with_portfolio_context(
+            &[prem_btc, prem_sol],
+            &prem_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_no_prem,
+        );
+        let s1_sol_no_prem_flat = out_no_prem_flat
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 2)
+            .unwrap();
+        assert!((s1_sol_no_prem.s1_carry_score - s1_sol_no_prem_flat.s1_carry_score).abs() < 1e-12);
     }
 }

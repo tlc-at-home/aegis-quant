@@ -73,6 +73,8 @@ const PRIORITY_CONFIG_KEYS = [
   'carry_spread_compress_exit_ratio',
   'carry_flip_exit_hours',
   'carry_sl_pct',
+  'carry_pair_sl_pct',
+  'carry_leg_emergency_sl_pct',
   'carry_unhedged_max_hold_hours',
   'carry_max_pair_beta_gap',
   'carry_min_oi_usdc',

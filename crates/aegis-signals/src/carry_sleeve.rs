@@ -51,9 +51,15 @@ pub struct CarrySleeveConfig {
     /// Exit after the pair spread has been non-positive for this many hours.
     #[serde(default = "default_flip_exit_hours")]
     pub flip_exit_hours: f64,
-    /// Basis stop-loss distance for carry legs (consumed by the risk engine).
+    /// Basis stop-loss distance for carry legs (legacy, retained for backwards compatibility).
     #[serde(default = "default_sl_pct")]
     pub sl_pct: f64,
+    /// Combined pair net-PnL stop-loss fraction of average leg notional (`0.0` disables).
+    #[serde(default = "default_pair_sl_pct")]
+    pub pair_sl_pct: f64,
+    /// Fixed-fractional exchange-native single-leg catastrophe stop-loss distance.
+    #[serde(default = "default_leg_emergency_sl_pct")]
+    pub leg_emergency_sl_pct: f64,
     /// Maximum age (hours) for a carry leg left without a hedge partner (`0.0` disables eviction).
     #[serde(default = "default_unhedged_max_hold_hours")]
     pub unhedged_max_hold_hours: f64,
@@ -107,6 +113,14 @@ fn default_sl_pct() -> f64 {
     0.018
 }
 
+fn default_pair_sl_pct() -> f64 {
+    0.030
+}
+
+fn default_leg_emergency_sl_pct() -> f64 {
+    0.060
+}
+
 fn default_unhedged_max_hold_hours() -> f64 {
     2.0
 }
@@ -126,6 +140,8 @@ impl Default for CarrySleeveConfig {
             spread_compress_exit_ratio: default_spread_compress_exit_ratio(),
             flip_exit_hours: default_flip_exit_hours(),
             sl_pct: default_sl_pct(),
+            pair_sl_pct: default_pair_sl_pct(),
+            leg_emergency_sl_pct: default_leg_emergency_sl_pct(),
             unhedged_max_hold_hours: default_unhedged_max_hold_hours(),
         }
     }
@@ -156,6 +172,10 @@ impl CarrySleeveConfig {
                 .clamp(0.1, 0.95),
             flip_exit_hours: cfg.get_f64("carry_flip_exit_hours", 2.0).clamp(0.5, 24.0),
             sl_pct: cfg.get_f64("carry_sl_pct", 0.018).clamp(0.005, 0.10),
+            pair_sl_pct: cfg.get_f64("carry_pair_sl_pct", 0.030).clamp(0.0, 0.15),
+            leg_emergency_sl_pct: cfg
+                .get_f64("carry_leg_emergency_sl_pct", 0.060)
+                .clamp(0.02, 0.25),
             unhedged_max_hold_hours: cfg
                 .get_f64("carry_unhedged_max_hold_hours", 2.0)
                 .clamp(0.0, 72.0),
@@ -742,6 +762,8 @@ mod tests {
         assert!((d.spread_compress_exit_ratio - 0.50).abs() < 1e-12);
         assert!((d.flip_exit_hours - 2.0).abs() < 1e-12);
         assert!((d.sl_pct - 0.018).abs() < 1e-12);
+        assert!((d.pair_sl_pct - 0.030).abs() < 1e-12);
+        assert!((d.leg_emergency_sl_pct - 0.060).abs() < 1e-12);
         assert!((d.unhedged_max_hold_hours - 2.0).abs() < 1e-12);
         assert!((d.budget - 0.15).abs() < 1e-12);
 
@@ -755,6 +777,8 @@ mod tests {
         cm.insert("carry_spread_compress_exit_ratio", "0.99");
         cm.insert("carry_flip_exit_hours", "0.1");
         cm.insert("carry_sl_pct", "0.5");
+        cm.insert("carry_pair_sl_pct", "0.5");
+        cm.insert("carry_leg_emergency_sl_pct", "0.5");
         cm.insert("carry_unhedged_max_hold_hours", "100");
         let c = CarrySleeveConfig::from_config_map(&cm);
         assert!((c.min_spread_bps - 0.1).abs() < 1e-12);
@@ -763,7 +787,16 @@ mod tests {
         assert!((c.spread_compress_exit_ratio - 0.95).abs() < 1e-12);
         assert!((c.flip_exit_hours - 0.5).abs() < 1e-12);
         assert!((c.sl_pct - 0.10).abs() < 1e-12);
+        assert!((c.pair_sl_pct - 0.15).abs() < 1e-12);
+        assert!((c.leg_emergency_sl_pct - 0.25).abs() < 1e-12);
         assert!((c.unhedged_max_hold_hours - 72.0).abs() < 1e-12);
+
+        let mut cm_lo = ConfigMap::new();
+        cm_lo.insert("carry_pair_sl_pct", "-0.1");
+        cm_lo.insert("carry_leg_emergency_sl_pct", "0.001");
+        let c_lo = CarrySleeveConfig::from_config_map(&cm_lo);
+        assert!((c_lo.pair_sl_pct - 0.0).abs() < 1e-12);
+        assert!((c_lo.leg_emergency_sl_pct - 0.02).abs() < 1e-12);
 
         // Serde defaults fill missing v2.2 keys
         let parsed: CarrySleeveConfig = serde_json::from_str("{}").unwrap();
