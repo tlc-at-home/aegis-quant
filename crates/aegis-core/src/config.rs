@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "2.2.1";
+pub const PLATFORM_VERSION: &str = "2.2.2";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
 /// Seeded by default at `Standard (1.00x)` per Rev 3.1 architecture spec.
@@ -532,7 +532,7 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "2.2.1", "string", "Aegis Quant v2.2.1 Modular Multi-Sleeve Engine"),
+        ("platform_version", "2.2.2", "string", "Aegis Quant v2.2.2 Modular Multi-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
         ("trading_run_mode_reason", "", "string", "Operator reason or audit note for the latest trading_run_mode transition"),
@@ -1608,7 +1608,7 @@ mod tests {
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
         // Tier-1 & R14-H1 updated seed defaults
-        assert_eq!(find("platform_version"), Some("2.2.1"));
+        assert_eq!(find("platform_version"), Some("2.2.2"));
         assert_eq!(find("risk_capital_cap_usdc"), Some("1000.0"));
         assert_eq!(find("risk_capital_cap_updated_at_ms"), Some("0"));
         assert_eq!(find("max_single_asset_weight"), Some("0.15"));
@@ -2430,7 +2430,7 @@ mod tests {
         let cfg = ConfigMap::from_defaults();
         assert_eq!(cfg.risk_tier(), RiskTier::Standard);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "2.2.1");
+        assert_eq!(cfg.get_str("platform_version", ""), "2.2.2");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
     }
 
