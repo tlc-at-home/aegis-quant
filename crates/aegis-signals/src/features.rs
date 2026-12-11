@@ -45,7 +45,8 @@ pub fn funding_ewma_alpha_for_bar_hours(bar_hours: f64) -> f64 {
     }
 }
 
-/// Causal wall-clock 24h-span EWMA of hourly funding using inferred bar duration (`infer_bar_hours`).
+/// Causal legacy-1h-span EWMA of hourly funding (`alpha = 2 / 25` per bar), preserved bit-for-bit
+/// with `v2.2.1` for S1 fallback parity (`carry_momentum`).
 ///
 /// Live candles are upserted with `funding_rate = 0.0` until the funding backfill populates them,
 /// so a bar whose `|funding_rate| <= 1e-12` is treated as unpopulated:
@@ -54,6 +55,11 @@ pub fn funding_ewma_alpha_for_bar_hours(bar_hours: f64) -> f64 {
 /// - Otherwise the EWMA seeds on the first non-zero print (skipping leading `0.0` bars) and
 ///   steps causally across subsequent populated bars.
 pub fn compute_funding_ewma(bars: &[OhlcvBar], spot: f64) -> f64 {
+    compute_funding_ewma_with_bar_hours(bars, spot, 1.0)
+}
+
+/// Causal wall-clock 24h-span EWMA of hourly funding using inferred bar duration (`infer_bar_hours`).
+pub fn compute_funding_ewma_wall_clock(bars: &[OhlcvBar], spot: f64) -> f64 {
     let bar_hours = if bars.is_empty() {
         1.0
     } else {
@@ -1004,7 +1010,10 @@ pub struct PrecomputedAssetFeatures {
     pub unfloored_atr_1h: f64,
     pub er_12h: Option<f64>,
     pub er_24h: Option<f64>,
+    /// Legacy per-bar funding EWMA (`alpha = 2 / 25`, bit-for-bit `v2.2.1` for S1).
     pub funding_ewma_hourly: f64,
+    /// Wall-clock 24h-span funding EWMA (`alpha = 1 - (23/25)^bar_hours` when normalized, for S4).
+    pub funding_ewma_24h_hourly: f64,
     /// Expected hourly funding `0.25 * spot + 0.75 * funding_ewma_hourly`.
     pub funding_expected_hourly: f64,
     /// Trailing 1h fractional open-interest change (`None` until 1h of OI history exists).
@@ -1213,12 +1222,14 @@ impl CycleFeatureCache {
                 }
             }
 
+            let funding_ewma_hourly =
+                compute_funding_ewma_with_bar_hours(bars, asset.funding_rate_hourly, 1.0);
             let ewma_bar_hours = if wall_clock_normalize_indicators {
                 cached.bar_hours
             } else {
                 1.0
             };
-            let funding_ewma_hourly = compute_funding_ewma_with_bar_hours(
+            let funding_ewma_24h_hourly = compute_funding_ewma_with_bar_hours(
                 bars,
                 asset.funding_rate_hourly,
                 ewma_bar_hours,
@@ -1271,6 +1282,7 @@ impl CycleFeatureCache {
                     er_12h,
                     er_24h,
                     funding_ewma_hourly,
+                    funding_ewma_24h_hourly,
                     funding_expected_hourly,
                     oi_change_1h_pct,
                 },
@@ -1575,14 +1587,18 @@ mod tests {
             mk_series(1, "4h", 14_400_000, &[100.0; 2]),
             &[0.00010, 0.00050],
         );
-        let ewma_1h = compute_funding_ewma(&bars_1h, 0.0);
-        let ewma_4h = compute_funding_ewma(&bars_4h, 0.0);
+        let ewma_1h = compute_funding_ewma_wall_clock(&bars_1h, 0.0);
+        let ewma_4h = compute_funding_ewma_wall_clock(&bars_4h, 0.0);
         assert!(
             (ewma_1h - ewma_4h).abs() < 1e-15,
             "4x 1h steps ({ewma_1h}) must match 1x 4h step ({ewma_4h}) for equal half-life"
         );
+        // Legacy compute_funding_ewma stays fixed at 2/25 per bar for S1 v2.2.1 parity
+        let legacy_unnorm = 0.00010 + FUNDING_EWMA_ALPHA_1H * (0.00050 - 0.00010);
+        assert!((compute_funding_ewma(&bars_4h, 0.0) - legacy_unnorm).abs() < 1e-15);
 
-        // 3. CycleFeatureCache::build_with_options respects wall_clock_normalize_indicators toggle
+        // 3. CycleFeatureCache::build_with_options keeps legacy S1 funding_ewma_hourly fixed at 2/25
+        //    while funding_ewma_24h_hourly (for S4) respects wall_clock_normalize_indicators toggle
         let mut map = HashMap::new();
         map.insert(1, bars_4h.clone());
         let mut asset = mk_asset(1, "SOL", 100.0, 20_000_000.0, 20.0);
@@ -1595,7 +1611,10 @@ mod tests {
             &mut cache_norm,
             true,
         );
-        assert!((f_norm.per_asset[&1].funding_ewma_hourly - ewma_4h).abs() < 1e-15);
+        assert!((f_norm.per_asset[&1].funding_ewma_24h_hourly - ewma_4h).abs() < 1e-15);
+        assert!((f_norm.per_asset[&1].funding_ewma_hourly - legacy_unnorm).abs() < 1e-15);
+        let expected_s1_legacy = compute_funding_expected_hourly(0.00050, legacy_unnorm);
+        assert!((f_norm.per_asset[&1].funding_expected_hourly - expected_s1_legacy).abs() < 1e-15);
 
         let mut cache_unnorm = BarCloseCache::new();
         let f_unnorm = CycleFeatureCache::build_with_options(
@@ -1604,7 +1623,7 @@ mod tests {
             &mut cache_unnorm,
             false,
         );
-        let legacy_unnorm = 0.00010 + FUNDING_EWMA_ALPHA_1H * (0.00050 - 0.00010);
+        assert!((f_unnorm.per_asset[&1].funding_ewma_24h_hourly - legacy_unnorm).abs() < 1e-15);
         assert!((f_unnorm.per_asset[&1].funding_ewma_hourly - legacy_unnorm).abs() < 1e-15);
     }
 
@@ -1681,6 +1700,7 @@ mod tests {
         let feat0 = &f0.per_asset[&7];
         // Unpopulated bars -> EWMA falls back to spot; expected = spot
         assert!((feat0.funding_ewma_hourly - 0.00008).abs() < 1e-15);
+        assert!((feat0.funding_ewma_24h_hourly - 0.00008).abs() < 1e-15);
         assert!((feat0.funding_expected_hourly - 0.00008).abs() < 1e-15);
         assert_eq!(feat0.oi_change_1h_pct, None);
 
