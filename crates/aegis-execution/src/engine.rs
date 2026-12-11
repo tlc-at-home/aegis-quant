@@ -3914,6 +3914,7 @@ impl ExecutionEngine {
         )?;
 
         // 1B. Auto-close unhedged Sleeve 4 CARRY_PAIR legs older than carry_unhedged_max_hold_hours
+        let mut closed_unhedged_carry_assets: HashSet<i64> = HashSet::new();
         let carry_unhedged_max_hold_hours = cfg_exit
             .get_f64("carry_unhedged_max_hold_hours", 2.0)
             .clamp(0.0, 72.0);
@@ -3945,6 +3946,19 @@ impl ExecutionEngine {
                     Ok(close_res) if close_res.final_status != "OPEN" => {
                         report.positions_closed += 1;
                         report.closed_position_ids.push(close_res.position_id);
+                        if let Some(aid) = held_for_exits
+                            .iter()
+                            .find(|h| h.position_id == pid)
+                            .map(|h| h.asset_id)
+                            .or_else(|| {
+                                ordered_for_exits
+                                    .iter()
+                                    .find(|o| o.position_id == pid)
+                                    .map(|o| o.asset_id)
+                            })
+                        {
+                            closed_unhedged_carry_assets.insert(aid);
+                        }
                     }
                     Ok(_) => {}
                     Err(e) if is_benign_closed_or_cancelled_race(&e) => {}
@@ -4329,16 +4343,81 @@ impl ExecutionEngine {
             let is_carry_hedge_leg = is_carry_hedge_signal(sig);
             let is_confirmed_flip =
                 sig.rebalance_action == ACTION_FLIP && flipped_symbols.contains(&sig.asset_id);
-            if !is_scale_in_action
-                && is_carry_sig
-                && !is_carry_hedge_leg
-                && !has_capacity_for_new_carry_pair(
-                    active_asset_count,
-                    report.working_orders_placed,
-                    max_open_positions,
-                )
-            {
-                continue;
+            if !is_scale_in_action && is_carry_sig {
+                let partner_id_opt = signal_out
+                    .carry_partner_by_asset
+                    .get(&sig.asset_id)
+                    .copied();
+                if closed_unhedged_carry_assets.contains(&sig.asset_id)
+                    || partner_id_opt.is_some_and(|pid| closed_unhedged_carry_assets.contains(&pid))
+                {
+                    continue;
+                }
+                if !is_carry_hedge_leg {
+                    let Some(partner_id) = partner_id_opt else {
+                        continue;
+                    };
+                    let sig_sign = if sig.target_weight > 0.0 {
+                        1.0
+                    } else if sig.target_weight < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let partner_active_opposite = sig_sign != 0.0
+                        && (all_held.iter().any(|h| {
+                            h.asset_id == partner_id
+                                && carry_pids.contains(&h.position_id)
+                                && OrderSide::parse(&h.side)
+                                    .ok()
+                                    .is_some_and(|s| s.sign() * sig_sign < 0.0)
+                        }) || all_ordered.iter().any(|o| {
+                            o.asset_id == partner_id
+                                && carry_pids.contains(&o.position_id)
+                                && OrderSide::parse(&o.side)
+                                    .ok()
+                                    .is_some_and(|s| s.sign() * sig_sign < 0.0)
+                        }));
+                    if !partner_active_opposite {
+                        if !has_capacity_for_new_carry_pair(
+                            active_asset_count,
+                            report.working_orders_placed,
+                            max_open_positions,
+                        ) {
+                            continue;
+                        }
+                        if !asset_map.contains_key(&partner_id)
+                            || all_held.iter().any(|h| h.asset_id == partner_id)
+                            || all_ordered.iter().any(|o| o.asset_id == partner_id)
+                        {
+                            continue;
+                        }
+                        let partner_signal_openable = signal_out.signals.iter().any(|p| {
+                            p.asset_id == partner_id
+                                && p.rebalance_action != ACTION_COOLDOWN_BLOCKED
+                                && (p.rebalance_action == ACTION_OPEN_LONG
+                                    || p.rebalance_action == ACTION_OPEN_SHORT)
+                                && p.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR)
+                                && sig.target_weight * p.target_weight < 0.0
+                        });
+                        if !partner_signal_openable {
+                            continue;
+                        }
+                        match self.db.is_asset_in_cooldown(partner_id) {
+                            Ok(false) => {}
+                            Ok(true) => continue,
+                            Err(err) => {
+                                tracing::error!(
+                                    asset_id = asset.id,
+                                    partner_asset_id = partner_id,
+                                    error = %err,
+                                    "is_asset_in_cooldown DB check for carry partner failed; failing closed"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             if let Some(weakest_idx) = frozen_weakest_sleeve {
                 if !is_carry_hedge_leg
@@ -8119,5 +8198,179 @@ mod tests {
             false,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_s4_unhedged_timeout_suppresses_stale_partner_and_partner_cooldown_blocks_orphan_leg1() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+        let engine = ExecutionEngine::new(db.clone());
+        db.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+        db.set_config_value("carry_unhedged_max_hold_hours", "2.0", None)
+            .unwrap();
+        db.set_config_value("min_entry_interval_sec", "0", None)
+            .unwrap();
+        db.set_config_value("funding_entry_timing_enabled", "false", None)
+            .unwrap();
+
+        let seed_asset = |coin: &str, idx: u32, px: f64, fr: f64| -> ExchangeAsset {
+            let aid = db
+                .upsert_exchange_asset(&AssetUpsertInput {
+                    raw_symbol_or_coin: coin.to_string(),
+                    asset_index: idx,
+                    sz_decimals: 2,
+                    tick_size: 0.01,
+                    lot_step_size: 0.01,
+                    max_leverage: 10.0,
+                    mark_price: px,
+                    mid_price: px,
+                    oracle_price: px,
+                    funding_rate_hourly: fr,
+                    day_volume_usdc: 30_000_000.0,
+                    open_interest_usdc: 25_000_000.0,
+                    prev_day_price: px,
+                    is_core_eligible: true,
+                    is_event_eligible: true,
+                    is_priority_watched: true,
+                })
+                .unwrap();
+            db.get_asset_by_id(aid).unwrap().unwrap()
+        };
+
+        let btc = seed_asset("BTC", 0, 50_000.0, -0.0005);
+        let eth = seed_asset("ETH", 1, 2_500.0, 0.0005);
+        let sol = seed_asset("SOL", 2, 150.0, -0.0005);
+        let avax = seed_asset("AVAX", 3, 25.0, 0.0005);
+
+        let mk_carry_sig = |asset: &ExchangeAsset, target_w: f64, cur_w: f64, action: &str| {
+            let mut sig = mk_test_sig(asset.id, target_w, Some(TRIGGER_CARRY_PAIR));
+            sig.symbol = asset.symbol.clone();
+            sig.coin = asset.coin.clone();
+            sig.mark_price = asset.mark_price;
+            sig.funding_rate_hourly = asset.funding_rate_hourly;
+            sig.current_weight = cur_w;
+            sig.delta_weight = target_w - cur_w;
+            sig.rebalance_action = action.to_string();
+            sig
+        };
+        let mk_cycle =
+            |signals: Vec<SleeveSignalInput>, partners: HashMap<i64, i64>| SignalCycleOutput {
+                signals,
+                breadth: aegis_signals::MarketBreadthSnapshot::default(),
+                risk_tier: aegis_core::RiskTier::Extreme,
+                leverage_multiplier: 1.85,
+                s1_gross_weight: 0.0,
+                s2_gross_weight: 0.0,
+                s3_gross_weight: 0.0,
+                s4_gross_weight: 0.15,
+                total_gross_weight: 0.15,
+                total_net_weight: 0.0,
+                carry_partner_by_asset: partners,
+            };
+
+        // 1. Live CARRY_UNHEDGED_TIMEOUT closes BTC and suppresses stale same-cycle ETH partner entry
+        let stale_pid = db
+            .create_working_order(&WorkingOrderInput {
+                asset_id: btc.id,
+                client_order_id: "v2-cp-1x2-1000-l-1".to_string(),
+                side: OrderSide::Long,
+                limit_price: btc.mark_price,
+                requested_quantity: 0.02,
+                reserved_margin_usdc: 500.0,
+                portfolio_weight: 0.075,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.075,
+                protective_stop_px: btc.mark_price * 0.94,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-stale-btc".to_string()),
+                reason: TRIGGER_CARRY_PAIR.to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open_with_options(
+            stale_pid,
+            btc.mark_price,
+            0.02,
+            0.1,
+            btc.mark_price * 0.94,
+            Some(0.0),
+            Some("hl-stale-btc"),
+            "FILLED",
+            true,
+        )
+        .unwrap();
+
+        let t_timeout = now_ms() + 3 * 3_600_000;
+        let stale_cycle = mk_cycle(
+            vec![
+                mk_carry_sig(&btc, 0.075, 0.075, "HOLD"),
+                mk_carry_sig(&eth, -0.075, 0.0, ACTION_OPEN_SHORT),
+            ],
+            HashMap::from([(btc.id, eth.id), (eth.id, btc.id)]),
+        );
+        let rep_timeout = engine
+            .execute_signal_rebalance_at(&stale_cycle, 10_000.0, Some(t_timeout))
+            .unwrap();
+        assert_eq!(rep_timeout.positions_closed, 1);
+        assert_eq!(rep_timeout.working_orders_placed, 0);
+        assert_eq!(
+            db.get_position_by_id(stale_pid)
+                .unwrap()
+                .unwrap()
+                .exit_reason
+                .as_deref(),
+            Some("CARRY_UNHEDGED_TIMEOUT")
+        );
+        assert!(db.get_assets_ordered().unwrap().is_empty());
+        assert!(db.get_assets_held().unwrap().is_empty());
+
+        // 2. Active DB cooldown (or ACTION_COOLDOWN_BLOCKED) on partner AVAX blocks orphan Leg 1 SOL
+        db.insert_asset_cooldown(avax.id, "STOP_OUT", "CARRY_PAIR_STOP", 3600)
+            .unwrap();
+        let cd_cycle_1 = mk_cycle(
+            vec![
+                mk_carry_sig(&sol, 0.075, 0.0, ACTION_OPEN_LONG),
+                mk_carry_sig(&avax, -0.075, 0.0, ACTION_OPEN_SHORT),
+            ],
+            HashMap::from([(sol.id, avax.id), (avax.id, sol.id)]),
+        );
+        let rep_cd_1 = engine
+            .execute_signal_rebalance_at(&cd_cycle_1, 10_000.0, Some(t_timeout + 5_000))
+            .unwrap();
+        assert_eq!(
+            rep_cd_1.working_orders_placed, 0,
+            "Leg 1 SOL must not enter alone when partner AVAX is in DB cooldown"
+        );
+
+        let cd_cycle_2 = mk_cycle(
+            vec![
+                mk_carry_sig(&sol, 0.075, 0.0, ACTION_OPEN_LONG),
+                mk_carry_sig(&avax, -0.075, 0.0, ACTION_COOLDOWN_BLOCKED),
+            ],
+            HashMap::from([(sol.id, avax.id), (avax.id, sol.id)]),
+        );
+        let rep_cd_2 = engine
+            .execute_signal_rebalance_at(&cd_cycle_2, 10_000.0, Some(t_timeout + 10_000))
+            .unwrap();
+        assert_eq!(
+            rep_cd_2.working_orders_placed, 0,
+            "Leg 1 SOL must not enter alone when partner AVAX is ACTION_COOLDOWN_BLOCKED"
+        );
+
+        // 3. Control: unblocked fresh pair (LINK, DOGE) enters Leg 1 cleanly on Tick 1
+        let link = seed_asset("LINK", 4, 15.0, -0.0005);
+        let doge = seed_asset("DOGE", 5, 0.20, 0.0005);
+        let ok_cycle = mk_cycle(
+            vec![
+                mk_carry_sig(&link, 0.075, 0.0, ACTION_OPEN_LONG),
+                mk_carry_sig(&doge, -0.075, 0.0, ACTION_OPEN_SHORT),
+            ],
+            HashMap::from([(link.id, doge.id), (doge.id, link.id)]),
+        );
+        let rep_ok = engine
+            .execute_signal_rebalance_at(&ok_cycle, 10_000.0, Some(t_timeout + 15_000))
+            .unwrap();
+        assert_eq!(rep_ok.working_orders_placed, 1);
     }
 }

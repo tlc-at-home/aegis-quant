@@ -12,9 +12,10 @@ use crate::dataset::{
 };
 use crate::metrics::compute_backtest_report;
 use crate::settlement::{
-    build_active_cooldown_views, execute_rebalance_actions_with_duration,
-    fill_working_orders_with_config, finalize_open_attribution, process_intrabar_stops_and_funding,
-    record_bar_snapshot, SimulationState,
+    build_active_cooldown_views, close_stale_unhedged_carry_legs,
+    execute_rebalance_actions_with_duration, fill_working_orders_with_config,
+    finalize_open_attribution, process_intrabar_stops_and_funding, record_bar_snapshot,
+    SimulationState,
 };
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
@@ -671,6 +672,14 @@ impl BacktestEngine {
                 bar_hours,
                 &self.config,
                 &risk_engine,
+                &mut state,
+            )?;
+            close_stale_unhedged_carry_legs(
+                &point_assets,
+                &point_bars,
+                bar_close_ts_ms,
+                bar_duration_ms,
+                &self.config,
                 &mut state,
             )?;
 
@@ -4201,7 +4210,10 @@ mod tests {
             s4_gross_weight: 0.20,
             total_gross_weight: 0.20,
             total_net_weight: 0.0,
-            carry_partner_by_asset: HashMap::new(),
+            carry_partner_by_asset: HashMap::from([
+                (long_leg.id, short_leg.id),
+                (short_leg.id, long_leg.id),
+            ]),
         };
         let ledger0 = risk_engine.evaluate_ledger(10_000.0, &[]);
         execute_rebalance_actions_with_duration(
@@ -5619,5 +5631,323 @@ mod tests {
             .map(|p| p.realized_pnl_usdc)
             .sum();
         assert!((state.s4_attribution_usdc - s4_sum).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_s4_post_stop_cooldown_and_pre_signal_unhedged_prevent_ping_pong() {
+        use aegis_risk::EXIT_REASON_CARRY_PEER_STOPPED;
+
+        let (mut assets, bars_by_asset) = BacktestEngine::generate_canonical_dataset(10, 20);
+        let mut a1 = assets.remove(0);
+        let mut a2 = assets.remove(0);
+        let mut a3 = assets.remove(0);
+        let mut a4 = assets.remove(0);
+        for (a, id) in [(&mut a1, 1i64), (&mut a2, 2), (&mut a3, 3), (&mut a4, 4)] {
+            a.id = id;
+            a.mark_price = 100.0;
+            a.mid_price = 100.0;
+            a.oracle_price = 100.0;
+            a.tick_size = 0.01;
+            a.lot_step_size = 0.01;
+            a.day_volume_usdc = 30_000_000.0;
+            a.open_interest_usdc = 25_000_000.0;
+            a.is_core_eligible = true;
+            a.is_event_eligible = true;
+        }
+        a1.funding_rate_hourly = -0.0008;
+        a2.funding_rate_hourly = 0.0008;
+        a3.funding_rate_hourly = -0.0006;
+        a4.funding_rate_hourly = 0.0006;
+
+        let base_ts = 1_700_000_000_000i64;
+        let step_4h = 14_400_000i64;
+        let pb: HashMap<i64, &[OhlcvBar]> = HashMap::from([
+            (1, bars_by_asset[&1].as_slice()),
+            (2, bars_by_asset[&2].as_slice()),
+            (3, bars_by_asset[&3].as_slice()),
+            (4, bars_by_asset[&4].as_slice()),
+        ]);
+        let mut cfg = BacktestConfig {
+            slippage_bps: 0.0,
+            min_entry_interval_sec: 0,
+            min_position_hold_sec: 0,
+            enable_queue_partial_fills: false,
+            ..BacktestConfig::default()
+        };
+        cfg.allocator.carry_sleeve.unhedged_max_hold_hours = 2.0;
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        // 1. Partner on post-stop cooldown (CARRY_PAIR_STOP / CARRY_PEER_STOPPED) blocks orphan Leg 1
+        let mut st_cd = SimulationState::new(10_000.0);
+        st_cd.cooldown_until_ms.insert(
+            2,
+            (
+                base_ts + 300_000,
+                a2.symbol.clone(),
+                "CHURN_GUARD".to_string(),
+            ),
+        );
+        let cycle_cd = mk_s4_test_cycle(
+            vec![
+                mk_s4_test_carry_signal(&a1, 0.10, "OPEN_LONG"),
+                mk_s4_test_carry_signal(&a2, -0.10, "OPEN_SHORT"),
+            ],
+            HashMap::from([(1, 2), (2, 1)]),
+        );
+        let led_cd = risk_engine.evaluate_ledger(10_000.0, &[]);
+        execute_rebalance_actions_with_duration(
+            &[a1.clone(), a2.clone()],
+            &pb,
+            &cycle_cd,
+            &led_cd,
+            base_ts,
+            step_4h,
+            &cfg,
+            &risk_engine,
+            &mut st_cd,
+        )
+        .unwrap();
+        assert!(
+            st_cd.active_positions.is_empty() && st_cd.carry_position_pids.is_empty(),
+            "Leg 1 must not open alone when partner Leg 2 is on cooldown"
+        );
+
+        // max_entries_per_bar = 1 also blocks a fresh carry pair cleanly
+        let mut cfg_cap = cfg.clone();
+        cfg_cap.max_entries_per_bar = 1;
+        let mut st_cap = SimulationState::new(10_000.0);
+        execute_rebalance_actions_with_duration(
+            &[a1.clone(), a2.clone()],
+            &pb,
+            &cycle_cd,
+            &led_cd,
+            base_ts,
+            step_4h,
+            &cfg_cap,
+            &risk_engine,
+            &mut st_cap,
+        )
+        .unwrap();
+        assert!(st_cap.active_positions.is_empty());
+        assert!(st_cap.max_entries_per_bar_blocks > 0);
+
+        // 2. Atomic rollback when Partner B fails sizing (plan.approved == false), while valid pair (3, 4) survives
+        let mut st_rb = SimulationState::new(10_000.0);
+        let cycle_rb = mk_s4_test_cycle(
+            vec![
+                mk_s4_test_carry_signal(&a1, 0.10, "OPEN_LONG"),
+                // $10,000 * 0.0005 = $5 < min_order_notional_usdc ($12) => plan.approved == false
+                mk_s4_test_carry_signal(&a2, -0.0005, "OPEN_SHORT"),
+                mk_s4_test_carry_signal(&a3, 0.08, "OPEN_LONG"),
+                mk_s4_test_carry_signal(&a4, -0.08, "OPEN_SHORT"),
+            ],
+            HashMap::from([(1, 2), (2, 1), (3, 4), (4, 3)]),
+        );
+        execute_rebalance_actions_with_duration(
+            &[a1.clone(), a2.clone(), a3.clone(), a4.clone()],
+            &pb,
+            &cycle_rb,
+            &led_cd,
+            base_ts,
+            step_4h,
+            &cfg,
+            &risk_engine,
+            &mut st_rb,
+        )
+        .unwrap();
+        assert!(!st_rb.active_positions.contains_key(&1));
+        assert!(!st_rb.active_positions.contains_key(&2));
+        assert!(st_rb.active_positions.contains_key(&3));
+        assert!(st_rb.active_positions.contains_key(&4));
+        assert_eq!(st_rb.carry_position_pids.len(), 2);
+
+        // 3. Pre-signal close_stale_unhedged_carry_legs prevents same-bar ping-pong into partner
+        let mut st_pre = SimulationState::new(10_000.0);
+        st_pre.active_positions.insert(
+            1,
+            aegis_core::PositionRecord {
+                id: 1,
+                asset_id: 1,
+                client_order_id: "bt-cp-1x2-1699980000-l-1".to_string(),
+                side: "LONG".to_string(),
+                status: "OPEN".to_string(),
+                fsm_state: "FILLED_OPEN".to_string(),
+                entry_price: 100.0,
+                current_price: 100.0,
+                exit_price: None,
+                requested_quantity: 10.0,
+                filled_quantity: 10.0,
+                reserved_margin_usdc: 0.0,
+                committed_notional_usdc: 1000.0,
+                portfolio_weight: 0.10,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.10,
+                protective_stop_px: 94.0,
+                entry_r0: 6.0,
+                protective_stop_oid: None,
+                take_profit_px: 0.0,
+                take_profit_oid: None,
+                highest_price_seen: 100.0,
+                lowest_price_seen: 100.0,
+                chase_count: 0,
+                realized_pnl_usdc: 0.0,
+                unrealized_pnl_usdc: 0.0,
+                fees_paid_usdc: 0.0,
+                funding_accrued_usdc: 0.0,
+                slippage_paid_usdc: 0.0,
+                exchange_order_id: None,
+                created_at_ms: base_ts,
+                opened_at_ms: Some(base_ts),
+                closed_at_ms: None,
+                updated_at_ms: base_ts,
+                exit_reason: None,
+            },
+        );
+        st_pre.carry_position_pids.insert(1);
+        st_pre.next_pos_id = 10;
+
+        let eval_ts = base_ts + 3 * 3_600_000;
+        let closed_cnt = close_stale_unhedged_carry_legs(
+            &[a1.clone(), a2.clone()],
+            &pb,
+            eval_ts,
+            step_4h,
+            &cfg,
+            &mut st_pre,
+        )
+        .unwrap();
+        assert_eq!(closed_cnt, 1);
+        assert!(st_pre.active_positions.is_empty());
+        assert_eq!(
+            st_pre.closed_positions[0].exit_reason.as_deref(),
+            Some("CARRY_UNHEDGED_TIMEOUT")
+        );
+
+        let cooldowns = build_active_cooldown_views(eval_ts, &mut st_pre);
+        assert!(cooldowns.iter().any(|c| c.asset_id == 1));
+        let active_snap = st_pre.active_positions_snapshot();
+        let led_pre = risk_engine.evaluate_ledger(st_pre.realized_cash_equity, &active_snap);
+        let held_ctxs = build_held_position_contexts(
+            &active_snap,
+            &st_pre.chop_position_pids,
+            &st_pre.carry_position_pids,
+            led_pre.total_equity_usdc,
+        );
+        assert!(held_ctxs.is_empty());
+
+        let mut sig_cfg = cfg.allocator.clone();
+        sig_cfg.s1_carry_mom_budget = 0.0;
+        sig_cfg.s2_trend_breakout_budget = 0.0;
+        sig_cfg.s3_event_reversion_budget = 0.0;
+        sig_cfg.carry_sleeve.enabled = true;
+        sig_cfg.carry_sleeve.budget = 0.20;
+        sig_cfg.carry_sleeve.min_spread_bps = 0.75;
+        sig_cfg.carry_sleeve.max_pair_beta_gap = 0.50;
+        let sig_engine = SignalEngine::new(sig_cfg);
+        let cycle_after = sig_engine.evaluate_cycle_with_portfolio_context(
+            &[a1.clone(), a2.clone()],
+            &pb,
+            &held_ctxs,
+            &cooldowns,
+            &PortfolioCycleContext {
+                now_ms: Some(eval_ts),
+                ..PortfolioCycleContext::default()
+            },
+        );
+        execute_rebalance_actions_with_duration(
+            &[a1.clone(), a2.clone()],
+            &pb,
+            &cycle_after,
+            &led_pre,
+            eval_ts,
+            step_4h,
+            &cfg,
+            &risk_engine,
+            &mut st_pre,
+        )
+        .unwrap();
+        assert!(
+            st_pre.active_positions.is_empty(),
+            "Pre-signal CARRY_UNHEDGED_TIMEOUT + cooldown must leave zero orphan ping-pong legs"
+        );
+
+        // 4. End-to-end run_walk_forward after CARRY_PEER_STOPPED cooldown shows zero single-leg ping-pong
+        let mut wf_bars: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
+        for (aid, fr) in [(1i64, -0.0008), (2i64, 0.0008)] {
+            let series: Vec<OhlcvBar> = (0..32)
+                .map(|i| {
+                    let ts = base_ts + (i as i64) * step_4h;
+                    let (low, close) = if aid == 1 && i == 23 {
+                        (91.5, 92.0) // Triggers emergency stop on Leg 1 -> CARRY_PEER_STOPPED on Leg 2
+                    } else {
+                        (99.8, 100.0)
+                    };
+                    OhlcvBar {
+                        id: i as i64 + 1,
+                        asset_id: aid,
+                        timeframe: "4h".to_string(),
+                        timestamp_ms: ts,
+                        open: 100.0,
+                        high: 100.2,
+                        low,
+                        close,
+                        volume: 100_000.0,
+                        funding_rate: fr,
+                        created_at_ms: ts,
+                        updated_at_ms: ts,
+                    }
+                })
+                .collect();
+            wf_bars.insert(aid, series);
+        }
+        let mut wf_cfg = BacktestConfig {
+            warmup_bars: 20,
+            days: 6,
+            slippage_bps: 0.0,
+            min_entry_interval_sec: 0,
+            min_position_hold_sec: 0,
+            enable_queue_partial_fills: false,
+            stop_out_cooldown_override_bars: Some(3),
+            ..BacktestConfig::default()
+        };
+        wf_cfg.allocator.s1_carry_mom_budget = 0.0;
+        wf_cfg.allocator.s2_trend_breakout_budget = 0.0;
+        wf_cfg.allocator.s3_event_reversion_budget = 0.0;
+        wf_cfg.allocator.carry_sleeve.enabled = true;
+        wf_cfg.allocator.carry_sleeve.budget = 0.20;
+        wf_cfg.allocator.carry_sleeve.min_spread_bps = 0.75;
+        wf_cfg.allocator.carry_sleeve.max_pair_beta_gap = 0.50;
+        wf_cfg.risk_limits.carry_pair_sl_pct = 0.030;
+        wf_cfg.risk_limits.carry_leg_emergency_sl_pct = 0.060;
+
+        let wf_engine = BacktestEngine::new(wf_cfg);
+        let wf_rep = wf_engine.run_walk_forward(&[a1, a2], &wf_bars).unwrap();
+        assert!(
+            wf_rep
+                .closed_positions
+                .iter()
+                .any(|t| t.exit_reason.as_deref() == Some(EXIT_REASON_CARRY_PEER_STOPPED)),
+            "Expected CARRY_PEER_STOPPED close in walk-forward run"
+        );
+        assert!(
+            wf_rep
+                .closed_positions
+                .iter()
+                .all(|t| t.exit_reason.as_deref() != Some("CARRY_UNHEDGED_TIMEOUT")),
+            "Zero CARRY_UNHEDGED_TIMEOUT ping-pong trades expected after stop cooldown: {:?}",
+            wf_rep
+                .closed_positions
+                .iter()
+                .map(|t| (&t.asset_id, &t.exit_reason))
+                .collect::<Vec<_>>()
+        );
+        for snap in &wf_rep.equity_curve {
+            assert_eq!(
+                snap.open_long_count, snap.open_short_count,
+                "Carry pair must remain balanced or flat at every bar close (ts={})",
+                snap.created_at_ms
+            );
+        }
     }
 }

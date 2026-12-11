@@ -1952,6 +1952,54 @@ fn position_early_loser_threshold(pos: &PositionRecord, r0_mult: f64, max_loss_p
     effective_early_loser_threshold(entry_r0_pct, r0_mult, max_loss_pct)
 }
 
+/// Auto-closes unhedged Sleeve 4 `CARRY_PAIR` `OPEN` legs older than `carry_unhedged_max_hold_hours` (`v2.2`),
+/// setting a 300s `CHURN_GUARD` cooldown on each closed asset (matching live `CARRY_UNHEDGED_TIMEOUT` parity).
+pub fn close_stale_unhedged_carry_legs(
+    point_assets: &[ExchangeAsset],
+    point_bars: &HashMap<i64, &[OhlcvBar]>,
+    bar_close_ts_ms: i64,
+    bar_duration_ms: i64,
+    config: &BacktestConfig,
+    state: &mut SimulationState,
+) -> Result<usize> {
+    let carry_unhedged_max_h = config.allocator.carry_sleeve.unhedged_max_hold_hours;
+    let unhedged_ids =
+        find_stale_unhedged_carry_asset_ids(state, bar_close_ts_ms, carry_unhedged_max_h);
+    if unhedged_ids.is_empty() {
+        return Ok(0);
+    }
+    let eff_bar_duration_ms = bar_duration_ms.max(60_000);
+    let asset_by_id: HashMap<i64, &ExchangeAsset> =
+        point_assets.iter().map(|a| (a.id, a)).collect();
+    let mut closed_count = 0usize;
+    for aid in unhedged_ids {
+        if let Some(&asset) = asset_by_id.get(&aid) {
+            let bars = point_bars.get(&aid).copied().unwrap_or(&[]);
+            if close_open_position_at_mark(
+                aid,
+                asset,
+                bars,
+                eff_bar_duration_ms,
+                bar_close_ts_ms,
+                "CARRY_UNHEDGED_TIMEOUT",
+                config,
+                state,
+            )? {
+                closed_count += 1;
+                state.cooldown_until_ms.insert(
+                    aid,
+                    (
+                        bar_close_ts_ms + 300_000,
+                        asset.symbol.clone(),
+                        "CHURN_GUARD".to_string(),
+                    ),
+                );
+            }
+        }
+    }
+    Ok(closed_count)
+}
+
 /// Duration-aware variant of [`execute_rebalance_actions`] receiving exact `bar_duration_ms` from `run_walk_forward`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_rebalance_actions_with_duration(
@@ -2048,24 +2096,14 @@ pub fn execute_rebalance_actions_with_duration(
     let entries_halted = drawdown_halted || ruin_halted;
 
     // Auto-close unhedged Sleeve 4 CARRY_PAIR legs older than `carry_unhedged_max_hold_hours` (`v2.2`)
-    let carry_unhedged_max_h = config.allocator.carry_sleeve.unhedged_max_hold_hours;
-    let unhedged_ids =
-        find_stale_unhedged_carry_asset_ids(state, bar_close_ts_ms, carry_unhedged_max_h);
-    for aid in unhedged_ids {
-        if let Some(&asset) = asset_by_id.get(&aid) {
-            let bars = point_bars.get(&aid).copied().unwrap_or(&[]);
-            close_open_position_at_mark(
-                aid,
-                asset,
-                bars,
-                eff_bar_duration_ms,
-                bar_close_ts_ms,
-                "CARRY_UNHEDGED_TIMEOUT",
-                config,
-                state,
-            )?;
-        }
-    }
+    let _ = close_stale_unhedged_carry_legs(
+        point_assets,
+        point_bars,
+        bar_close_ts_ms,
+        eff_bar_duration_ms,
+        config,
+        state,
+    )?;
 
     // ── Phase 1: Exits (CLOSE / FLIP / REDUCE), stale pending_increases cleanup & WORKING updates ──
     let ms_to_hour = 3_600_000 - bar_close_ts_ms.rem_euclid(3_600_000);
@@ -2617,11 +2655,15 @@ pub fn execute_rebalance_actions_with_duration(
         };
         let interval_ms = config.min_entry_interval_sec.max(0) * 1000;
         let mut entries_this_bar: usize = 0;
+        let candidate_by_asset: HashMap<i64, &SleeveSignalInput> =
+            candidates.iter().map(|s| (s.asset_id, *s)).collect();
+        let mut newly_opened_carry_assets: Vec<(i64, i64)> = Vec::new();
+        let mut failed_carry_assets: HashSet<i64> = HashSet::new();
+        let pre_phase2_last_entry_ts_ms = state.last_entry_ts_ms;
+        let mut phase2_entry_ts_by_pid: Vec<(i64, i64)> = Vec::new();
 
-        for sig in candidates {
-            let Some(&asset) = asset_by_id.get(&sig.asset_id) else {
-                continue;
-            };
+        for sig in &candidates {
+            let sig = *sig;
             let is_flipped_entry =
                 sig.rebalance_action == ACTION_FLIP && flipped_assets.contains(&sig.asset_id);
             let is_chop_sig = sig.event_trigger.as_deref() == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
@@ -2629,6 +2671,12 @@ pub fn execute_rebalance_actions_with_duration(
             let is_chop_hedge_leg = is_chop_hedge_for_net(sig, active_chop_net_notional);
             let is_carry_hedge_leg = is_carry_hedge_for_net(sig, active_carry_net_notional);
             let is_increase = sig.rebalance_action == ACTION_INCREASE;
+            let Some(&asset) = asset_by_id.get(&sig.asset_id) else {
+                if is_carry_sig && !is_increase {
+                    failed_carry_assets.insert(sig.asset_id);
+                }
+                continue;
+            };
 
             if let Some(weak_sleeve) = frozen_weakest_sleeve {
                 if !is_flipped_entry
@@ -2636,6 +2684,9 @@ pub fn execute_rebalance_actions_with_duration(
                     && !is_carry_hedge_leg
                     && signal_dominant_sleeve(sig) == weak_sleeve
                 {
+                    if is_carry_sig && !is_increase {
+                        failed_carry_assets.insert(sig.asset_id);
+                    }
                     continue;
                 }
             }
@@ -2646,24 +2697,104 @@ pub fn execute_rebalance_actions_with_duration(
                     .get(&sig.asset_id)
                     .is_some_and(|(exp, _, _)| *exp > bar_close_ts_ms)
             {
+                if is_carry_sig && !is_increase {
+                    failed_carry_assets.insert(sig.asset_id);
+                }
                 continue;
             }
 
+            let carry_partner_id_opt = if is_carry_sig {
+                cycle_out.carry_partner_by_asset.get(&sig.asset_id).copied()
+            } else {
+                None
+            };
+            let partner_active_opposite_carry = is_carry_sig
+                && carry_partner_id_opt.is_some_and(|partner_id| {
+                    state.active_positions.get(&partner_id).is_some_and(|p| {
+                        let opposite_side = OrderSide::parse(&p.side)
+                            .ok()
+                            .is_some_and(|ps| ps.sign() * sig.target_weight < 0.0);
+                        let paired_with_other = extract_carry_pair_group_id(&p.client_order_id)
+                            .is_some_and(|g| {
+                                state.active_positions.values().any(|other| {
+                                    other.asset_id != partner_id
+                                        && other.asset_id != sig.asset_id
+                                        && state.carry_position_pids.contains(&other.id)
+                                        && extract_carry_pair_group_id(&other.client_order_id)
+                                            == Some(g)
+                                })
+                            });
+                        state.carry_position_pids.contains(&p.id)
+                            && opposite_side
+                            && !paired_with_other
+                    })
+                });
+            let requires_fresh_carry_pair = is_carry_sig
+                && !is_carry_hedge_leg
+                && !is_increase
+                && !partner_active_opposite_carry;
+
             let active_slots = state.active_positions.len() + state.pending_increases.len();
             let max_slots = config.max_open_positions.max(1);
-            if is_carry_sig && !is_carry_hedge_leg && !is_increase {
+            if requires_fresh_carry_pair {
                 if active_slots + 2 > max_slots {
                     state.max_positions_blocks += 1;
+                    failed_carry_assets.insert(sig.asset_id);
                     continue;
                 }
             } else if active_slots >= max_slots {
                 state.max_positions_blocks += 1;
+                if is_carry_sig && !is_increase {
+                    failed_carry_assets.insert(sig.asset_id);
+                }
                 continue;
             }
 
-            if config.max_entries_per_bar > 0 && entries_this_bar >= config.max_entries_per_bar {
-                state.max_entries_per_bar_blocks += 1;
-                continue;
+            if config.max_entries_per_bar > 0 {
+                let needed_entries = if requires_fresh_carry_pair { 2 } else { 1 };
+                if entries_this_bar + needed_entries > config.max_entries_per_bar {
+                    state.max_entries_per_bar_blocks += 1;
+                    if is_carry_sig && !is_increase {
+                        failed_carry_assets.insert(sig.asset_id);
+                    }
+                    continue;
+                }
+            }
+
+            if requires_fresh_carry_pair {
+                let Some(partner_id) = carry_partner_id_opt else {
+                    failed_carry_assets.insert(sig.asset_id);
+                    continue;
+                };
+                if state.active_positions.contains_key(&partner_id)
+                    || failed_carry_assets.contains(&partner_id)
+                {
+                    failed_carry_assets.insert(sig.asset_id);
+                    continue;
+                }
+                let Some(&partner_sig) = candidate_by_asset.get(&partner_id) else {
+                    failed_carry_assets.insert(sig.asset_id);
+                    continue;
+                };
+                let partner_openable_action = matches!(
+                    partner_sig.rebalance_action.as_str(),
+                    ACTION_OPEN_LONG | ACTION_OPEN_SHORT | ACTION_FLIP
+                );
+                let partner_flipped = partner_sig.rebalance_action == ACTION_FLIP
+                    && flipped_assets.contains(&partner_id);
+                let partner_on_cooldown = !partner_flipped
+                    && state
+                        .cooldown_until_ms
+                        .get(&partner_id)
+                        .is_some_and(|(exp, _, _)| *exp > bar_close_ts_ms);
+                if !partner_openable_action
+                    || partner_sig.event_trigger.as_deref() != Some(TRIGGER_CARRY_PAIR)
+                    || sig.target_weight * partner_sig.target_weight >= 0.0
+                    || partner_on_cooldown
+                {
+                    failed_carry_assets.insert(sig.asset_id);
+                    continue;
+                }
             }
 
             // Leak L2: Track intra-bar entry cursor within [bar_open_ts_ms, bar_close_ts_ms].
@@ -2685,6 +2816,9 @@ pub fn execute_rebalance_actions_with_duration(
                     .unwrap_or(bar_open_ts_ms);
                 if candidate_ts > bar_close_ts_ms {
                     state.entry_interval_blocks += 1;
+                    if is_carry_sig && !is_increase {
+                        failed_carry_assets.insert(sig.asset_id);
+                    }
                     continue;
                 }
                 candidate_ts
@@ -2750,6 +2884,9 @@ pub fn execute_rebalance_actions_with_duration(
                 atr_opt,
             );
             if !plan.approved {
+                if is_carry_sig && !is_increase {
+                    failed_carry_assets.insert(sig.asset_id);
+                }
                 continue;
             }
             if let Some(existing_side) = existing_side_opt {
@@ -2879,6 +3016,9 @@ pub fn execute_rebalance_actions_with_duration(
                     && ms_to_hour <= defer_window_ms
                 {
                     state.funding_defer_blocks += 1;
+                    if is_carry_sig && !is_increase {
+                        failed_carry_assets.insert(sig.asset_id);
+                    }
                     continue;
                 }
             }
@@ -2909,6 +3049,7 @@ pub fn execute_rebalance_actions_with_duration(
             }
             state.last_entry_ts_ms = Some(sim_entry_ts);
             entries_this_bar += 1;
+            phase2_entry_ts_by_pid.push((pid, sim_entry_ts));
 
             if is_increase {
                 state.pending_increases.insert(
@@ -2960,12 +3101,71 @@ pub fn execute_rebalance_actions_with_duration(
                     asset.id,
                     build_working_position(pid, asset.id, client_order_id, &plan, bar_close_ts_ms),
                 );
+                if is_carry_sig {
+                    newly_opened_carry_assets.push((asset.id, pid));
+                }
             }
             if is_chop_sig {
                 active_chop_net_notional = compute_active_chop_net_notional(state, lev_mult);
             }
             if is_carry_sig {
                 active_carry_net_notional = compute_active_carry_net_notional(state, lev_mult);
+            }
+        }
+
+        // Atomic carry-pair rollback: never end a bar with a freshly opened orphan carry leg.
+        if !newly_opened_carry_assets.is_empty() {
+            let mut rolled_back_pids: HashSet<i64> = HashSet::new();
+            for &(aid, pid) in &newly_opened_carry_assets {
+                let Some((pos_side, group_opt)) = state
+                    .active_positions
+                    .get(&aid)
+                    .filter(|p| p.id == pid)
+                    .and_then(|p| {
+                        OrderSide::parse(&p.side).ok().map(|s| {
+                            (
+                                s,
+                                extract_carry_pair_group_id(&p.client_order_id).map(str::to_string),
+                            )
+                        })
+                    })
+                else {
+                    continue;
+                };
+                let designated_partner = cycle_out.carry_partner_by_asset.get(&aid).copied();
+                let has_paired_opposite = state.active_positions.values().any(|p| {
+                    if p.id == pid
+                        || p.asset_id == aid
+                        || !state.carry_position_pids.contains(&p.id)
+                        || OrderSide::parse(&p.side)
+                            .ok()
+                            .is_none_or(|ps| ps == pos_side)
+                    {
+                        return false;
+                    }
+                    match group_opt.as_deref() {
+                        Some(g) => {
+                            let p_group = extract_carry_pair_group_id(&p.client_order_id);
+                            p_group == Some(g)
+                                || (p_group.is_none() && designated_partner == Some(p.asset_id))
+                        }
+                        None => true,
+                    }
+                });
+                if !has_paired_opposite {
+                    state.active_positions.remove(&aid);
+                    clear_pid_tracking(state, pid);
+                    state.entry_regime_by_pid.remove(&pid);
+                    rolled_back_pids.insert(pid);
+                }
+            }
+            if !rolled_back_pids.is_empty() {
+                state.last_entry_ts_ms = phase2_entry_ts_by_pid
+                    .iter()
+                    .rev()
+                    .find(|(pid, _)| !rolled_back_pids.contains(pid))
+                    .map(|&(_, ts)| ts)
+                    .or(pre_phase2_last_entry_ts_ms);
             }
         }
     }
