@@ -41,7 +41,8 @@ use aegis_core::{
 };
 use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput, WorkingOrderInput};
 use aegis_risk::{
-    compute_covariance_matrix_30d, evaluate_graduated_drawdown, DrawdownTier, RiskEngine,
+    compute_covariance_matrix_30d, evaluate_graduated_drawdown, extract_carry_pair_group_id,
+    DrawdownTier, RiskEngine, EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{
     compute_portfolio_ewma_vol, effective_early_loser_threshold, AllocatorConfig,
@@ -1618,6 +1619,89 @@ pub fn should_route_scale_order_entry(
         && target_notional_usdc >= 2.0 * min_order_notional_usdc.max(10.0)
 }
 
+fn resolve_carry_pair_group_id(
+    asset_id: i64,
+    side: OrderSide,
+    partner_id_opt: Option<i64>,
+    all_held: &[HeldAssetView],
+    all_ordered: &[OrderedAssetView],
+    carry_pids: &HashSet<i64>,
+    now_ms: i64,
+) -> String {
+    let partner_group = partner_id_opt.and_then(|partner_id| {
+        all_held
+            .iter()
+            .filter(|h| {
+                h.asset_id == partner_id
+                    && carry_pids.contains(&h.position_id)
+                    && OrderSide::parse(&h.side).is_ok_and(|s| s != side)
+            })
+            .map(|h| h.client_order_id.as_str())
+            .chain(
+                all_ordered
+                    .iter()
+                    .filter(|o| {
+                        o.asset_id == partner_id
+                            && carry_pids.contains(&o.position_id)
+                            && OrderSide::parse(&o.side).is_ok_and(|s| s != side)
+                    })
+                    .map(|o| o.client_order_id.as_str()),
+            )
+            .find_map(extract_carry_pair_group_id)
+    });
+    if let Some(group) = partner_group {
+        return group.to_string();
+    }
+    if let Some(partner_id) = partner_id_opt {
+        let (lo, hi) = if asset_id <= partner_id {
+            (asset_id, partner_id)
+        } else {
+            (partner_id, asset_id)
+        };
+        return format!("{lo}x{hi}-{}", now_ms / 1000);
+    }
+
+    let mut counts_by_group: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for h in all_held
+        .iter()
+        .filter(|h| carry_pids.contains(&h.position_id))
+    {
+        if let (Some(g), Ok(s)) = (
+            extract_carry_pair_group_id(&h.client_order_id),
+            OrderSide::parse(&h.side),
+        ) {
+            let e = counts_by_group.entry(g).or_default();
+            match s {
+                OrderSide::Long => e.0 += 1,
+                OrderSide::Short => e.1 += 1,
+            }
+        }
+    }
+    for o in all_ordered
+        .iter()
+        .filter(|o| carry_pids.contains(&o.position_id))
+    {
+        if let (Some(g), Ok(s)) = (
+            extract_carry_pair_group_id(&o.client_order_id),
+            OrderSide::parse(&o.side),
+        ) {
+            let e = counts_by_group.entry(g).or_default();
+            match s {
+                OrderSide::Long => e.0 += 1,
+                OrderSide::Short => e.1 += 1,
+            }
+        }
+    }
+    if let Some((group, _)) = counts_by_group.into_iter().find(|&(_, (l, s))| match side {
+        OrderSide::Long => l == 0 && s == 1,
+        OrderSide::Short => s == 0 && l == 1,
+    }) {
+        return group.to_string();
+    }
+
+    format!("{asset_id}x0-{}", now_ms / 1000)
+}
+
 /// Returns `true` when a live entry should route through Hyperliquid's native `twapOrder` L1 endpoint
 /// instead of standard single-shot `OrderChaser` passive/IOC execution.
 #[allow(clippy::too_many_arguments)]
@@ -1629,12 +1713,14 @@ pub fn should_route_twap_entry(
     entry_urgency: EntryUrgency,
     is_high_urgency_entry: bool,
     is_chop_sig: bool,
+    is_carry_sig: bool,
     has_private_key: bool,
 ) -> bool {
     if !enable_twap_execution
         || !should_use_twap
         || is_high_urgency_entry
         || is_chop_sig
+        || is_carry_sig
         || !has_private_key
         || !target_notional_usdc.is_finite()
         || target_notional_usdc <= 0.0
@@ -1977,6 +2063,7 @@ impl ExecutionEngine {
         let reconcile = self
             .reconciler
             .run_cutover_reconciliation(close_legacy_positions)?;
+        self.close_or_cancel_reconciled_carry_peers(&reconcile.carry_peer_close_ids);
         let _ = self.aux_sync.sync_post_reconcile_views();
 
         let post_reconcile_cfg = self.db.load_config()?;
@@ -2146,6 +2233,7 @@ impl ExecutionEngine {
                 .watcher
                 .cached_predicted_fundings_by_asset(&assets),
             now_ms: Some(cycle_now),
+            has_live_oracle_premium: true,
         };
 
         let output = {
@@ -3380,12 +3468,13 @@ impl ExecutionEngine {
                 early_loser_r0_mult,
                 early_loser_max_loss_pct,
             );
+            let is_carry_pos = carry_pids.contains(&h.position_id);
             let bypass_for_loser = !chop_pids.contains(&h.position_id)
-                && !carry_pids.contains(&h.position_id)
+                && !is_carry_pos
                 && early_loser_enabled
                 && frac_upnl <= loser_thresh
                 && held_ms >= early_loser_min_hold_ms;
-            if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_for_loser {
+            if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_for_loser && !is_carry_pos {
                 continue;
             }
             if report.closed_position_ids.contains(&h.position_id)
@@ -3410,7 +3499,10 @@ impl ExecutionEngine {
                 || is_over_single_cap;
 
             let mut accelerate_ioc = false;
-            if funding_exit_timing_enabled && !is_urgent_exit && sig.rebalance_action != ACTION_FLIP
+            if funding_exit_timing_enabled
+                && !is_urgent_exit
+                && !is_carry_pos
+                && sig.rebalance_action != ACTION_FLIP
             {
                 if let Ok(side) = OrderSide::parse(&h.side) {
                     match evaluate_funding_exit_timing(
@@ -3533,8 +3625,8 @@ impl ExecutionEngine {
                 continue;
             }
 
-            // R14-M10: PROFIT_GATE only applies to CLOSE when explicitly enabled; FLIP is exempt.
-            if profit_gate_signal_exits && sig.rebalance_action == ACTION_CLOSE {
+            // R14-M10: PROFIT_GATE only applies to CLOSE when explicitly enabled; FLIP and CARRY_PAIR are exempt.
+            if profit_gate_signal_exits && !is_carry_pos && sig.rebalance_action == ACTION_CLOSE {
                 let (passes_profit_gate, net_exit_pnl_usdc, min_required_profit_usdc) =
                     signal_exit_passes_profit_gate(
                         h,
@@ -3822,6 +3914,7 @@ impl ExecutionEngine {
         )?;
 
         // 1B. Auto-close unhedged Sleeve 4 CARRY_PAIR legs older than carry_unhedged_max_hold_hours
+        let mut closed_unhedged_carry_assets: HashSet<i64> = HashSet::new();
         let carry_unhedged_max_hold_hours = cfg_exit
             .get_f64("carry_unhedged_max_hold_hours", 2.0)
             .clamp(0.0, 72.0);
@@ -3853,6 +3946,19 @@ impl ExecutionEngine {
                     Ok(close_res) if close_res.final_status != "OPEN" => {
                         report.positions_closed += 1;
                         report.closed_position_ids.push(close_res.position_id);
+                        if let Some(aid) = held_for_exits
+                            .iter()
+                            .find(|h| h.position_id == pid)
+                            .map(|h| h.asset_id)
+                            .or_else(|| {
+                                ordered_for_exits
+                                    .iter()
+                                    .find(|o| o.position_id == pid)
+                                    .map(|o| o.asset_id)
+                            })
+                        {
+                            closed_unhedged_carry_assets.insert(aid);
+                        }
                     }
                     Ok(_) => {}
                     Err(e) if is_benign_closed_or_cancelled_race(&e) => {}
@@ -4237,16 +4343,81 @@ impl ExecutionEngine {
             let is_carry_hedge_leg = is_carry_hedge_signal(sig);
             let is_confirmed_flip =
                 sig.rebalance_action == ACTION_FLIP && flipped_symbols.contains(&sig.asset_id);
-            if !is_scale_in_action
-                && is_carry_sig
-                && !is_carry_hedge_leg
-                && !has_capacity_for_new_carry_pair(
-                    active_asset_count,
-                    report.working_orders_placed,
-                    max_open_positions,
-                )
-            {
-                continue;
+            if !is_scale_in_action && is_carry_sig {
+                let partner_id_opt = signal_out
+                    .carry_partner_by_asset
+                    .get(&sig.asset_id)
+                    .copied();
+                if closed_unhedged_carry_assets.contains(&sig.asset_id)
+                    || partner_id_opt.is_some_and(|pid| closed_unhedged_carry_assets.contains(&pid))
+                {
+                    continue;
+                }
+                if !is_carry_hedge_leg {
+                    let Some(partner_id) = partner_id_opt else {
+                        continue;
+                    };
+                    let sig_sign = if sig.target_weight > 0.0 {
+                        1.0
+                    } else if sig.target_weight < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let partner_active_opposite = sig_sign != 0.0
+                        && (all_held.iter().any(|h| {
+                            h.asset_id == partner_id
+                                && carry_pids.contains(&h.position_id)
+                                && OrderSide::parse(&h.side)
+                                    .ok()
+                                    .is_some_and(|s| s.sign() * sig_sign < 0.0)
+                        }) || all_ordered.iter().any(|o| {
+                            o.asset_id == partner_id
+                                && carry_pids.contains(&o.position_id)
+                                && OrderSide::parse(&o.side)
+                                    .ok()
+                                    .is_some_and(|s| s.sign() * sig_sign < 0.0)
+                        }));
+                    if !partner_active_opposite {
+                        if !has_capacity_for_new_carry_pair(
+                            active_asset_count,
+                            report.working_orders_placed,
+                            max_open_positions,
+                        ) {
+                            continue;
+                        }
+                        if !asset_map.contains_key(&partner_id)
+                            || all_held.iter().any(|h| h.asset_id == partner_id)
+                            || all_ordered.iter().any(|o| o.asset_id == partner_id)
+                        {
+                            continue;
+                        }
+                        let partner_signal_openable = signal_out.signals.iter().any(|p| {
+                            p.asset_id == partner_id
+                                && p.rebalance_action != ACTION_COOLDOWN_BLOCKED
+                                && (p.rebalance_action == ACTION_OPEN_LONG
+                                    || p.rebalance_action == ACTION_OPEN_SHORT)
+                                && p.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR)
+                                && sig.target_weight * p.target_weight < 0.0
+                        });
+                        if !partner_signal_openable {
+                            continue;
+                        }
+                        match self.db.is_asset_in_cooldown(partner_id) {
+                            Ok(false) => {}
+                            Ok(true) => continue,
+                            Err(err) => {
+                                tracing::error!(
+                                    asset_id = asset.id,
+                                    partner_asset_id = partner_id,
+                                    error = %err,
+                                    "is_asset_in_cooldown DB check for carry partner failed; failing closed"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             if let Some(weakest_idx) = frozen_weakest_sleeve {
                 if !is_carry_hedge_leg
@@ -4356,7 +4527,7 @@ impl ExecutionEngine {
                 continue;
             };
 
-            let atr_opt = if is_chop_sig {
+            let atr_opt = if is_chop_sig || is_carry_sig {
                 None
             } else {
                 resolve_signal_matched_atr_unlocked(
@@ -4366,11 +4537,7 @@ impl ExecutionEngine {
                     asset.id,
                     &cfg,
                     asset.mark_price,
-                    if is_carry_sig {
-                        risk.limits.carry_sl_pct
-                    } else {
-                        risk.limits.protective_stop_default_pct
-                    },
+                    risk.limits.protective_stop_default_pct,
                 )
             };
 
@@ -4695,6 +4862,7 @@ impl ExecutionEngine {
                     entry_urgency,
                     is_high_urgency_entry,
                     is_chop_sig,
+                    is_carry_sig,
                     !pk.trim().is_empty(),
                 ) {
                     let cross_ok = is_scale_in_action
@@ -4968,21 +5136,37 @@ impl ExecutionEngine {
                 }
             }
 
-            if let Ok(pos_id) = self.chaser.place_working_order(&NewWorkingOrderRequest {
-                asset: asset.clone(),
-                side: plan.side,
-                requested_quantity: plan.requested_quantity,
-                reserved_margin_usdc: plan.reserved_margin_usdc,
-                portfolio_weight: plan.portfolio_weight,
-                s1_weight_contrib: plan.s1_weight_contrib,
-                s2_weight_contrib: plan.s2_weight_contrib,
-                s3_weight_contrib: plan.s3_weight_contrib,
-                protective_stop_px: plan.protective_stop_px,
-                reason,
-                bypass_entry_interval: is_confirmed_flip || is_chop_hedge_leg || is_carry_hedge_leg,
-                entry_urgency,
-                is_scale_in: is_scale_in_action,
-            }) {
+            let pair_group_id = is_carry_sig.then(|| {
+                resolve_carry_pair_group_id(
+                    asset.id,
+                    plan.side,
+                    signal_out.carry_partner_by_asset.get(&asset.id).copied(),
+                    &all_held,
+                    &all_ordered,
+                    &carry_pids,
+                    rebalance_now,
+                )
+            });
+            if let Ok(pos_id) = self.chaser.place_working_order_with_pair_group(
+                &NewWorkingOrderRequest {
+                    asset: asset.clone(),
+                    side: plan.side,
+                    requested_quantity: plan.requested_quantity,
+                    reserved_margin_usdc: plan.reserved_margin_usdc,
+                    portfolio_weight: plan.portfolio_weight,
+                    s1_weight_contrib: plan.s1_weight_contrib,
+                    s2_weight_contrib: plan.s2_weight_contrib,
+                    s3_weight_contrib: plan.s3_weight_contrib,
+                    protective_stop_px: plan.protective_stop_px,
+                    reason,
+                    bypass_entry_interval: is_confirmed_flip
+                        || is_chop_hedge_leg
+                        || is_carry_hedge_leg,
+                    entry_urgency,
+                    is_scale_in: is_scale_in_action,
+                },
+                pair_group_id.as_deref(),
+            ) {
                 report.working_orders_placed += 1;
                 report.placed_position_ids.push(pos_id);
                 break;
@@ -5527,6 +5711,38 @@ impl ExecutionEngine {
                     fee_usdc,
                     close_eoid_opt: None,
                     exchange_close_unfilled: true,
+                }
+            }
+        }
+    }
+
+    /// Closes or cancels surviving linked carry peers emitted by exchange-flat reconciliation.
+    pub fn close_or_cancel_reconciled_carry_peers(&self, peer_pids: &[i64]) {
+        for &peer_pid in peer_pids {
+            match self.close_or_cancel_position(peer_pid, EXIT_REASON_CARRY_PEER_STOPPED, Some(300))
+            {
+                Ok(rep) => {
+                    tracing::info!(
+                        position_id = peer_pid,
+                        symbol = %rep.symbol,
+                        final_status = %rep.final_status,
+                        reason = EXIT_REASON_CARRY_PEER_STOPPED,
+                        "Closed/cancelled linked carry peer after EXCHANGE_RECONCILED_FLAT"
+                    );
+                }
+                Err(e) if is_benign_closed_or_cancelled_race(&e) => {
+                    tracing::debug!(
+                        position_id = peer_pid,
+                        error = %e,
+                        "Skipping benign already-closed/cancelled race on reconciled carry peer"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        position_id = peer_pid,
+                        error = %e,
+                        "Failed closing/cancelling reconciled carry peer"
+                    );
                 }
             }
         }
@@ -6301,10 +6517,15 @@ impl ExecutionEngine {
                     continue;
                 }
                 if cfg.execution_mode().is_live_or_testnet() {
-                    if let Err(e) = rec_engine.reconciler.sync_db_with_hyperliquid() {
-                        tracing::warn!(error = %e, "15s Hyperliquid 1:1 synchronization error");
-                    } else {
-                        let _ = rec_engine.record_portfolio_snapshot(None, None);
+                    match rec_engine.reconciler.sync_db_with_hyperliquid() {
+                        Ok(rep) => {
+                            rec_engine
+                                .close_or_cancel_reconciled_carry_peers(&rep.carry_peer_close_ids);
+                            let _ = rec_engine.record_portfolio_snapshot(None, None);
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "15s Hyperliquid 1:1 synchronization error");
+                        }
                     }
                     if rec_engine.ws_cache.needs_rest_gap_reconcile() {
                         gap_fill_retry_streak = gap_fill_retry_streak.saturating_add(1);
@@ -7818,6 +8039,7 @@ mod tests {
             EntryUrgency::MakerOnly,
             false,
             false,
+            false,
             true,
         ));
         assert!(!should_route_twap_entry(
@@ -7828,6 +8050,7 @@ mod tests {
             EntryUrgency::MakerOnly,
             false,
             false,
+            false,
             true,
         ));
         assert!(!should_route_twap_entry(
@@ -7836,6 +8059,7 @@ mod tests {
             5_000.0,
             50_000.0,
             EntryUrgency::MakerOnly,
+            false,
             false,
             false,
             true,
@@ -7848,6 +8072,7 @@ mod tests {
             EntryUrgency::ChaseToIoc,
             false,
             false,
+            false,
             true,
         ));
         assert!(should_route_twap_entry(
@@ -7858,6 +8083,18 @@ mod tests {
             EntryUrgency::MakerOnly,
             false,
             false,
+            false,
+            true,
+        ));
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            50_000.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
             true,
         ));
 
@@ -7961,5 +8198,179 @@ mod tests {
             false,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_s4_unhedged_timeout_suppresses_stale_partner_and_partner_cooldown_blocks_orphan_leg1() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+        let engine = ExecutionEngine::new(db.clone());
+        db.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+        db.set_config_value("carry_unhedged_max_hold_hours", "2.0", None)
+            .unwrap();
+        db.set_config_value("min_entry_interval_sec", "0", None)
+            .unwrap();
+        db.set_config_value("funding_entry_timing_enabled", "false", None)
+            .unwrap();
+
+        let seed_asset = |coin: &str, idx: u32, px: f64, fr: f64| -> ExchangeAsset {
+            let aid = db
+                .upsert_exchange_asset(&AssetUpsertInput {
+                    raw_symbol_or_coin: coin.to_string(),
+                    asset_index: idx,
+                    sz_decimals: 2,
+                    tick_size: 0.01,
+                    lot_step_size: 0.01,
+                    max_leverage: 10.0,
+                    mark_price: px,
+                    mid_price: px,
+                    oracle_price: px,
+                    funding_rate_hourly: fr,
+                    day_volume_usdc: 30_000_000.0,
+                    open_interest_usdc: 25_000_000.0,
+                    prev_day_price: px,
+                    is_core_eligible: true,
+                    is_event_eligible: true,
+                    is_priority_watched: true,
+                })
+                .unwrap();
+            db.get_asset_by_id(aid).unwrap().unwrap()
+        };
+
+        let btc = seed_asset("BTC", 0, 50_000.0, -0.0005);
+        let eth = seed_asset("ETH", 1, 2_500.0, 0.0005);
+        let sol = seed_asset("SOL", 2, 150.0, -0.0005);
+        let avax = seed_asset("AVAX", 3, 25.0, 0.0005);
+
+        let mk_carry_sig = |asset: &ExchangeAsset, target_w: f64, cur_w: f64, action: &str| {
+            let mut sig = mk_test_sig(asset.id, target_w, Some(TRIGGER_CARRY_PAIR));
+            sig.symbol = asset.symbol.clone();
+            sig.coin = asset.coin.clone();
+            sig.mark_price = asset.mark_price;
+            sig.funding_rate_hourly = asset.funding_rate_hourly;
+            sig.current_weight = cur_w;
+            sig.delta_weight = target_w - cur_w;
+            sig.rebalance_action = action.to_string();
+            sig
+        };
+        let mk_cycle =
+            |signals: Vec<SleeveSignalInput>, partners: HashMap<i64, i64>| SignalCycleOutput {
+                signals,
+                breadth: aegis_signals::MarketBreadthSnapshot::default(),
+                risk_tier: aegis_core::RiskTier::Extreme,
+                leverage_multiplier: 1.85,
+                s1_gross_weight: 0.0,
+                s2_gross_weight: 0.0,
+                s3_gross_weight: 0.0,
+                s4_gross_weight: 0.15,
+                total_gross_weight: 0.15,
+                total_net_weight: 0.0,
+                carry_partner_by_asset: partners,
+            };
+
+        // 1. Live CARRY_UNHEDGED_TIMEOUT closes BTC and suppresses stale same-cycle ETH partner entry
+        let stale_pid = db
+            .create_working_order(&WorkingOrderInput {
+                asset_id: btc.id,
+                client_order_id: "v2-cp-1x2-1000-l-1".to_string(),
+                side: OrderSide::Long,
+                limit_price: btc.mark_price,
+                requested_quantity: 0.02,
+                reserved_margin_usdc: 500.0,
+                portfolio_weight: 0.075,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.075,
+                protective_stop_px: btc.mark_price * 0.94,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-stale-btc".to_string()),
+                reason: TRIGGER_CARRY_PAIR.to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open_with_options(
+            stale_pid,
+            btc.mark_price,
+            0.02,
+            0.1,
+            btc.mark_price * 0.94,
+            Some(0.0),
+            Some("hl-stale-btc"),
+            "FILLED",
+            true,
+        )
+        .unwrap();
+
+        let t_timeout = now_ms() + 3 * 3_600_000;
+        let stale_cycle = mk_cycle(
+            vec![
+                mk_carry_sig(&btc, 0.075, 0.075, "HOLD"),
+                mk_carry_sig(&eth, -0.075, 0.0, ACTION_OPEN_SHORT),
+            ],
+            HashMap::from([(btc.id, eth.id), (eth.id, btc.id)]),
+        );
+        let rep_timeout = engine
+            .execute_signal_rebalance_at(&stale_cycle, 10_000.0, Some(t_timeout))
+            .unwrap();
+        assert_eq!(rep_timeout.positions_closed, 1);
+        assert_eq!(rep_timeout.working_orders_placed, 0);
+        assert_eq!(
+            db.get_position_by_id(stale_pid)
+                .unwrap()
+                .unwrap()
+                .exit_reason
+                .as_deref(),
+            Some("CARRY_UNHEDGED_TIMEOUT")
+        );
+        assert!(db.get_assets_ordered().unwrap().is_empty());
+        assert!(db.get_assets_held().unwrap().is_empty());
+
+        // 2. Active DB cooldown (or ACTION_COOLDOWN_BLOCKED) on partner AVAX blocks orphan Leg 1 SOL
+        db.insert_asset_cooldown(avax.id, "STOP_OUT", "CARRY_PAIR_STOP", 3600)
+            .unwrap();
+        let cd_cycle_1 = mk_cycle(
+            vec![
+                mk_carry_sig(&sol, 0.075, 0.0, ACTION_OPEN_LONG),
+                mk_carry_sig(&avax, -0.075, 0.0, ACTION_OPEN_SHORT),
+            ],
+            HashMap::from([(sol.id, avax.id), (avax.id, sol.id)]),
+        );
+        let rep_cd_1 = engine
+            .execute_signal_rebalance_at(&cd_cycle_1, 10_000.0, Some(t_timeout + 5_000))
+            .unwrap();
+        assert_eq!(
+            rep_cd_1.working_orders_placed, 0,
+            "Leg 1 SOL must not enter alone when partner AVAX is in DB cooldown"
+        );
+
+        let cd_cycle_2 = mk_cycle(
+            vec![
+                mk_carry_sig(&sol, 0.075, 0.0, ACTION_OPEN_LONG),
+                mk_carry_sig(&avax, -0.075, 0.0, ACTION_COOLDOWN_BLOCKED),
+            ],
+            HashMap::from([(sol.id, avax.id), (avax.id, sol.id)]),
+        );
+        let rep_cd_2 = engine
+            .execute_signal_rebalance_at(&cd_cycle_2, 10_000.0, Some(t_timeout + 10_000))
+            .unwrap();
+        assert_eq!(
+            rep_cd_2.working_orders_placed, 0,
+            "Leg 1 SOL must not enter alone when partner AVAX is ACTION_COOLDOWN_BLOCKED"
+        );
+
+        // 3. Control: unblocked fresh pair (LINK, DOGE) enters Leg 1 cleanly on Tick 1
+        let link = seed_asset("LINK", 4, 15.0, -0.0005);
+        let doge = seed_asset("DOGE", 5, 0.20, 0.0005);
+        let ok_cycle = mk_cycle(
+            vec![
+                mk_carry_sig(&link, 0.075, 0.0, ACTION_OPEN_LONG),
+                mk_carry_sig(&doge, -0.075, 0.0, ACTION_OPEN_SHORT),
+            ],
+            HashMap::from([(link.id, doge.id), (doge.id, link.id)]),
+        );
+        let rep_ok = engine
+            .execute_signal_rebalance_at(&ok_cycle, 10_000.0, Some(t_timeout + 15_000))
+            .unwrap();
+        assert_eq!(rep_ok.working_orders_placed, 1);
     }
 }

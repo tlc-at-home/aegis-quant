@@ -193,6 +193,7 @@ fn make_sig_out(signals: Vec<SleeveSignalInput>) -> SignalCycleOutput {
         total_gross_weight: 0.40,
         total_net_weight: 0.0,
         signals,
+        carry_partner_by_asset: std::collections::HashMap::new(),
     }
 }
 

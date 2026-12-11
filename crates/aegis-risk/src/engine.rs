@@ -658,10 +658,18 @@ impl RiskEngine {
         }
 
         let weight_cap_notional = equity * self.limits.max_single_asset_weight;
+        let sizing_stop_frac = if self.limits.is_carry_pair_mode
+            && self.limits.carry_pair_sl_pct.is_finite()
+            && self.limits.carry_pair_sl_pct > 1e-6
+        {
+            stop_distance_frac.min(self.limits.carry_pair_sl_pct)
+        } else {
+            stop_distance_frac
+        };
         let risk_parity_notional = if self.limits.risk_per_trade_equity_pct.is_finite()
             && self.limits.risk_per_trade_equity_pct > 0.0
         {
-            (equity * self.limits.risk_per_trade_equity_pct) / stop_distance_frac
+            (equity * self.limits.risk_per_trade_equity_pct) / sizing_stop_frac
         } else {
             f64::INFINITY
         };
@@ -2405,5 +2413,89 @@ mod tests {
         );
         assert!((taker_commit.fees_paid_usdc - 2.8).abs() < 1e-9);
         assert!((taker_commit.available_cash_after_usdc - 9_997.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_carry_pair_sizing_uses_pair_sl_without_emergency_sl_clipping() {
+        // Extreme tier: target_leverage_multiplier=1.85, max_single_asset_weight=0.25, risk_per_trade=0.010
+        // With wide 12% emergency SL and 3.0% pair SL:
+        // - Old logic clipped risk_parity_notional to $10k * 0.01 / 0.12 = $833.33 (< $1,387.50).
+        // - Fixed logic sizes risk_parity_notional using min(0.12, 0.030) = 0.030 -> $3,333.33,
+        //   so the 13.875% carry leg target ($1,387.50) passes unclipped!
+        let mut cfg = ConfigMap::new();
+        cfg.insert("risk_tier", "extreme");
+        cfg.insert("carry_pair_sl_pct", "0.030");
+        cfg.insert("carry_leg_emergency_sl_pct", "0.120");
+        let base_limits = RiskLimitsConfig::from_config_map(&cfg);
+        let carry_risk = RiskEngine::new(base_limits.for_carry_pair());
+        assert!(carry_risk.limits.is_carry_pair_mode);
+
+        let mut asset = sample_sol_asset();
+        asset.mark_price = 100.0;
+        asset.mid_price = 100.0;
+        asset.oracle_price = 100.0;
+        asset.tick_size = 0.01;
+        asset.lot_step_size = 0.01;
+        let ledger = carry_risk.evaluate_ledger(10_000.0, &[]);
+
+        let plan = carry_risk.size_working_order_from_weights(
+            &asset,
+            0.13875,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            &ledger,
+            Some(8.0),
+        );
+        assert!(plan.approved, "rejection={:?}", plan.rejection_reason);
+        assert!(
+            (plan.target_notional_usdc - 1_387.50).abs() < 1.5,
+            "expected unclipped $1,387.50 carry leg notional, got {}",
+            plan.target_notional_usdc
+        );
+        // Exchange-native catastrophe SL still sits at 12.0% fixed-fractional, TP is 0.0
+        assert!((plan.protective_stop_px - 88.00).abs() < 1e-9);
+        assert!((plan.stop_distance_pct - 12.0).abs() < 1e-9);
+        assert_eq!(plan.take_profit_px, 0.0);
+        assert_eq!(plan.tp_distance_pct, 0.0);
+
+        // When carry_pair_sl_pct == 0.0 (pair stop disabled), sizing cleanly uses emergency SL
+        let mut disabled_pair_cfg = cfg;
+        disabled_pair_cfg.insert("carry_pair_sl_pct", "0.0");
+        let disabled_pair_risk =
+            RiskEngine::new(RiskLimitsConfig::from_config_map(&disabled_pair_cfg).for_carry_pair());
+        let clipped_plan = disabled_pair_risk.size_working_order_from_weights(
+            &asset,
+            0.13875,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            &ledger,
+            Some(8.0),
+        );
+        assert!(clipped_plan.approved);
+        assert!(
+            (clipped_plan.target_notional_usdc - 833.0).abs() < 1.5,
+            "expected $833 risk-parity cap at 12% SL when pair SL disabled, got {}",
+            clipped_plan.target_notional_usdc
+        );
+        assert_eq!(clipped_plan.take_profit_px, 0.0);
+
+        // confirm_order_fill_to_open preserves 6% default emergency SL (ignoring ATR) and TP == 0.0
+        let default_carry = RiskEngine::new(RiskLimitsConfig::default().for_carry_pair());
+        let commit = default_carry.confirm_order_fill_to_open(
+            OrderSide::Short,
+            100.0,
+            10.0,
+            1_000.0,
+            false,
+            0.01,
+            Some(0.5),
+            &ledger,
+        );
+        assert!((commit.protective_stop_px - 106.00).abs() < 1e-9);
+        assert_eq!(commit.take_profit_px, 0.0);
     }
 }

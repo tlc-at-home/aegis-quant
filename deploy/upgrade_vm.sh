@@ -99,7 +99,7 @@ install -m 0755 "${AEGIS_ROOT}/target/release/aegis-quant" "${BIN_DIR}/aegis-qua
 chcon -t bin_t "${BIN_DIR}/aegis-quant" 2>/dev/null || true
 
 if [[ "${SYNC_CONFIG}" -eq 1 ]]; then
-  echo "[4b/6] Syncing v2.2.1 strategy & risk system_config defaults (--sync-config)"
+  echo "[4b/6] Syncing v2.2.2 strategy & risk system_config defaults (--sync-config)"
   "${BIN_DIR}/aegis-quant" --db "${DATA_DIR}/aegis_quant.db" db --init
   "${BIN_DIR}/aegis-quant" --db "${DATA_DIR}/aegis_quant.db" config sync-roadmap --dry-run
   "${BIN_DIR}/aegis-quant" --db "${DATA_DIR}/aegis_quant.db" config sync-roadmap --apply

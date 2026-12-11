@@ -84,6 +84,8 @@ pub struct CutoverReconcileReport {
     pub legacy_positions_closed: usize,
     pub legacy_positions_adopted: usize,
     pub local_orphans_closed: usize,
+    #[serde(default)]
+    pub carry_peer_close_ids: Vec<i64>,
     pub details: Vec<String>,
 }
 
@@ -767,34 +769,35 @@ impl CutoverReconciler {
                 );
             }
 
-            let (closed_cnt, adopted_cnt, orphans_cnt, mut tpsl_syncs) =
-                commit_positions_and_ledger_locked(
-                    &self.db,
-                    &post_cfg,
-                    snapshot_ts_ms,
-                    exchange_equity_usdc,
-                    eff_cap_eq,
-                    &open_coins,
-                    &orders_index.resting_exchange_oids,
-                    &orders_index.cloid_to_oid,
-                    open_orders_fetch_ok,
-                    &orphan_plan.active_chasing_partial_coins,
-                    &prepared_positions,
-                    &existing_open_by_coin,
-                    &parsed_fills_by_coin,
-                    &replay_out,
-                    user_fills_fetch_ok,
-                    should_run_ledger_replay,
-                    meta_catalog.as_ref(),
-                    &mut assets_by_symbol,
-                    &prefetched_bars_by_coin,
-                    &in_flight_positions,
-                    close_legacy_positions,
-                    &mut report.details,
-                )?;
-            report.legacy_positions_closed = closed_cnt;
-            report.legacy_positions_adopted = adopted_cnt;
-            report.local_orphans_closed = orphans_cnt;
+            let commit_res = commit_positions_and_ledger_locked(
+                &self.db,
+                &post_cfg,
+                snapshot_ts_ms,
+                exchange_equity_usdc,
+                eff_cap_eq,
+                &open_coins,
+                &orders_index.resting_exchange_oids,
+                &orders_index.cloid_to_oid,
+                open_orders_fetch_ok,
+                &orphan_plan.active_chasing_partial_coins,
+                &prepared_positions,
+                &existing_open_by_coin,
+                &parsed_fills_by_coin,
+                &replay_out,
+                user_fills_fetch_ok,
+                should_run_ledger_replay,
+                meta_catalog.as_ref(),
+                &mut assets_by_symbol,
+                &prefetched_bars_by_coin,
+                &in_flight_positions,
+                close_legacy_positions,
+                &mut report.details,
+            )?;
+            report.legacy_positions_closed = commit_res.legacy_positions_closed;
+            report.legacy_positions_adopted = commit_res.legacy_positions_adopted;
+            report.local_orphans_closed = commit_res.local_orphans_closed;
+            report.carry_peer_close_ids = commit_res.carry_peer_close_ids;
+            let mut tpsl_syncs = commit_res.tpsl_syncs;
 
             {
                 let mut cache_map = self.ledger_cache.lock();
@@ -807,7 +810,11 @@ impl CutoverReconciler {
             }
 
             let live_in_flight = self.in_flight_position_ops.lock().clone();
-            tpsl_syncs.retain(|t| !live_in_flight.contains(&t.position_id));
+            let carry_peer_set: HashSet<i64> =
+                report.carry_peer_close_ids.iter().copied().collect();
+            tpsl_syncs.retain(|t| {
+                !live_in_flight.contains(&t.position_id) && !carry_peer_set.contains(&t.position_id)
+            });
             (post_cfg, tpsl_syncs)
         };
 
@@ -1684,5 +1691,270 @@ mod tests {
         assert!(sync2.exchange_reachable);
         assert!(aa_queried.lock().is_empty());
         assert!(update_lev_calls.lock().is_empty());
+    }
+
+    #[test]
+    fn test_s4_reconcile_carry_working_promotion_flat_peer_close_and_dual_flat() {
+        use aegis_core::OrderSide;
+        use aegis_db::OidUpdate;
+
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+        db.set_config_value("carry_leg_emergency_sl_pct", "0.060", None)
+            .unwrap();
+
+        let mk_asset = |coin: &str, idx: u32| -> i64 {
+            db.upsert_exchange_asset(&aegis_db::AssetUpsertInput {
+                raw_symbol_or_coin: coin.to_string(),
+                asset_index: idx,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 100.0,
+                mid_price: 100.0,
+                oracle_price: 100.0,
+                funding_rate_hourly: 0.0,
+                day_volume_usdc: 20_000_000.0,
+                open_interest_usdc: 20_000_000.0,
+                prev_day_price: 100.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap()
+        };
+
+        let btc_id = mk_asset("BTC", 0);
+        let eth_id = mk_asset("ETH", 1);
+        let sol_id = mk_asset("SOL", 2);
+        let avax_id = mk_asset("AVAX", 3);
+
+        // 1. In-place WORKING carry promotion preserves take_profit_px = 0.0 and places SL trigger only
+        let w_btc = db
+            .create_working_order(&aegis_db::WorkingOrderInput {
+                asset_id: btc_id,
+                client_order_id: "v2-cp-0x1-1000-l-1".to_string(),
+                side: OrderSide::Long,
+                limit_price: 100.0,
+                requested_quantity: 5.0,
+                reserved_margin_usdc: 500.0,
+                portfolio_weight: 0.1,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.1,
+                protective_stop_px: 94.0,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-801".to_string()),
+                reason: aegis_signals::TRIGGER_CARRY_PAIR.to_string(),
+            })
+            .unwrap();
+        // Also ETH open carry peer (missing SL OID so Phase 3 queues it in tpsl_syncs, then flat BTC leaves ETH open)
+        let o_eth = db
+            .create_working_order(&aegis_db::WorkingOrderInput {
+                asset_id: eth_id,
+                client_order_id: "v2-cp-0x1-1000-s-2".to_string(),
+                side: OrderSide::Short,
+                limit_price: 100.0,
+                requested_quantity: 5.0,
+                reserved_margin_usdc: 500.0,
+                portfolio_weight: -0.1,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: -0.1,
+                protective_stop_px: 106.0,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-802".to_string()),
+                reason: aegis_signals::TRIGGER_CARRY_PAIR.to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open_with_options(
+            o_eth,
+            100.0,
+            5.0,
+            0.1,
+            106.0,
+            Some(0.0),
+            Some("hl-802"),
+            "FILLED",
+            true,
+        )
+        .unwrap();
+
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+        let placed_triggers = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+        let trig_srv = Arc::clone(&placed_triggers);
+
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let mut statuses = Vec::new();
+                if let Some(arr) = req
+                    .json_body
+                    .pointer("/action/orders")
+                    .and_then(Value::as_array)
+                {
+                    for o in arr {
+                        let a = o.get("a").and_then(Value::as_u64).unwrap_or(99);
+                        if let Some(tpsl) = o.pointer("/t/trigger/tpsl").and_then(Value::as_str) {
+                            trig_srv.lock().push((a, tpsl.to_string()));
+                            statuses.push(json!({ "waitingForTrigger": { "oid": 55000 + a } }));
+                        } else {
+                            statuses.push(json!({ "filled": { "totalSz": "5.0", "avgPx": "100.0", "oid": 56000 + a } }));
+                        }
+                    }
+                }
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "order", "data": { "statuses": statuses } }
+                }));
+            }
+            let cur_step = step_srv.load(std::sync::atomic::Ordering::SeqCst);
+            let typ = req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match typ {
+                "clearinghouseState" => {
+                    let asset_positions = match cur_step {
+                        // Step 0: BTC filled (promotes w_btc in-place!) and ETH open
+                        0 => vec![
+                            json!({ "position": { "coin": "BTC", "szi": "5.0", "entryPx": "100.0", "positionValue": "500.0", "unrealizedPnl": "0.0" } }),
+                            json!({ "position": { "coin": "ETH", "szi": "-5.0", "entryPx": "100.0", "positionValue": "500.0", "unrealizedPnl": "0.0" } }),
+                        ],
+                        // Step 1: BTC flat on exchange, ETH still open -> carry_peer_close_ids == [o_eth], Phase 4 prunes ETH!
+                        1 => vec![
+                            json!({ "position": { "coin": "ETH", "szi": "-5.0", "entryPx": "100.0", "positionValue": "500.0", "unrealizedPnl": "0.0" } }),
+                        ],
+                        // Step 2: SOL & AVAX dual-leg simultaneous flat -> assetPositions empty -> 0 bogus peer closes!
+                        _ => vec![],
+                    };
+                    MockHttpResponse::ok_json(&json!({
+                        "marginSummary": { "accountValue": "10000.0", "totalMarginUsed": "500.0" },
+                        "withdrawable": "9500.0",
+                        "assetPositions": asset_positions
+                    }))
+                }
+                "userAbstraction" => MockHttpResponse::ok_json(&json!("default")),
+                "spotClearinghouseState" => MockHttpResponse::ok_json(&json!({ "balances": [] })),
+                "frontendOpenOrders" | "openOrders" | "userFillsByTime" => {
+                    MockHttpResponse::ok_json(&json!([]))
+                }
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        let wallet = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23";
+        let pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &srv.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value("wallet_address", wallet, None).unwrap();
+        db.set_config_value("private_key", pk, None).unwrap();
+        db.set_config_value("enforce_cross_margin_before_entry", "false", None)
+            .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let reconciler = CutoverReconciler::new(db.clone(), http);
+
+        // Step 0: In-place WORKING carry promotion preserves take_profit_px == 0.0 and places SL only
+        let rep0 = reconciler.sync_db_with_hyperliquid().unwrap();
+        assert!(rep0.carry_peer_close_ids.is_empty());
+        let btc_pos = db.get_position_by_id(w_btc).unwrap().unwrap();
+        assert_eq!(btc_pos.status, "OPEN");
+        assert_eq!(btc_pos.take_profit_px, 0.0);
+        assert_eq!(btc_pos.take_profit_oid, None);
+        assert!((btc_pos.protective_stop_px - 94.0).abs() < 0.05);
+        {
+            let trigs = placed_triggers.lock();
+            assert!(trigs.iter().all(|(_, kind)| kind == "sl"));
+            assert!(trigs.iter().any(|(a, kind)| *a == 0 && kind == "sl"));
+        }
+
+        // Step 1: Clear ETH SL OID so Phase 3 would queue ETH for Phase 4, then BTC goes flat on exchange!
+        db.update_position_tpsl_orders(o_eth, 106.0, OidUpdate::Clear, 0.0, OidUpdate::Clear)
+            .unwrap();
+        placed_triggers.lock().clear();
+        step.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let rep1 = reconciler.sync_db_with_hyperliquid().unwrap();
+        assert_eq!(
+            db.get_position_by_id(w_btc).unwrap().unwrap().status,
+            "CLOSED"
+        );
+        assert_eq!(
+            db.get_position_by_id(w_btc)
+                .unwrap()
+                .unwrap()
+                .exit_reason
+                .as_deref(),
+            Some("EXCHANGE_RECONCILED_FLAT")
+        );
+        assert_eq!(rep1.carry_peer_close_ids, vec![o_eth]);
+        assert!(
+            placed_triggers.lock().is_empty(),
+            "Phase 4 tpsl_syncs must prune carry_peer_close_ids (ETH) before sync_tpsl_unlocked"
+        );
+
+        // Close ETH cleanly to prepare Step 2
+        db.close_position(o_eth, 100.0, 0.1, "CARRY_PEER_STOPPED")
+            .unwrap();
+
+        // Step 2: Simultaneous dual-leg flat -> BOTH close as EXCHANGE_RECONCILED_FLAT with 0 bogus peer closes!
+        let mk_open_carry = |aid: i64, coid: &str, side: OrderSide| {
+            let pid = db
+                .create_working_order(&aegis_db::WorkingOrderInput {
+                    asset_id: aid,
+                    client_order_id: coid.to_string(),
+                    side,
+                    limit_price: 100.0,
+                    requested_quantity: 4.0,
+                    reserved_margin_usdc: 400.0,
+                    portfolio_weight: 0.1 * side.sign(),
+                    s1_weight_contrib: 0.0,
+                    s2_weight_contrib: 0.0,
+                    s3_weight_contrib: 0.1 * side.sign(),
+                    protective_stop_px: if side == OrderSide::Long { 94.0 } else { 106.0 },
+                    take_profit_px: Some(0.0),
+                    exchange_order_id: Some(format!("hl-e-{coid}")),
+                    reason: aegis_signals::TRIGGER_CARRY_PAIR.to_string(),
+                })
+                .unwrap();
+            db.promote_working_to_open_with_options(
+                pid,
+                100.0,
+                4.0,
+                0.1,
+                if side == OrderSide::Long { 94.0 } else { 106.0 },
+                Some(0.0),
+                Some(&format!("hl-e-{coid}")),
+                "FILLED",
+                true,
+            )
+            .unwrap();
+            pid
+        };
+        let s_sol = mk_open_carry(sol_id, "v2-cp-2x3-2000-l-1", OrderSide::Long);
+        let s_avax = mk_open_carry(avax_id, "v2-cp-2x3-2000-s-2", OrderSide::Short);
+
+        step.store(2, std::sync::atomic::Ordering::SeqCst);
+        let rep2 = reconciler.sync_db_with_hyperliquid().unwrap();
+        assert!(
+            rep2.carry_peer_close_ids.is_empty(),
+            "simultaneous dual-leg flat must emit 0 bogus peer closes, got {:?}",
+            rep2.carry_peer_close_ids
+        );
+        assert_eq!(
+            db.get_position_by_id(s_sol).unwrap().unwrap().status,
+            "CLOSED"
+        );
+        assert_eq!(
+            db.get_position_by_id(s_avax).unwrap().unwrap().status,
+            "CLOSED"
+        );
     }
 }

@@ -51,9 +51,15 @@ pub struct CarrySleeveConfig {
     /// Exit after the pair spread has been non-positive for this many hours.
     #[serde(default = "default_flip_exit_hours")]
     pub flip_exit_hours: f64,
-    /// Basis stop-loss distance for carry legs (consumed by the risk engine).
+    /// Basis stop-loss distance for carry legs (legacy, retained for backwards compatibility).
     #[serde(default = "default_sl_pct")]
     pub sl_pct: f64,
+    /// Combined pair net-PnL stop-loss fraction of average leg notional (`0.0` disables).
+    #[serde(default = "default_pair_sl_pct")]
+    pub pair_sl_pct: f64,
+    /// Fixed-fractional exchange-native single-leg catastrophe stop-loss distance.
+    #[serde(default = "default_leg_emergency_sl_pct")]
+    pub leg_emergency_sl_pct: f64,
     /// Maximum age (hours) for a carry leg left without a hedge partner (`0.0` disables eviction).
     #[serde(default = "default_unhedged_max_hold_hours")]
     pub unhedged_max_hold_hours: f64,
@@ -107,6 +113,14 @@ fn default_sl_pct() -> f64 {
     0.018
 }
 
+fn default_pair_sl_pct() -> f64 {
+    0.030
+}
+
+fn default_leg_emergency_sl_pct() -> f64 {
+    0.060
+}
+
 fn default_unhedged_max_hold_hours() -> f64 {
     2.0
 }
@@ -126,6 +140,8 @@ impl Default for CarrySleeveConfig {
             spread_compress_exit_ratio: default_spread_compress_exit_ratio(),
             flip_exit_hours: default_flip_exit_hours(),
             sl_pct: default_sl_pct(),
+            pair_sl_pct: default_pair_sl_pct(),
+            leg_emergency_sl_pct: default_leg_emergency_sl_pct(),
             unhedged_max_hold_hours: default_unhedged_max_hold_hours(),
         }
     }
@@ -156,6 +172,10 @@ impl CarrySleeveConfig {
                 .clamp(0.1, 0.95),
             flip_exit_hours: cfg.get_f64("carry_flip_exit_hours", 2.0).clamp(0.5, 24.0),
             sl_pct: cfg.get_f64("carry_sl_pct", 0.018).clamp(0.005, 0.10),
+            pair_sl_pct: cfg.get_f64("carry_pair_sl_pct", 0.030).clamp(0.0, 0.15),
+            leg_emergency_sl_pct: cfg
+                .get_f64("carry_leg_emergency_sl_pct", 0.060)
+                .clamp(0.02, 0.25),
             unhedged_max_hold_hours: cfg
                 .get_f64("carry_unhedged_max_hold_hours", 2.0)
                 .clamp(0.0, 72.0),
@@ -384,6 +404,32 @@ pub fn evaluate_carry_sleeve_legs_with_expected(
     now_ms: i64,
     round_trip_cost_bps: f64,
 ) -> Vec<CarryLeg> {
+    evaluate_carry_sleeve_legs_with_expected_and_blocked(
+        assets,
+        held_contexts,
+        cfg,
+        beta_by_asset,
+        expected_funding_by_asset,
+        now_ms,
+        round_trip_cost_bps,
+        &HashSet::new(),
+    )
+}
+
+/// Full Sleeve 4 evaluation returning signed legs, including retained held carry legs, while
+/// excluding `blocked_fresh_ids` (e.g. cooldown or active directional-sleeve conflicts) from
+/// fresh candidate admission (both fresh pairing and unhedged re-hedging).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_carry_sleeve_legs_with_expected_and_blocked(
+    assets: &[ExchangeAsset],
+    held_contexts: &HashMap<i64, HeldPositionContext>,
+    cfg: &CarrySleeveConfig,
+    beta_by_asset: &HashMap<i64, f64>,
+    expected_funding_by_asset: &HashMap<i64, f64>,
+    now_ms: i64,
+    round_trip_cost_bps: f64,
+    blocked_fresh_ids: &HashSet<i64>,
+) -> Vec<CarryLeg> {
     if !cfg.enabled || cfg.budget <= 1e-6 || cfg.max_pairs == 0 {
         return Vec::new();
     }
@@ -463,7 +509,7 @@ pub fn evaluate_carry_sleeve_legs_with_expected(
             }
             continue;
         }
-        if tier1 {
+        if tier1 && !blocked_fresh_ids.contains(&asset.id) {
             fresh.push(cand);
         }
     }
@@ -742,6 +788,8 @@ mod tests {
         assert!((d.spread_compress_exit_ratio - 0.50).abs() < 1e-12);
         assert!((d.flip_exit_hours - 2.0).abs() < 1e-12);
         assert!((d.sl_pct - 0.018).abs() < 1e-12);
+        assert!((d.pair_sl_pct - 0.030).abs() < 1e-12);
+        assert!((d.leg_emergency_sl_pct - 0.060).abs() < 1e-12);
         assert!((d.unhedged_max_hold_hours - 2.0).abs() < 1e-12);
         assert!((d.budget - 0.15).abs() < 1e-12);
 
@@ -755,6 +803,8 @@ mod tests {
         cm.insert("carry_spread_compress_exit_ratio", "0.99");
         cm.insert("carry_flip_exit_hours", "0.1");
         cm.insert("carry_sl_pct", "0.5");
+        cm.insert("carry_pair_sl_pct", "0.5");
+        cm.insert("carry_leg_emergency_sl_pct", "0.5");
         cm.insert("carry_unhedged_max_hold_hours", "100");
         let c = CarrySleeveConfig::from_config_map(&cm);
         assert!((c.min_spread_bps - 0.1).abs() < 1e-12);
@@ -763,7 +813,16 @@ mod tests {
         assert!((c.spread_compress_exit_ratio - 0.95).abs() < 1e-12);
         assert!((c.flip_exit_hours - 0.5).abs() < 1e-12);
         assert!((c.sl_pct - 0.10).abs() < 1e-12);
+        assert!((c.pair_sl_pct - 0.15).abs() < 1e-12);
+        assert!((c.leg_emergency_sl_pct - 0.25).abs() < 1e-12);
         assert!((c.unhedged_max_hold_hours - 72.0).abs() < 1e-12);
+
+        let mut cm_lo = ConfigMap::new();
+        cm_lo.insert("carry_pair_sl_pct", "-0.1");
+        cm_lo.insert("carry_leg_emergency_sl_pct", "0.001");
+        let c_lo = CarrySleeveConfig::from_config_map(&cm_lo);
+        assert!((c_lo.pair_sl_pct - 0.0).abs() < 1e-12);
+        assert!((c_lo.leg_emergency_sl_pct - 0.02).abs() < 1e-12);
 
         // Serde defaults fill missing v2.2 keys
         let parsed: CarrySleeveConfig = serde_json::from_str("{}").unwrap();
@@ -1039,5 +1098,92 @@ mod tests {
             ..v22_cfg()
         };
         assert_eq!(eval_b(&held_old, &no_evict).len(), 1);
+    }
+
+    #[test]
+    fn test_blocked_fresh_assets_excluded_from_pairing_and_rehedge_with_fallback() {
+        // 1. Fresh pairing: asset 2 has highest funding (+0.0010) but is blocked (cooldown/conflict).
+        //    S4 must skip asset 2 and pair asset 1 (-0.0005) with next unblocked asset 3 (+0.0004).
+        let assets = vec![liquid(1, -0.00050), liquid(2, 0.00100), liquid(3, 0.00040)];
+        let blocked = HashSet::from([2_i64]);
+        let legs = evaluate_carry_sleeve_legs_with_expected_and_blocked(
+            &assets,
+            &HashMap::new(),
+            &v22_cfg(),
+            &HashMap::new(),
+            &HashMap::new(),
+            NOW,
+            DEFAULT_CARRY_ROUND_TRIP_COST_BPS,
+            &blocked,
+        );
+        let pairs = carry_legs_to_pairs(&legs);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!((pairs[0].long_asset_id, pairs[0].short_asset_id), (1, 3));
+        assert!(legs.iter().all(|l| l.asset_id != 2));
+
+        // 2. When NO unblocked partner exists, blocked asset exclusion produces zero orphan legs.
+        let two_only = vec![liquid(1, -0.00050), liquid(2, 0.00100)];
+        let orphan_check = evaluate_carry_sleeve_legs_with_expected_and_blocked(
+            &two_only,
+            &HashMap::new(),
+            &v22_cfg(),
+            &HashMap::new(),
+            &HashMap::new(),
+            NOW,
+            DEFAULT_CARRY_ROUND_TRIP_COST_BPS,
+            &blocked,
+        );
+        assert!(orphan_check.is_empty());
+
+        // 3. Unhedged retained leg re-hedge: held long asset 10 skips blocked asset 2 and
+        //    re-hedges with next unblocked short asset 3.
+        let rehedge_assets = vec![liquid(10, -0.00040), liquid(2, 0.00100), liquid(3, 0.00050)];
+        let held = HashMap::from([(10, held_carry(0.05, 10.0, 1))]);
+        let rehedged = evaluate_carry_sleeve_legs_with_expected_and_blocked(
+            &rehedge_assets,
+            &held,
+            &v22_cfg(),
+            &HashMap::new(),
+            &HashMap::new(),
+            NOW,
+            DEFAULT_CARRY_ROUND_TRIP_COST_BPS,
+            &blocked,
+        );
+        assert_eq!(rehedged.len(), 2);
+        let l10 = rehedged.iter().find(|l| l.asset_id == 10).unwrap();
+        let l3 = rehedged.iter().find(|l| l.asset_id == 3).unwrap();
+        assert_eq!(l10.partner_asset_id, Some(3));
+        assert_eq!(l3.partner_asset_id, Some(10));
+        assert!(rehedged.iter().all(|l| l.asset_id != 2));
+
+        // 4. Held unhedged leg with only a blocked partner must NOT re-hedge with the blocked asset
+        //    (and cleanly exits once unhedged_max_hold_hours expires without emitting a pair).
+        let blocked_only = vec![liquid(10, -0.00040), liquid(2, 0.00100)];
+        let hold_unhedged = evaluate_carry_sleeve_legs_with_expected_and_blocked(
+            &blocked_only,
+            &held,
+            &v22_cfg(),
+            &HashMap::new(),
+            &HashMap::new(),
+            NOW,
+            DEFAULT_CARRY_ROUND_TRIP_COST_BPS,
+            &blocked,
+        );
+        assert_eq!(hold_unhedged.len(), 1);
+        assert_eq!(hold_unhedged[0].asset_id, 10);
+        assert_eq!(hold_unhedged[0].partner_asset_id, None);
+
+        let held_expired = HashMap::from([(10, held_carry(0.05, 10.0, 3))]);
+        let expired_out = evaluate_carry_sleeve_legs_with_expected_and_blocked(
+            &blocked_only,
+            &held_expired,
+            &v22_cfg(),
+            &HashMap::new(),
+            &HashMap::new(),
+            NOW,
+            DEFAULT_CARRY_ROUND_TRIP_COST_BPS,
+            &blocked,
+        );
+        assert!(expired_out.is_empty());
     }
 }

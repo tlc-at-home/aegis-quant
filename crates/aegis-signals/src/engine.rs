@@ -10,15 +10,19 @@ use crate::allocator::{
 use crate::breadth::{compute_regime_gate_state_with_chop, MarketBreadthSnapshot, MarketRegime};
 use crate::carry_momentum::evaluate_sleeve_s1_with_features;
 use crate::carry_sleeve::{
-    carry_round_trip_cost_bps, evaluate_carry_sleeve_legs_with_expected, TRIGGER_CARRY_PAIR,
+    carry_round_trip_cost_bps, evaluate_carry_sleeve_legs_with_expected_and_blocked,
+    TRIGGER_CARRY_PAIR,
 };
 use crate::chop_carry_rv::evaluate_chop_carry_rv_pairs;
 use crate::event_reversion::{
     evaluate_sleeve_s3_with_features, EventReversionMetrics, TRIGGER_CAPITULATION_FLUSH,
 };
-use crate::features::{BarCloseCache, CarryLegState, CycleFeatureCache};
+use crate::features::{
+    compute_funding_expected_hourly, BarCloseCache, CarryLegState, CycleFeatureCache,
+};
 use crate::funding_forecast::{
-    compute_premium_index, forecast_hourly_funding, FundingForecastInputs,
+    compute_premium_index, compute_premium_index_opt, forecast_hourly_funding,
+    FundingForecastInputs,
 };
 use crate::trend_breakout::evaluate_sleeve_s2_with_features;
 use aegis_core::{
@@ -43,6 +47,9 @@ pub struct SignalCycleOutput {
     pub s4_gross_weight: f64,
     pub total_gross_weight: f64,
     pub total_net_weight: f64,
+    /// Maps each non-conflicted active carry leg `asset_id` to its paired `partner_asset_id`.
+    #[serde(default)]
+    pub carry_partner_by_asset: HashMap<i64, i64>,
 }
 
 /// Optional portfolio-level context passed into [`SignalEngine::evaluate_cycle_with_portfolio_context`].
@@ -56,6 +63,9 @@ pub struct PortfolioCycleContext {
     pub venue_predicted_funding_by_asset: HashMap<i64, f64>,
     /// Optional explicit cycle timestamp (epoch ms); falls back to bar/asset timestamps when `None`.
     pub now_ms: Option<i64>,
+    /// `true` when `mark_price` and `oracle_price` are independent live venue feeds.
+    /// Left `false` in OHLCV backtests where `mark_price == oracle_price == close`.
+    pub has_live_oracle_premium: bool,
 }
 
 /// Primary Aegis Quant v2.0 Multi-Sleeve Signal Engine.
@@ -231,34 +241,51 @@ impl SignalEngine {
                 self.config.sleeve_budget_priors()
             };
 
-        let expected_funding_by_asset: HashMap<i64, f64> = assets
-            .iter()
-            .map(|asset| {
-                let feat = features.per_asset.get(&asset.id);
-                let expected = if self.config.enable_funding_forecast_model {
-                    let ewma_24h = feat
-                        .map(|f| f.funding_ewma_hourly)
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(asset.funding_rate_hourly);
-                    let oi_chg = feat.and_then(|f| f.oi_change_1h_pct).unwrap_or(0.0);
-                    let venue_pred = portfolio_ctx
-                        .and_then(|p| p.venue_predicted_funding_by_asset.get(&asset.id).copied())
-                        .filter(|v| v.is_finite());
+        let mut s1_expected_funding_by_asset = HashMap::with_capacity(assets.len());
+        let mut s4_expected_funding_by_asset = HashMap::with_capacity(assets.len());
+        let use_live_oracle = portfolio_ctx.is_some_and(|p| p.has_live_oracle_premium);
+        for asset in assets {
+            let feat = features.per_asset.get(&asset.id);
+            let (s1_expected, s4_expected) = if self.config.enable_funding_forecast_model {
+                let oi_chg = feat.and_then(|f| f.oi_change_1h_pct).unwrap_or(0.0);
+                let venue_pred = portfolio_ctx
+                    .and_then(|p| p.venue_predicted_funding_by_asset.get(&asset.id).copied())
+                    .filter(|v| v.is_finite());
+                let forecast_for = |ewma_opt: Option<f64>, premium_index: Option<f64>| {
                     forecast_hourly_funding(&FundingForecastInputs {
                         spot_funding: asset.funding_rate_hourly,
-                        ewma_24h,
-                        premium_index: compute_premium_index(asset.mark_price, asset.oracle_price),
+                        ewma_24h: ewma_opt
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(asset.funding_rate_hourly),
+                        premium_index,
                         oi_change_1h_pct: oi_chg,
                         venue_predicted_funding: venue_pred,
                     })
-                } else {
-                    feat.map(|f| f.funding_expected_hourly)
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(asset.funding_rate_hourly)
                 };
-                (asset.id, expected)
-            })
-            .collect();
+                let s1_prem = Some(compute_premium_index(asset.mark_price, asset.oracle_price));
+                let s4_prem = use_live_oracle
+                    .then(|| compute_premium_index_opt(asset.mark_price, asset.oracle_price))
+                    .flatten();
+                (
+                    forecast_for(feat.map(|f| f.funding_ewma_hourly), s1_prem),
+                    forecast_for(feat.map(|f| f.funding_ewma_24h_hourly), s4_prem),
+                )
+            } else {
+                let s1_val = feat
+                    .map(|f| f.funding_expected_hourly)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(asset.funding_rate_hourly);
+                let s4_val = feat
+                    .map(|f| f.funding_ewma_24h_hourly)
+                    .filter(|v| v.is_finite())
+                    .map(|ewma| compute_funding_expected_hourly(asset.funding_rate_hourly, ewma))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(asset.funding_rate_hourly);
+                (s1_val, s4_val)
+            };
+            s1_expected_funding_by_asset.insert(asset.id, s1_expected);
+            s4_expected_funding_by_asset.insert(asset.id, s4_expected);
+        }
 
         let cycle_now_ms = portfolio_ctx
             .and_then(|p| p.now_ms)
@@ -358,7 +385,7 @@ impl SignalEngine {
             self.config.short_bottom_guard_mode,
             Some(&mut range_bottom_vetoed),
             &self.config.s1_scoring(),
-            Some(&expected_funding_by_asset),
+            Some(&s1_expected_funding_by_asset),
         );
         let mut s2_map = evaluate_sleeve_s2_with_features(
             assets,
@@ -427,8 +454,8 @@ impl SignalEngine {
                     && state.last_update_ms > 0
                 {
                     if let (Some(&my_f), Some(&partner_f)) = (
-                        expected_funding_by_asset.get(&aid),
-                        expected_funding_by_asset.get(&state.partner_asset_id),
+                        s4_expected_funding_by_asset.get(&aid),
+                        s4_expected_funding_by_asset.get(&state.partner_asset_id),
                     ) {
                         let dt_hours = (cycle_now_ms - state.last_update_ms) as f64 / 3_600_000.0;
                         let cur_spread_bps = if state.side >= 0.0 {
@@ -462,15 +489,61 @@ impl SignalEngine {
             self.config.hysteresis.maker_fee_bps,
             self.config.hysteresis.taker_fee_bps,
         );
-        let carry_legs = evaluate_carry_sleeve_legs_with_expected(
+        let cooldown_ids: HashSet<i64> = active_cooldowns.iter().map(|c| c.asset_id).collect();
+        let cooldown_symbols: HashSet<String> = active_cooldowns
+            .iter()
+            .filter(|c| !c.symbol.is_empty())
+            .map(|c| c.symbol.to_ascii_uppercase())
+            .collect();
+        let mut blocked_fresh_ids: HashSet<i64> = HashSet::new();
+        for asset in assets {
+            let in_cooldown = cooldown_ids.contains(&asset.id)
+                || (!asset.symbol.is_empty()
+                    && cooldown_symbols.contains(&asset.symbol.to_ascii_uppercase()));
+            let is_active_carry_leg = effective_held_contexts
+                .get(&asset.id)
+                .is_some_and(|c| c.is_carry_pair && c.current_weight.abs() > 1e-4);
+            let has_directional_weight = !is_active_carry_leg
+                && (s1_map
+                    .get(&asset.id)
+                    .is_some_and(|m| m.w_s1_carry_mom.abs() > 1e-6)
+                    || s2_map
+                        .get(&asset.id)
+                        .is_some_and(|m| m.w_s2_trend_breakout.abs() > 1e-6)
+                    || s3_map
+                        .get(&asset.id)
+                        .is_some_and(|m| m.w_s3_event_reversion.abs() > 1e-6));
+            if in_cooldown || has_directional_weight {
+                blocked_fresh_ids.insert(asset.id);
+            }
+        }
+        let carry_legs = evaluate_carry_sleeve_legs_with_expected_and_blocked(
             assets,
             &effective_held_contexts,
             &eff_carry_cfg,
             &beta_by_asset,
-            &expected_funding_by_asset,
+            &s4_expected_funding_by_asset,
             cycle_now_ms,
             round_trip_cost_bps,
+            &blocked_fresh_ids,
         );
+        // Protect held CARRY_PAIR legs from S1/S2/non-carry S3 blending and spurious REDUCE/FLIP trims
+        // during both retention and pair exit (preserving S1 market_beta).
+        for (&aid, ctx) in &effective_held_contexts {
+            if ctx.is_carry_pair && ctx.current_weight.abs() > 1e-4 {
+                if let Some(m) = s1_map.get_mut(&aid) {
+                    m.w_s1_carry_mom = 0.0;
+                }
+                if let Some(m) = s2_map.get_mut(&aid) {
+                    m.w_s2_trend_breakout = 0.0;
+                    m.event_trigger = None;
+                }
+                if let Some(m) = s3_map.get_mut(&aid) {
+                    m.w_s3_event_reversion = 0.0;
+                    m.event_trigger = None;
+                }
+            }
+        }
         let conflicted_carry_ids: HashSet<i64> = carry_legs
             .iter()
             .filter(|leg| {
@@ -487,9 +560,13 @@ impl SignalEngine {
             .map(|leg| leg.asset_id)
             .collect();
 
+        let mut carry_partner_by_asset: HashMap<i64, i64> = HashMap::new();
         for leg in carry_legs {
             if conflicted_carry_ids.contains(&leg.asset_id) {
                 continue;
+            }
+            if let Some(partner_id) = leg.partner_asset_id {
+                carry_partner_by_asset.insert(leg.asset_id, partner_id);
             }
             let symbol = assets
                 .iter()
@@ -639,6 +716,7 @@ impl SignalEngine {
             s4_gross_weight: round_dp(s4_gross, 4),
             total_gross_weight: round_dp(total_gross, 4),
             total_net_weight: round_dp(total_net, 4),
+            carry_partner_by_asset,
         }
     }
 
@@ -3060,5 +3138,695 @@ mod tests {
         assert_eq!(engine.oi_change_1h_pct(42), None);
         engine.record_open_interest(42, t0 + 3_600_000, 8_800_000.0);
         assert!((engine.oi_change_1h_pct(42).unwrap() - (-0.12)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_signal_engine_carry_partner_map_and_live_oracle_premium_flag() {
+        let mut long_leg = sample_asset(101, "SOL", 150.0, 150.0, -0.0012, 30_000_000.0);
+        long_leg.open_interest_usdc = 25_000_000.0;
+        let mut short_leg = sample_asset(102, "AVAX", 35.0, 35.0, 0.0014, 28_000_000.0);
+        short_leg.open_interest_usdc = 22_000_000.0;
+        let mut neutral = sample_asset(103, "BTC", 90_000.0, 90_000.0, 0.00001, 80_000_000.0);
+        neutral.open_interest_usdc = 60_000_000.0;
+
+        let mut sol_bars = build_trend_bars(101, 150.0, 0.0, 25, 1.0);
+        for b in &mut sol_bars {
+            b.funding_rate = -0.0012;
+        }
+        let mut avax_bars = build_trend_bars(102, 35.0, 0.0, 25, 1.0);
+        for b in &mut avax_bars {
+            b.funding_rate = 0.0014;
+        }
+        let mut bars_by_asset = HashMap::new();
+        bars_by_asset.insert(101, sol_bars);
+        bars_by_asset.insert(102, avax_bars);
+        bars_by_asset.insert(103, build_trend_bars(103, 90_000.0, 0.0, 25, 1.0));
+
+        let carry_cfg = AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: true,
+                budget: 0.16,
+                min_spread_bps: 10.0,
+                min_oi_usdc: 15_000_000.0,
+                min_day_volume_usdc: 2_000_000.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let carry_engine = SignalEngine::new(carry_cfg);
+        let carry_out = carry_engine.evaluate_universe(
+            &[long_leg.clone(), short_leg.clone(), neutral.clone()],
+            &bars_by_asset,
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(carry_out.carry_partner_by_asset.get(&101), Some(&102));
+        assert_eq!(carry_out.carry_partner_by_asset.get(&102), Some(&101));
+        assert!(!carry_out.carry_partner_by_asset.contains_key(&103));
+
+        // Verify live oracle premium gating on PortfolioCycleContext:
+        // Under Q4 Option B, S1 retains exact v2.2.1 behavior (uses compute_premium_index
+        // regardless of has_live_oracle_premium), while S4 gates the live premium term on
+        // has_live_oracle_premium so OHLCV backtests suffer 0% spread shrinkage.
+        let s1_cfg = AllocatorConfig {
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            enable_funding_forecast_model: true,
+            ..Default::default()
+        };
+        let s1_engine = SignalEngine::new(s1_cfg);
+        let mut prem_btc = sample_asset(1, "BTC", 90_000.0, 90_000.0, 0.00010, 80_000_000.0);
+        prem_btc.oracle_price = 90_000.0;
+        let mut prem_sol = sample_asset(2, "SOL", 100.5, 100.0, 0.00010, 30_000_000.0);
+        prem_sol.oracle_price = 100.0;
+
+        let mut prem_bars = HashMap::new();
+        let mut b1 = build_trend_bars(1, 90_000.0, 0.0, 25, 1.0);
+        for b in &mut b1 {
+            b.funding_rate = 0.00010;
+        }
+        let mut b2 = build_trend_bars(2, 100.0, 0.0, 25, 1.0);
+        for b in &mut b2 {
+            b.funding_rate = 0.00010;
+        }
+        prem_bars.insert(1, b1);
+        prem_bars.insert(2, b2);
+
+        let ctx_no_prem = PortfolioCycleContext {
+            has_live_oracle_premium: false,
+            ..Default::default()
+        };
+        let ctx_live_prem = PortfolioCycleContext {
+            has_live_oracle_premium: true,
+            ..Default::default()
+        };
+        let out_s1_no_prem = s1_engine.evaluate_cycle_with_portfolio_context(
+            &[prem_btc.clone(), prem_sol.clone()],
+            &prem_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_no_prem,
+        );
+        let out_s1_live_prem = s1_engine.evaluate_cycle_with_portfolio_context(
+            &[prem_btc, prem_sol],
+            &prem_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_live_prem,
+        );
+        let s1_sol_no_prem = out_s1_no_prem
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 2)
+            .unwrap();
+        let s1_sol_live_prem = out_s1_live_prem
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 2)
+            .unwrap();
+        assert!((s1_sol_no_prem.s1_carry_score - s1_sol_live_prem.s1_carry_score).abs() < 1e-12);
+
+        // S4 carry pair gates on has_live_oracle_premium:
+        // AVAX has +0.8 bps/h funding vs SOL -1.0 bps/h -> 1.8 bps/h unshrunk spread when
+        // has_live_oracle_premium=false, while a -25 bps mark<oracle discount drops AVAX to
+        // -0.355 bps/h vs SOL -0.606 bps/h (0.251 bps/h spread < 0.75) when has_live_oracle_premium=true.
+        let mut s4_long = sample_asset(101, "SOL", 150.0, 150.0, -0.00010, 30_000_000.0);
+        s4_long.open_interest_usdc = 25_000_000.0;
+        let mut s4_short = sample_asset(102, "AVAX", 99.75, 99.75, 0.00008, 28_000_000.0);
+        s4_short.oracle_price = 100.0;
+        s4_short.open_interest_usdc = 22_000_000.0;
+        let mut s4_bars = HashMap::new();
+        let mut s4_b1 = build_trend_bars(101, 150.0, 0.0, 25, 1.0);
+        for b in &mut s4_b1 {
+            b.funding_rate = -0.00010;
+        }
+        let mut s4_b2 = build_trend_bars(102, 99.75, 0.0, 25, 1.0);
+        for b in &mut s4_b2 {
+            b.funding_rate = 0.00008;
+        }
+        s4_bars.insert(101, s4_b1);
+        s4_bars.insert(102, s4_b2);
+
+        let s4_prem_engine = SignalEngine::new(AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            enable_funding_forecast_model: true,
+            ..Default::default()
+        });
+        let s4_no_prem = s4_prem_engine.evaluate_cycle_with_portfolio_context(
+            &[s4_long.clone(), s4_short.clone()],
+            &s4_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_no_prem,
+        );
+        assert_eq!(s4_no_prem.carry_partner_by_asset.get(&101), Some(&102));
+        assert!(s4_no_prem.s4_gross_weight > 0.0);
+
+        // Changing oracle_price when has_live_oracle_premium=false has zero effect on S4
+        let mut s4_short_flat_oracle = s4_short.clone();
+        s4_short_flat_oracle.oracle_price = 99.75;
+        let s4_no_prem_flat = s4_prem_engine.evaluate_cycle_with_portfolio_context(
+            &[s4_long.clone(), s4_short_flat_oracle],
+            &s4_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_no_prem,
+        );
+        assert!((s4_no_prem.s4_gross_weight - s4_no_prem_flat.s4_gross_weight).abs() < 1e-12);
+
+        // Enabling has_live_oracle_premium=true includes the -25 bps mark<oracle discount on AVAX
+        let s4_live_prem = s4_prem_engine.evaluate_cycle_with_portfolio_context(
+            &[s4_long, s4_short],
+            &s4_bars,
+            &HashMap::new(),
+            &[],
+            &ctx_live_prem,
+        );
+        assert!(s4_live_prem.carry_partner_by_asset.is_empty());
+        assert_eq!(s4_live_prem.s4_gross_weight, 0.0);
+    }
+
+    #[test]
+    fn test_q4_option_b_s1_preserves_v221_funding_while_s4_uses_normalized_unshrunk_funding() {
+        use crate::carry_momentum::compute_s1_carry_score_with_expected;
+        use crate::features::compute_funding_ewma;
+
+        // 4h bars: 24 bars at +0.1 bps/h, final bar jumps to -1.0 bps/h (SOL) and +1.8 bps/h (AVAX).
+        // Under 1h alpha (2/25), S4 unshrunk spread is only ~0.818 bps/h (24h edge 19.6 < 25.0 -> rejected).
+        // Under S4 wall-clock 4h alpha (1 - 0.92^4) + unshrunk (50/65, 15/65), spread is ~1.257 bps/h (30.2 >= 25.0 -> opens!).
+        let mut sol_bars = build_trend_bars(101, 150.0, 0.0, 25, 1.0);
+        for b in &mut sol_bars {
+            b.funding_rate = 0.00001;
+        }
+        sol_bars.last_mut().unwrap().funding_rate = -0.00010;
+
+        let mut avax_bars = build_trend_bars(102, 35.0, 0.0, 25, 1.0);
+        for b in &mut avax_bars {
+            b.funding_rate = 0.00001;
+        }
+        avax_bars.last_mut().unwrap().funding_rate = 0.00018;
+
+        let mut sol = sample_asset(101, "SOL", 150.0, 150.0, -0.00010, 30_000_000.0);
+        sol.open_interest_usdc = 25_000_000.0;
+        sol.oracle_price = 149.25; // +50 bps mark>oracle premium (tests S1 uses compute_premium_index)
+        let mut avax = sample_asset(102, "AVAX", 35.0, 35.0, 0.00018, 28_000_000.0);
+        avax.open_interest_usdc = 22_000_000.0;
+
+        let mut bars = HashMap::new();
+        bars.insert(101, sol_bars.clone());
+        bars.insert(102, avax_bars.clone());
+
+        // 1. S1 exact v2.2.1 parity (both forecast=true and forecast=false) on 4h bars
+        let s1_fc_engine = SignalEngine::new(AllocatorConfig {
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            enable_funding_forecast_model: true,
+            wall_clock_normalize_indicators: true,
+            ..Default::default()
+        });
+        let out_s1_fc = s1_fc_engine.evaluate_cycle_with_portfolio_context(
+            &[sol.clone(), avax.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &PortfolioCycleContext {
+                has_live_oracle_premium: false,
+                ..Default::default()
+            },
+        );
+        let sol_sig_fc = out_s1_fc
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 101)
+            .unwrap();
+        let v221_ewma_sol = compute_funding_ewma(&sol_bars, sol.funding_rate_hourly);
+        let v221_expected_sol = forecast_hourly_funding(&FundingForecastInputs {
+            spot_funding: sol.funding_rate_hourly,
+            ewma_24h: v221_ewma_sol,
+            premium_index: Some(compute_premium_index(sol.mark_price, sol.oracle_price)),
+            oi_change_1h_pct: 0.0,
+            venue_predicted_funding: None,
+        });
+        let v221_score_fc =
+            compute_s1_carry_score_with_expected(v221_expected_sol, sol_sig_fc.s1_mom_score);
+        assert!(
+            (sol_sig_fc.s1_carry_score - v221_score_fc).abs() < 1e-12,
+            "S1 forecast score ({}) must match v2.2.1 ({v221_score_fc})",
+            sol_sig_fc.s1_carry_score
+        );
+
+        let s1_nofc_engine = SignalEngine::new(AllocatorConfig {
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            enable_funding_forecast_model: false,
+            wall_clock_normalize_indicators: true,
+            ..Default::default()
+        });
+        let out_s1_nofc = s1_nofc_engine.evaluate_cycle_with_portfolio_context(
+            &[sol.clone(), avax.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &PortfolioCycleContext::default(),
+        );
+        let sol_sig_nofc = out_s1_nofc
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 101)
+            .unwrap();
+        let v221_nofc_expected =
+            compute_funding_expected_hourly(sol.funding_rate_hourly, v221_ewma_sol);
+        let v221_score_nofc =
+            compute_s1_carry_score_with_expected(v221_nofc_expected, sol_sig_nofc.s1_mom_score);
+        assert!(
+            (sol_sig_nofc.s1_carry_score - v221_score_nofc).abs() < 1e-12,
+            "S1 non-forecast score ({}) must match v2.2.1 ({v221_score_nofc})",
+            sol_sig_nofc.s1_carry_score
+        );
+
+        // 2. S4 uses normalized 4h EWMA + unshrunk forecast on 4h bars and opens the carry pair
+        //    (ignoring sol's mark>oracle premium when has_live_oracle_premium=false).
+        let s4_engine = SignalEngine::new(AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            enable_funding_forecast_model: true,
+            wall_clock_normalize_indicators: true,
+            ..Default::default()
+        });
+        let out_s4 = s4_engine.evaluate_cycle_with_portfolio_context(
+            &[sol.clone(), avax.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &PortfolioCycleContext {
+                has_live_oracle_premium: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out_s4.carry_partner_by_asset.get(&101), Some(&102));
+        assert_eq!(out_s4.carry_partner_by_asset.get(&102), Some(&101));
+        assert!(out_s4.s4_gross_weight > 0.0);
+
+        // Disabling wall_clock_normalize_indicators reverts S4 EWMA back to 1h alpha -> spread < 0.75 -> closed
+        let s4_unnorm = SignalEngine::new(AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            enable_funding_forecast_model: true,
+            wall_clock_normalize_indicators: false,
+            ..Default::default()
+        });
+        let out_unnorm = s4_unnorm.evaluate_cycle_with_portfolio_context(
+            &[sol, avax],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &PortfolioCycleContext {
+                has_live_oracle_premium: false,
+                ..Default::default()
+            },
+        );
+        assert!(out_unnorm.carry_partner_by_asset.is_empty());
+        assert_eq!(out_unnorm.s4_gross_weight, 0.0);
+    }
+
+    #[test]
+    fn test_s4_excludes_cooldown_and_s1_s2_active_assets_without_orphan() {
+        let mk_flat = |id: i64, px: f64, fr: f64| -> Vec<OhlcvBar> {
+            let mut bars = build_trend_bars(id, px, 0.0, 25, 1.0);
+            for b in &mut bars {
+                b.funding_rate = fr;
+            }
+            bars
+        };
+        let mut long_sol = sample_asset(101, "SOL", 150.0, 150.0, -0.0010, 30_000_000.0);
+        long_sol.open_interest_usdc = 25_000_000.0;
+        let mut short_avax = sample_asset(102, "AVAX", 35.0, 35.0, 0.0020, 28_000_000.0);
+        short_avax.open_interest_usdc = 22_000_000.0;
+        let mut short_link = sample_asset(103, "LINK", 20.0, 20.0, 0.0012, 24_000_000.0);
+        short_link.open_interest_usdc = 20_000_000.0;
+
+        let mut bars = HashMap::new();
+        bars.insert(101, mk_flat(101, 150.0, -0.0010));
+        bars.insert(102, mk_flat(102, 35.0, 0.0020));
+        bars.insert(103, mk_flat(103, 20.0, 0.0012));
+
+        // 1. Cooldown on best short (102 by symbol case-insensitively) -> falls back to 101 <-> 103
+        let cd_avax = CooldownAssetView {
+            cooldown_id: 1,
+            asset_id: 999,
+            symbol: "avax-usdc".to_string(),
+            coin: "AVAX".to_string(),
+            cooldown_type: "CARRY_PAIR_STOP".to_string(),
+            reason: "stop".to_string(),
+            triggered_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_000_300_000,
+            remaining_seconds: 300,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let s4_only = SignalEngine::new(AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                max_pairs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let out_cd = s4_only.evaluate_universe(
+            &[long_sol.clone(), short_avax.clone(), short_link.clone()],
+            &bars,
+            &HashMap::new(),
+            std::slice::from_ref(&cd_avax),
+        );
+        assert_eq!(out_cd.carry_partner_by_asset.get(&101), Some(&103));
+        assert_eq!(out_cd.carry_partner_by_asset.get(&103), Some(&101));
+        assert!(!out_cd.carry_partner_by_asset.contains_key(&102));
+        let avax_sig = out_cd.signals.iter().find(|s| s.asset_id == 102).unwrap();
+        assert_eq!(avax_sig.rebalance_action, ACTION_COOLDOWN_BLOCKED);
+
+        // Without 103, cooldown on 102 yields zero carry legs (never single-leg orphan 101)
+        let out_cd_no_alt = s4_only.evaluate_universe(
+            &[long_sol.clone(), short_avax.clone()],
+            &bars,
+            &HashMap::new(),
+            &[cd_avax],
+        );
+        assert!(out_cd_no_alt.carry_partner_by_asset.is_empty());
+        assert_eq!(out_cd_no_alt.s4_gross_weight, 0.0);
+
+        // 2. S1-active asset (102 core-eligible with S1 signal; 101 & 103 event-only Tier-1) is
+        //    excluded from fresh carry pairing and falls back cleanly to 101 <-> 103.
+        let mut s1_long = long_sol.clone();
+        s1_long.is_core_eligible = false;
+        let mut s1_alt = short_link.clone();
+        s1_alt.is_core_eligible = false;
+        let s1_s4_engine = SignalEngine::new(AllocatorConfig {
+            s1_carry_mom_budget: 0.25,
+            s2_trend_breakout_budget: 0.0,
+            s3_event_reversion_budget: 0.0,
+            chop_carry_rv: crate::chop_carry_rv::ChopCarryRvConfig {
+                enable_chop_carry_rv: false,
+                ..Default::default()
+            },
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                max_pairs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let out_s1_block = s1_s4_engine.evaluate_universe(
+            &[s1_long.clone(), short_avax.clone(), s1_alt],
+            &bars,
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(out_s1_block.carry_partner_by_asset.get(&101), Some(&103));
+        assert_eq!(out_s1_block.carry_partner_by_asset.get(&103), Some(&101));
+        assert!(!out_s1_block.carry_partner_by_asset.contains_key(&102));
+
+        let out_s1_no_alt = s1_s4_engine.evaluate_universe(
+            &[s1_long, short_avax.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+        );
+        assert!(out_s1_no_alt.carry_partner_by_asset.is_empty());
+        assert_eq!(out_s1_no_alt.s4_gross_weight, 0.0);
+
+        // 3. S2-active asset (102 trending strongly up; 101 & 103 flat) is excluded from fresh
+        //    carry pairing, falling back to 101 <-> 103 and emitting zero orphans when alone.
+        let mut avax_trend = build_trend_bars(102, 25.0, 0.015, 25, 2.5);
+        for b in &mut avax_trend {
+            b.funding_rate = 0.0020;
+        }
+        let mut s2_short_avax = short_avax;
+        s2_short_avax.mark_price = avax_trend.last().unwrap().close * 1.02;
+        s2_short_avax.oracle_price = s2_short_avax.mark_price;
+        s2_short_avax.prev_day_price = 25.0;
+        let mut s2_bars = bars;
+        s2_bars.insert(102, avax_trend);
+
+        let s2_s4_engine = SignalEngine::new(AllocatorConfig {
+            s1_carry_mom_budget: 0.0,
+            s2_trend_breakout_budget: 0.35,
+            s3_event_reversion_budget: 0.0,
+            chop_carry_rv: crate::chop_carry_rv::ChopCarryRvConfig {
+                enable_chop_carry_rv: false,
+                ..Default::default()
+            },
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                max_pairs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let out_s2_block = s2_s4_engine.evaluate_universe(
+            &[long_sol.clone(), s2_short_avax.clone(), short_link],
+            &s2_bars,
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(out_s2_block.carry_partner_by_asset.get(&101), Some(&103));
+        assert_eq!(out_s2_block.carry_partner_by_asset.get(&103), Some(&101));
+        assert!(!out_s2_block.carry_partner_by_asset.contains_key(&102));
+        let avax_s2_sig = out_s2_block
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 102)
+            .unwrap();
+        assert!(avax_s2_sig.w_s2_trend_breakout.abs() > 0.0);
+
+        let out_s2_no_alt = s2_s4_engine.evaluate_universe(
+            &[long_sol, s2_short_avax],
+            &s2_bars,
+            &HashMap::new(),
+            &[],
+        );
+        assert!(out_s2_no_alt.carry_partner_by_asset.is_empty());
+        assert_eq!(out_s2_no_alt.s4_gross_weight, 0.0);
+    }
+
+    #[test]
+    fn test_s4_held_carry_legs_zero_s1_s2_s3_during_retention_and_exit() {
+        let t0 = 1_700_000_000_000_i64;
+        let hour = 3_600_000_i64;
+
+        // Build bars that trigger strong S1 + S2 + non-carry S3 on 101 and 102 while keeping
+        // neutral breadth (~0.5) via 103 & 104 so neither long nor short is regime-blocked.
+        // Note: 101 uptrend + +8% live spike triggers S1>0, S2>0, and S3<0 simultaneously without
+        // triggering downward-flush zeroing; 102 uptrend + flat mark triggers S2>0 (and S1).
+        let mut sol_bars = build_trend_bars(101, 150.0, 0.015, 25, 2.5);
+        for b in &mut sol_bars {
+            b.funding_rate = -0.00050;
+        }
+        let mut avax_bars = build_trend_bars(102, 30.0, 0.015, 25, 2.5);
+        for b in &mut avax_bars {
+            b.funding_rate = 0.00110;
+        }
+        let btc_bars = build_trend_bars(103, 90_000.0, -0.010, 25, 1.0);
+        let eth_bars = build_trend_bars(104, 3_000.0, -0.010, 25, 1.0);
+
+        let mut sol = sample_asset(
+            101,
+            "SOL",
+            sol_bars.last().unwrap().close * 1.08,
+            150.0,
+            -0.00050,
+            30_000_000.0,
+        );
+        sol.open_interest_usdc = 25_000_000.0;
+        sol.updated_at_ms = t0 + 4 * hour;
+
+        let mut avax = sample_asset(
+            102,
+            "AVAX",
+            avax_bars.last().unwrap().close * 1.02,
+            30.0,
+            0.00110,
+            28_000_000.0,
+        );
+        avax.open_interest_usdc = 22_000_000.0;
+        avax.updated_at_ms = t0 + 4 * hour;
+
+        let btc = sample_asset(
+            103,
+            "BTC",
+            btc_bars.last().unwrap().close,
+            90_000.0,
+            0.00001,
+            80_000_000.0,
+        );
+        let eth = sample_asset(
+            104,
+            "ETH",
+            eth_bars.last().unwrap().close,
+            3_000.0,
+            0.00001,
+            60_000_000.0,
+        );
+
+        let mut bars = HashMap::new();
+        bars.insert(101, sol_bars.clone());
+        bars.insert(102, avax_bars.clone());
+        bars.insert(103, btc_bars);
+        bars.insert(104, eth_bars);
+
+        let combined_cfg = AllocatorConfig {
+            s1_carry_mom_budget: 0.45,
+            s2_trend_breakout_budget: 0.35,
+            s3_event_reversion_budget: 0.20,
+            s3_strict_admission_enabled: false,
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: true,
+                budget: 0.15,
+                max_pairs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Sanity check: without held carry flags, S1/S2/S3 are genuinely active on 101 and 102.
+        let unheld_check = SignalEngine::new(AllocatorConfig {
+            carry_sleeve: crate::carry_sleeve::CarrySleeveConfig {
+                enabled: false,
+                ..combined_cfg.carry_sleeve
+            },
+            ..combined_cfg.clone()
+        })
+        .evaluate_cycle_with_portfolio_context(
+            &[sol.clone(), avax.clone(), btc.clone(), eth.clone()],
+            &bars,
+            &HashMap::new(),
+            &[],
+            &PortfolioCycleContext {
+                now_ms: Some(t0 + 4 * hour),
+                ..Default::default()
+            },
+        );
+        let raw_101 = unheld_check
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 101)
+            .unwrap();
+        let raw_102 = unheld_check
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 102)
+            .unwrap();
+        assert!(raw_101.w_s1_carry_mom.abs() > 0.0 || raw_101.w_s2_trend_breakout.abs() > 0.0);
+        assert!(raw_101.w_s3_event_reversion.abs() > 0.0);
+        assert!(raw_102.w_s1_carry_mom.abs() > 0.0 || raw_102.w_s2_trend_breakout.abs() > 0.0);
+
+        // 1. Retention under strong S1/S2/S3 signals: held CARRY_PAIR legs keep zero S1/S2/non-carry S3
+        //    weights and exact equal-magnitude carry weights without ACTION_REDUCE or sign flip.
+        let engine = SignalEngine::new(combined_cfg);
+        let held = HashMap::from([
+            (
+                101,
+                HeldPositionContext {
+                    current_weight: 0.075,
+                    unrealized_pnl_pct: 0.012,
+                    opened_at_ms: t0,
+                    is_carry_pair: true,
+                    carry_entry_spread_bps: 16.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                102,
+                HeldPositionContext {
+                    current_weight: -0.075,
+                    unrealized_pnl_pct: -0.012,
+                    opened_at_ms: t0,
+                    is_carry_pair: true,
+                    carry_entry_spread_bps: 16.0,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let out_retain = engine.evaluate_cycle_with_portfolio_context(
+            &[sol.clone(), avax.clone(), btc.clone(), eth.clone()],
+            &bars,
+            &held,
+            &[],
+            &PortfolioCycleContext {
+                now_ms: Some(t0 + 4 * hour),
+                ..Default::default()
+            },
+        );
+        let ret_101 = out_retain
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 101)
+            .unwrap();
+        let ret_102 = out_retain
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 102)
+            .unwrap();
+        assert_eq!(ret_101.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert_eq!(ret_102.event_trigger.as_deref(), Some(TRIGGER_CARRY_PAIR));
+        assert_eq!(ret_101.w_s1_carry_mom, 0.0);
+        assert_eq!(ret_101.w_s2_trend_breakout, 0.0);
+        assert_eq!(ret_102.w_s1_carry_mom, 0.0);
+        assert_eq!(ret_102.w_s2_trend_breakout, 0.0);
+        assert!((ret_101.target_weight - 0.075).abs() < 1e-6);
+        assert!((ret_102.target_weight - (-0.075)).abs() < 1e-6);
+        assert_eq!(ret_101.rebalance_action, ACTION_HOLD);
+        assert_eq!(ret_102.rebalance_action, ACTION_HOLD);
+        assert_ne!(ret_101.rebalance_action, ACTION_REDUCE);
+        assert_ne!(ret_102.rebalance_action, ACTION_REDUCE);
+
+        // 2. Pair exit (spread compressed to 0.0 bps < 0.50 * 16.0) while S1/S2/S3 remain active:
+        //    BOTH legs must zero S1/S2/S3 and emit ACTION_CLOSE (never ACTION_REDUCE or HOLD).
+        sol.funding_rate_hourly = 0.00001;
+        avax.funding_rate_hourly = 0.00001;
+        sol.updated_at_ms = t0 + 8 * hour;
+        avax.updated_at_ms = t0 + 8 * hour;
+        for b in &mut sol_bars {
+            b.funding_rate = 0.00001;
+        }
+        for b in &mut avax_bars {
+            b.funding_rate = 0.00001;
+        }
+        bars.insert(101, sol_bars);
+        bars.insert(102, avax_bars);
+
+        let out_exit = engine.evaluate_cycle_with_portfolio_context(
+            &[sol, avax, btc, eth],
+            &bars,
+            &held,
+            &[],
+            &PortfolioCycleContext {
+                now_ms: Some(t0 + 8 * hour),
+                ..Default::default()
+            },
+        );
+        let exit_101 = out_exit.signals.iter().find(|s| s.asset_id == 101).unwrap();
+        let exit_102 = out_exit.signals.iter().find(|s| s.asset_id == 102).unwrap();
+        assert_eq!(exit_101.target_weight, 0.0);
+        assert_eq!(exit_102.target_weight, 0.0);
+        assert_eq!(exit_101.w_s1_carry_mom, 0.0);
+        assert_eq!(exit_101.w_s2_trend_breakout, 0.0);
+        assert_eq!(exit_101.w_s3_event_reversion, 0.0);
+        assert_eq!(exit_102.w_s1_carry_mom, 0.0);
+        assert_eq!(exit_102.w_s2_trend_breakout, 0.0);
+        assert_eq!(exit_102.w_s3_event_reversion, 0.0);
+        assert_eq!(exit_101.rebalance_action, ACTION_CLOSE);
+        assert_eq!(exit_102.rebalance_action, ACTION_CLOSE);
     }
 }

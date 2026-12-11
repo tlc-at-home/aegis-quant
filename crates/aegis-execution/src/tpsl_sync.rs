@@ -43,6 +43,7 @@ pub struct TpslSyncRequest<'a> {
     pub existing_tp_oid: Option<&'a str>,
     pub replace_sl: bool,
     pub replace_tp: bool,
+    pub skip_tp: bool,
 }
 
 /// Detailed outcome of synchronizing SL and TP trigger orders for a position.
@@ -137,6 +138,7 @@ fn resolve_target_tpsl_prices(
     mark_price: f64,
     desired_stop_px: f64,
     desired_tp_px: f64,
+    skip_tp: bool,
     cfg: &ConfigMap,
 ) -> (f64, f64) {
     let ref_mark = if mark_price.is_finite() && mark_price > 0.0 {
@@ -180,13 +182,16 @@ fn resolve_target_tpsl_prices(
         0.0
     };
 
-    let tp_px = if desired_tp_px.is_finite()
+    let tp_px = if skip_tp {
+        0.0
+    } else if desired_tp_px.is_finite()
         && desired_tp_px > 0.0
         && (ref_mark <= 0.0
             || match side {
                 OrderSide::Long => desired_tp_px > ref_mark + tick * 0.5,
                 OrderSide::Short => desired_tp_px < ref_mark - tick * 0.5,
-            }) {
+            })
+    {
         snap_to_tick(desired_tp_px, tick)
     } else if ref_mark > 0.0 {
         match side {
@@ -487,6 +492,7 @@ fn probe_cloid_after_submit_timeout(
 #[derive(Debug, Clone)]
 enum LegOutcome {
     NotRequested,
+    Cleared,
     KeptCanonical(String),
     Replaced(String),
     FailedKeepExisting(Option<String>, String),
@@ -495,6 +501,7 @@ enum LegOutcome {
 impl LegOutcome {
     fn to_oid_update(&self) -> OidUpdate<'_> {
         match self {
+            Self::Cleared => OidUpdate::Clear,
             Self::KeptCanonical(s) | Self::Replaced(s) if !s.trim().is_empty() => {
                 OidUpdate::Set(s.as_str())
             }
@@ -504,7 +511,7 @@ impl LegOutcome {
 
     fn effective_oid(&self) -> Option<String> {
         match self {
-            Self::NotRequested => None,
+            Self::NotRequested | Self::Cleared => None,
             Self::KeptCanonical(s) | Self::Replaced(s) => Some(s.clone()),
             Self::FailedKeepExisting(prev, _) => prev.clone(),
         }
@@ -604,16 +611,21 @@ pub fn sync_tpsl_batch_for_positions(
                 req.mark_price,
                 req.desired_stop_px,
                 req.desired_tp_px,
+                req.skip_tp,
                 cfg,
             );
             let sl_oid = format!("paper-sl-{}", req.position_id);
-            let tp_oid = format!("paper-tp-{}", req.position_id);
+            let tp_oid_opt = (!req.skip_tp).then(|| format!("paper-tp-{}", req.position_id));
+            let tp_update = match tp_oid_opt.as_deref() {
+                Some(tp_oid) => OidUpdate::Set(tp_oid),
+                None => OidUpdate::Clear,
+            };
             let db_res = db.update_position_tpsl_orders(
                 req.position_id,
                 stop_px,
                 OidUpdate::Set(&sl_oid),
                 tp_px,
-                OidUpdate::Set(&tp_oid),
+                tp_update,
             );
             results.push((
                 req.position_id,
@@ -622,7 +634,7 @@ pub fn sync_tpsl_batch_for_positions(
                     stop_px,
                     sl_oid: Some(sl_oid),
                     tp_px,
-                    tp_oid: Some(tp_oid),
+                    tp_oid: tp_oid_opt,
                     sl_failed: false,
                     tp_failed: false,
                     errors: Vec::new(),
@@ -647,6 +659,7 @@ pub fn sync_tpsl_batch_for_positions(
                     req.mark_price,
                     req.desired_stop_px,
                     req.desired_tp_px,
+                    req.skip_tp,
                     cfg,
                 );
                 (
@@ -656,7 +669,11 @@ pub fn sync_tpsl_batch_for_positions(
                         stop_px,
                         sl_oid: req.existing_sl_oid.map(str::to_string),
                         tp_px,
-                        tp_oid: req.existing_tp_oid.map(str::to_string),
+                        tp_oid: if req.skip_tp {
+                            None
+                        } else {
+                            req.existing_tp_oid.map(str::to_string)
+                        },
                         sl_failed: false,
                         tp_failed: false,
                         errors: Vec::new(),
@@ -738,6 +755,7 @@ pub fn sync_tpsl_batch_for_positions(
             req.mark_price,
             req.desired_stop_px,
             req.desired_tp_px,
+            req.skip_tp,
             cfg,
         );
         let sl_plan = plan_single_trigger_leg(
@@ -753,19 +771,45 @@ pub fn sync_tpsl_batch_for_positions(
             sl_band_bps,
             &mut dup_cancels,
         );
-        let tp_plan = plan_single_trigger_leg(
-            true,
-            req.position_id,
-            req.asset,
-            req.side,
-            req.quantity,
-            tp_px,
-            req.existing_tp_oid,
-            req.replace_tp,
-            &parsed,
-            sl_band_bps,
-            &mut dup_cancels,
-        );
+        let tp_plan = if req.skip_tp {
+            let coin_upper = req.asset.coin.trim().to_ascii_uppercase();
+            if let Some(triggers) = parsed.triggers_by_coin.get(&coin_upper) {
+                for t in triggers.iter().filter(|t| t.is_tp) {
+                    dup_cancels.push(CancelWire {
+                        a: req.asset.asset_index,
+                        o: t.oid,
+                    });
+                }
+            }
+            let existing_tp_num_oid = parse_hl_oid(req.existing_tp_oid).or_else(|| {
+                req.existing_tp_oid
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .and_then(|c| parsed.cloid_to_oid.get(&c).copied())
+            });
+            if let Some(old_oid) = existing_tp_num_oid {
+                if !parsed.have_resting_snapshot || parsed.resting_oids.contains(&old_oid) {
+                    dup_cancels.push(CancelWire {
+                        a: req.asset.asset_index,
+                        o: old_oid,
+                    });
+                }
+            }
+            LegResolution::NotRequested
+        } else {
+            plan_single_trigger_leg(
+                true,
+                req.position_id,
+                req.asset,
+                req.side,
+                req.quantity,
+                tp_px,
+                req.existing_tp_oid,
+                req.replace_tp,
+                &parsed,
+                sl_band_bps,
+                &mut dup_cancels,
+            )
+        };
 
         let sl_out = match &sl_plan {
             LegResolution::NotRequested => LegOutcome::NotRequested,
@@ -800,37 +844,41 @@ pub fn sync_tpsl_batch_for_positions(
                 )
             }
         };
-        let tp_out = match &tp_plan {
-            LegResolution::NotRequested => LegOutcome::NotRequested,
-            LegResolution::CanonicalKept { eoid } => LegOutcome::KeptCanonical(eoid.clone()),
-            LegResolution::InvalidKeepExisting {
-                existing_oid,
-                error,
-            } => LegOutcome::FailedKeepExisting(existing_oid.clone(), error.clone()),
-            LegResolution::NeedsReplace {
-                wire,
-                expected_cloid,
-                old_oids_to_cancel,
-                trigger_px,
-                quantity,
-            } => {
-                pending_wires.push(PendingReplacementWire {
-                    pos_idx,
-                    is_tp: true,
-                    asset_index: req.asset.asset_index,
-                    coin: req.asset.coin.clone(),
-                    symbol: req.asset.symbol.clone(),
-                    wire: wire.clone(),
-                    expected_cloid: expected_cloid.clone(),
-                    old_oids_to_cancel: old_oids_to_cancel.clone(),
-                    existing_oid: req.existing_tp_oid.map(str::to_string),
-                    trigger_px: *trigger_px,
-                    quantity: *quantity,
-                });
-                LegOutcome::FailedKeepExisting(
-                    req.existing_tp_oid.map(str::to_string),
-                    "PENDING".to_string(),
-                )
+        let tp_out = if req.skip_tp {
+            LegOutcome::Cleared
+        } else {
+            match &tp_plan {
+                LegResolution::NotRequested => LegOutcome::NotRequested,
+                LegResolution::CanonicalKept { eoid } => LegOutcome::KeptCanonical(eoid.clone()),
+                LegResolution::InvalidKeepExisting {
+                    existing_oid,
+                    error,
+                } => LegOutcome::FailedKeepExisting(existing_oid.clone(), error.clone()),
+                LegResolution::NeedsReplace {
+                    wire,
+                    expected_cloid,
+                    old_oids_to_cancel,
+                    trigger_px,
+                    quantity,
+                } => {
+                    pending_wires.push(PendingReplacementWire {
+                        pos_idx,
+                        is_tp: true,
+                        asset_index: req.asset.asset_index,
+                        coin: req.asset.coin.clone(),
+                        symbol: req.asset.symbol.clone(),
+                        wire: wire.clone(),
+                        expected_cloid: expected_cloid.clone(),
+                        old_oids_to_cancel: old_oids_to_cancel.clone(),
+                        existing_oid: req.existing_tp_oid.map(str::to_string),
+                        trigger_px: *trigger_px,
+                        quantity: *quantity,
+                    });
+                    LegOutcome::FailedKeepExisting(
+                        req.existing_tp_oid.map(str::to_string),
+                        "PENDING".to_string(),
+                    )
+                }
             }
         };
 
@@ -846,9 +894,13 @@ pub fn sync_tpsl_batch_for_positions(
     }
 
     let _ = &planned; // keeps ownership clear for req/stop_px/tp_px below
-    let mut confirmed_cancels: Vec<CancelWire> = dup_cancels;
-    let mut cancel_seen: HashSet<(u32, u64)> =
-        confirmed_cancels.iter().map(|c| (c.a, c.o)).collect();
+    let mut confirmed_cancels: Vec<CancelWire> = Vec::with_capacity(dup_cancels.len());
+    let mut cancel_seen: HashSet<(u32, u64)> = HashSet::new();
+    for c in dup_cancels {
+        if cancel_seen.insert((c.a, c.o)) {
+            confirmed_cancels.push(c);
+        }
+    }
 
     let mut add_retired_cancels = |asset_idx: u32, old_oids: &[u64], new_eoid: &str| {
         let new_num = parse_hl_oid(Some(new_eoid));
@@ -1259,6 +1311,7 @@ mod tests {
                 existing_tp_oid: Some("hl-22222"),
                 replace_sl: true,
                 replace_tp: false,
+                skip_tp: false,
             },
             None,
             None,
@@ -1288,6 +1341,7 @@ mod tests {
                 existing_tp_oid: Some("hl-22222"),
                 replace_sl: true,
                 replace_tp: false,
+                skip_tp: false,
             },
             None,
             None,
@@ -1322,6 +1376,7 @@ mod tests {
                 existing_tp_oid: Some("hl-22222"),
                 replace_sl: true,
                 replace_tp: false,
+                skip_tp: false,
             },
             None,
             None,
@@ -1448,6 +1503,7 @@ mod tests {
                 existing_tp_oid: Some("hl-90002"),
                 replace_sl: false,
                 replace_tp: false,
+                skip_tp: false,
             },
             None,
             Some(&snap),
@@ -1493,5 +1549,267 @@ mod tests {
                 .and_then(Value::as_str),
             Some("cancel")
         );
+    }
+
+    #[test]
+    fn test_s4_skip_tp_clears_legacy_tp_and_skips_paper_and_missing_pk() {
+        assert_eq!(LegOutcome::NotRequested.to_oid_update(), OidUpdate::Keep);
+        assert_eq!(LegOutcome::Cleared.to_oid_update(), OidUpdate::Clear);
+        assert_eq!(LegOutcome::Cleared.effective_oid(), None);
+        assert!(!LegOutcome::Cleared.failed());
+
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        let sol_id = db
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "SOL".to_string(),
+                asset_index: 3,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 180.0,
+                mid_price: 180.0,
+                oracle_price: 180.0,
+                funding_rate_hourly: 0.0,
+                day_volume_usdc: 10_000_000.0,
+                open_interest_usdc: 5_000_000.0,
+                prev_day_price: 175.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+        let sol = db.get_asset_by_id(sol_id).unwrap().unwrap();
+        let pid = db
+            .create_working_order(&WorkingOrderInput {
+                asset_id: sol_id,
+                client_order_id: "v2-cp-3x4-1000-l-1".to_string(),
+                side: OrderSide::Long,
+                limit_price: 180.0,
+                requested_quantity: 5.0,
+                reserved_margin_usdc: 450.0,
+                portfolio_weight: 0.1,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.1,
+                protective_stop_px: 169.2,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-10".to_string()),
+                reason: "CARRY_PAIR".to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open(
+            pid,
+            180.0,
+            5.0,
+            0.1,
+            169.2,
+            Some(196.0),
+            Some("hl-10"),
+            "FILLED",
+        )
+        .unwrap();
+        db.update_position_tpsl_orders(
+            pid,
+            169.2,
+            OidUpdate::Set("hl-11111"),
+            196.0,
+            OidUpdate::Set("hl-22222"),
+        )
+        .unwrap();
+
+        let cancelled_oids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cancelled_srv = Arc::clone(&cancelled_oids);
+        let order_is_tp_flags = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let flags_srv = Arc::clone(&order_is_tp_flags);
+
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/info" {
+                match req
+                    .json_body
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                {
+                    "frontendOpenOrders" => MockHttpResponse::ok_json(&json!([
+                        {
+                            "coin": "SOL",
+                            "oid": 11111u64,
+                            "isTrigger": true,
+                            "orderType": "Stop Limit",
+                            "triggerPx": "169.2",
+                            "sz": "5.0"
+                        },
+                        {
+                            "coin": "SOL",
+                            "oid": 22222u64,
+                            "isTrigger": true,
+                            "orderType": "Take Profit Limit",
+                            "triggerPx": "196.0",
+                            "sz": "5.0"
+                        }
+                    ])),
+                    _ => MockHttpResponse::ok_json(&json!([])),
+                }
+            } else {
+                let typ = req
+                    .json_body
+                    .pointer("/action/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if typ == "cancel" {
+                    if let Some(arr) = req
+                        .json_body
+                        .pointer("/action/cancels")
+                        .and_then(Value::as_array)
+                    {
+                        for c in arr {
+                            if let Some(o) = c.get("o").and_then(Value::as_u64) {
+                                cancelled_srv.lock().push(o);
+                            }
+                        }
+                    }
+                    MockHttpResponse::ok_json(&json!({ "status": "ok" }))
+                } else {
+                    if let Some(arr) = req
+                        .json_body
+                        .pointer("/action/orders")
+                        .and_then(Value::as_array)
+                    {
+                        let mut lock = flags_srv.lock();
+                        for o in arr {
+                            lock.push(
+                                o.pointer("/t/trigger/tpsl")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                            );
+                        }
+                    }
+                    MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": { "type": "order", "data": { "statuses": [{ "waitingForTrigger": { "oid": 33333u64 } }] } }
+                    }))
+                }
+            }
+        });
+
+        let mut cfg = ConfigMap::new();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert("hyperliquid_testnet_url", srv.base_url());
+        cfg.insert("hyperliquid_allowed_hosts", "127.0.0.1");
+        cfg.insert(
+            "wallet_address",
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+        );
+        cfg.insert(
+            "private_key",
+            "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+        );
+
+        let http = HyperliquidHttpClient::new(5);
+
+        // 1. Live branch: skip_tp = true places SL only, cancels legacy TP (22222), zeroes DB TP & clears TP OID
+        let live_rep = ensure_exchange_tpsl_orders_detailed(
+            &http,
+            &db,
+            &TpslSyncRequest {
+                position_id: pid,
+                asset: &sol,
+                side: OrderSide::Long,
+                quantity: 5.0,
+                mark_price: 180.0,
+                desired_stop_px: 169.2,
+                desired_tp_px: 196.0,
+                existing_sl_oid: Some("hl-11111"),
+                existing_tp_oid: Some("hl-22222"),
+                replace_sl: false,
+                replace_tp: false,
+                skip_tp: true,
+            },
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert!(!live_rep.sl_failed && !live_rep.tp_failed);
+        assert_eq!(live_rep.sl_oid.as_deref(), Some("hl-11111"));
+        assert_eq!(live_rep.tp_px, 0.0);
+        assert_eq!(live_rep.tp_oid, None);
+        assert!(
+            order_is_tp_flags.lock().is_empty(),
+            "skip_tp must not submit any TP trigger wire when canonical SL is already resting"
+        );
+        assert_eq!(*cancelled_oids.lock(), vec![22222u64]);
+        let pos_live = db.get_position_by_id(pid).unwrap().unwrap();
+        assert_eq!(pos_live.take_profit_px, 0.0);
+        assert_eq!(pos_live.take_profit_oid, None);
+
+        // 2. Missing private_key branch: skip_tp = true returns tp_px = 0.0, tp_oid = None
+        let mut no_pk_cfg = cfg.clone();
+        no_pk_cfg.insert("private_key", "");
+        let missing_pk_rep = ensure_exchange_tpsl_orders_detailed(
+            &http,
+            &db,
+            &TpslSyncRequest {
+                position_id: pid,
+                asset: &sol,
+                side: OrderSide::Long,
+                quantity: 5.0,
+                mark_price: 180.0,
+                desired_stop_px: 169.2,
+                desired_tp_px: 196.0,
+                existing_sl_oid: Some("hl-11111"),
+                existing_tp_oid: Some("hl-99999"),
+                replace_sl: false,
+                replace_tp: false,
+                skip_tp: true,
+            },
+            None,
+            None,
+            &no_pk_cfg,
+        )
+        .unwrap();
+        assert_eq!(missing_pk_rep.tp_px, 0.0);
+        assert_eq!(missing_pk_rep.tp_oid, None);
+
+        // 3. Paper branch: skip_tp = true writes paper-sl only, no paper-tp, and zeroes legacy TP in DB
+        db.update_position_tpsl_orders(
+            pid,
+            169.2,
+            OidUpdate::Set("paper-sl-old"),
+            196.0,
+            OidUpdate::Set("paper-tp-old"),
+        )
+        .unwrap();
+        let mut paper_cfg = ConfigMap::new();
+        paper_cfg.insert("execution_mode", "PAPER");
+        let paper_rep = ensure_exchange_tpsl_orders_detailed(
+            &http,
+            &db,
+            &TpslSyncRequest {
+                position_id: pid,
+                asset: &sol,
+                side: OrderSide::Long,
+                quantity: 5.0,
+                mark_price: 180.0,
+                desired_stop_px: 169.2,
+                desired_tp_px: 196.0,
+                existing_sl_oid: Some("paper-sl-old"),
+                existing_tp_oid: Some("paper-tp-old"),
+                replace_sl: false,
+                replace_tp: false,
+                skip_tp: true,
+            },
+            None,
+            None,
+            &paper_cfg,
+        )
+        .unwrap();
+        assert_eq!(paper_rep.sl_oid, Some(format!("paper-sl-{pid}")));
+        assert_eq!(paper_rep.tp_px, 0.0);
+        assert_eq!(paper_rep.tp_oid, None);
+        let pos_paper = db.get_position_by_id(pid).unwrap().unwrap();
+        assert_eq!(pos_paper.take_profit_px, 0.0);
+        assert_eq!(pos_paper.take_profit_oid, None);
     }
 }

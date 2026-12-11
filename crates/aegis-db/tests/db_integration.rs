@@ -4,9 +4,10 @@ use aegis_core::{now_ms, ytd_start_ms, AegisError, OrderSide, RiskTier};
 use aegis_db::{
     aggregate_close_epoch_trades, canonicalize_asset_updates, canonicalize_asset_upserts,
     create_mariadb_backup, order_asset_upserts_by_lock_key, resolve_synced_tpsl_targets,
-    verify_latest_backup, AlertQueueInsertInput, AssetUpsertInput, BarUpsertInput, DatabaseManager,
-    DestructiveResetToken, ExchangeOpenPositionSyncInput, FernetCipher, FundingEventUpsertInput,
-    OidUpdate, ReconciledClosedTradeInput, RetentionPolicy, SignalUpsertInput, SnapshotInsertInput,
+    resolve_synced_tpsl_targets_with_opts, verify_latest_backup, AlertQueueInsertInput,
+    AssetUpsertInput, BarUpsertInput, DatabaseManager, DestructiveResetToken,
+    ExchangeOpenPositionSyncInput, FernetCipher, FundingEventUpsertInput, OidUpdate,
+    ReconciledClosedTradeInput, RetentionPolicy, SignalUpsertInput, SnapshotInsertInput,
     TelemetryInsertInput, WorkingOrderInput, CANONICAL_TABLES,
 };
 use mysql::params;
@@ -5741,4 +5742,507 @@ fn test_ohlcv_funding_preservation_and_causal_backfill() {
         (refreshed[2].funding_rate - 0.000125).abs() < 1e-9,
         "non-zero refresh must update funding_rate"
     );
+}
+
+#[test]
+fn test_carry_pair_disables_synthetic_take_profit_across_all_write_paths() {
+    let db = DatabaseManager::new_isolated_test(None).expect("isolated test DB");
+    let (_, initial_views) = db.list_tables_and_views().unwrap();
+    assert_eq!(
+        initial_views.len(),
+        7,
+        "Canonical 7 MariaDB SQL views must be intact (views_healthy_count == 7)"
+    );
+
+    let sol_id = seed_test_asset(&db, "SOL", 1, 100.0);
+    let eth_id = seed_test_asset(&db, "ETH", 2, 2000.0);
+    let btc_id = seed_test_asset(&db, "BTC", 3, 50_000.0);
+    let avax_id = seed_test_asset(&db, "AVAX", 4, 40.0);
+    let doge_id = seed_test_asset(&db, "DOGE", 5, 0.25);
+    let link_id = seed_test_asset(&db, "LINK", 6, 20.0);
+
+    // 1. create_working_order: CARRY_PAIR with take_profit_px = Some(0.0) preserves 0.0;
+    // non-carry directional order with Some(0.0) still derives a synthetic TP.
+    let carry_sol_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: sol_id,
+            client_order_id: "v2-cp-1x2-1000-l-1".to_string(),
+            side: OrderSide::Long,
+            limit_price: 100.0,
+            requested_quantity: 5.0,
+            reserved_margin_usdc: 250.0,
+            portfolio_weight: 0.10,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.10,
+            protective_stop_px: 94.0,
+            take_profit_px: Some(0.0),
+            exchange_order_id: Some("hl-cp-sol-1".to_string()),
+            reason: "CARRY_PAIR".to_string(),
+        })
+        .unwrap();
+    assert_eq!(
+        db.get_position_by_id(carry_sol_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+
+    let dir_btc_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: btc_id,
+            client_order_id: "v2-btc-long-dir-1".to_string(),
+            side: OrderSide::Long,
+            limit_price: 50_000.0,
+            requested_quantity: 0.02,
+            reserved_margin_usdc: 500.0,
+            portfolio_weight: 0.10,
+            s1_weight_contrib: 0.10,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            protective_stop_px: 47_500.0,
+            take_profit_px: Some(0.0),
+            exchange_order_id: Some("hl-dir-btc-1".to_string()),
+            reason: "OPEN_LONG".to_string(),
+        })
+        .unwrap();
+    assert!(
+        db.get_position_by_id(dir_btc_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px
+            > 0.0,
+        "Non-carry directional order must still derive synthetic TP"
+    );
+
+    // 2. promote_working_to_open_with_options: disable_tp = true stores 0.0 (even if take_profit_px is None
+    // or a legacy working row had > 0.0), while promote_working_to_open delegates disable_tp = false.
+    db.promote_working_to_open_with_options(
+        carry_sol_pid,
+        100.0,
+        5.0,
+        0.25,
+        94.0,
+        None,
+        Some("hl-cp-sol-1"),
+        "CARRY_FILLED",
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        db.get_position_by_id(carry_sol_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+
+    let carry_legacy_tp_pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: link_id,
+            client_order_id: "v2-cp-1x6-1000-l-9".to_string(),
+            side: OrderSide::Long,
+            limit_price: 20.0,
+            requested_quantity: 10.0,
+            reserved_margin_usdc: 100.0,
+            portfolio_weight: 0.05,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.05,
+            protective_stop_px: 18.8,
+            take_profit_px: Some(22.0),
+            exchange_order_id: Some("hl-cp-link-legacy".to_string()),
+            reason: "CARRY_PAIR".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open_with_options(
+        carry_legacy_tp_pid,
+        20.0,
+        10.0,
+        0.10,
+        18.8,
+        Some(22.0),
+        Some("hl-cp-link-legacy"),
+        "CARRY_FILLED",
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        db.get_position_by_id(carry_legacy_tp_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+    db.close_position(carry_legacy_tp_pid, 20.0, 0.05, "TEST_CLEANUP")
+        .unwrap();
+
+    db.promote_working_to_open(
+        dir_btc_pid,
+        50_000.0,
+        0.02,
+        0.50,
+        47_500.0,
+        None,
+        Some("hl-dir-btc-1"),
+        "DIR_FILLED",
+    )
+    .unwrap();
+    assert!(
+        db.get_position_by_id(dir_btc_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px
+            > 0.0
+    );
+
+    // 3. update_open_position_mark_and_stop: CARRY_PAIR keeps take_profit_px == 0.0;
+    // non-carry directional position with cur_tp == 0.0 still derives TP.
+    db.update_open_position_mark_and_stop(carry_sol_pid, 102.0, 94.0)
+        .unwrap();
+    assert_eq!(
+        db.get_position_by_id(carry_sol_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+    {
+        let mut conn = db.get_conn().unwrap();
+        conn.exec_drop(
+            "UPDATE positions SET take_profit_px = 0.00000000 WHERE id = :pid",
+            params! { "pid" => dir_btc_pid },
+        )
+        .unwrap();
+    }
+    db.update_open_position_mark_and_stop(dir_btc_pid, 50_500.0, 48_000.0)
+        .unwrap();
+    assert!(
+        db.get_position_by_id(dir_btc_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px
+            > 0.0,
+        "Non-carry OPEN position must still derive TP in update_open_position_mark_and_stop"
+    );
+
+    // 4. update_open_positions_mark_and_stop_batch (critical 1s monitor loop):
+    // CARRY_PAIR keeps 0.0 while non-carry with cur_tp == 0.0 still derives TP.
+    {
+        let mut conn = db.get_conn().unwrap();
+        conn.exec_drop(
+            "UPDATE positions SET take_profit_px = 0.00000000 WHERE id = :pid",
+            params! { "pid" => dir_btc_pid },
+        )
+        .unwrap();
+    }
+    let batch_updated = db
+        .update_open_positions_mark_and_stop_batch(&[
+            (carry_sol_pid, 103.5, 94.0),
+            (dir_btc_pid, 51_000.0, 48_000.0),
+        ])
+        .unwrap();
+    assert_eq!(batch_updated, 2);
+    assert_eq!(
+        db.get_position_by_id(carry_sol_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+    assert!(
+        db.get_position_by_id(dir_btc_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px
+            > 0.0,
+        "Non-carry OPEN position must still derive TP in batch mark/stop update"
+    );
+
+    // 5. adopt_or_relink_resting_working_order:
+    // Suppresses derive_take_profit_px when (reason == CARRY_PAIR || client_order_id.starts_with("v2-cp-")) && take_profit_px == Some(0.0).
+    let (eth_carry_adopt_pid, eth_changed) = db
+        .adopt_or_relink_resting_working_order(
+            &WorkingOrderInput {
+                asset_id: eth_id,
+                client_order_id: "hl-working-eth-cp-1".to_string(),
+                side: OrderSide::Short,
+                limit_price: 2000.0,
+                requested_quantity: 1.0,
+                reserved_margin_usdc: 1000.0,
+                portfolio_weight: -0.10,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: -0.10,
+                protective_stop_px: 2120.0,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-adopt-eth-1".to_string()),
+                reason: "CARRY_PAIR".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(eth_changed);
+    assert_eq!(
+        db.get_position_by_id(eth_carry_adopt_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+
+    let (doge_cp_prefix_pid, doge_changed) = db
+        .adopt_or_relink_resting_working_order(
+            &WorkingOrderInput {
+                asset_id: doge_id,
+                client_order_id: "v2-cp-1x5-1000-s-2".to_string(),
+                side: OrderSide::Short,
+                limit_price: 0.25,
+                requested_quantity: 1000.0,
+                reserved_margin_usdc: 125.0,
+                portfolio_weight: -0.05,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: -0.05,
+                protective_stop_px: 0.265,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-adopt-doge-cp".to_string()),
+                reason: "HL_RECONCILE_ADOPTED_RESTING_ORDER".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(doge_changed);
+    assert_eq!(
+        db.get_position_by_id(doge_cp_prefix_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+
+    let (avax_dir_adopt_pid, avax_changed) = db
+        .adopt_or_relink_resting_working_order(
+            &WorkingOrderInput {
+                asset_id: avax_id,
+                client_order_id: "hl-working-avax-dir-1".to_string(),
+                side: OrderSide::Long,
+                limit_price: 40.0,
+                requested_quantity: 5.0,
+                reserved_margin_usdc: 100.0,
+                portfolio_weight: 0.05,
+                s1_weight_contrib: 0.05,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 38.0,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some("hl-adopt-avax-dir".to_string()),
+                reason: "HL_RECONCILE_ADOPTED_RESTING_ORDER".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(avax_changed);
+    assert!(
+        db.get_position_by_id(avax_dir_adopt_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px
+            > 0.0,
+        "Non-carry adopted WORKING order must still derive TP"
+    );
+    db.cancel_working_order(avax_dir_adopt_pid, "TEST_CLEANUP")
+        .unwrap();
+
+    // 6. sync_open_position_from_exchange_v2_with_options + resolve_synced_tpsl_targets_with_opts
+    // across all 3 internal sync helpers:
+    let (res_stop, res_sl_oid, res_tp, res_tp_oid) = resolve_synced_tpsl_targets_with_opts(
+        OrderSide::Long,
+        100.0,
+        Some("LONG"),
+        94.0,
+        Some("sl-oid-sol"),
+        115.0,
+        Some("tp-oid-legacy"),
+        93.0,
+        120.0,
+        true,
+    );
+    assert!((res_stop - 94.0).abs() < 1e-6);
+    assert_eq!(res_sl_oid.as_deref(), Some("sl-oid-sol"));
+    assert_eq!(res_tp, 0.0);
+    assert_eq!(res_tp_oid, None);
+
+    // 6a. update_existing_open_row_on_sync: clears legacy TP when disable_take_profit == true
+    db.update_position_tpsl_orders(
+        carry_sol_pid,
+        94.0,
+        OidUpdate::Set("sl-sol-sync"),
+        115.0,
+        OidUpdate::Set("tp-sol-legacy"),
+    )
+    .unwrap();
+    let (synced_open_pid, newly_adopted_open) = db
+        .sync_open_position_from_exchange_v2_with_options(
+            &ExchangeOpenPositionSyncInput {
+                asset_id: sol_id,
+                coin: "SOL",
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 101.0,
+                quantity: 5.0,
+                committed_notional_usdc: 505.0,
+                unrealized_pnl_usdc: 5.0,
+                portfolio_weight: 0.10,
+                protective_stop_px: 94.0,
+                take_profit_px: 120.0,
+                funding_accrued_usdc: 0.0,
+                opened_at_ms: None,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(synced_open_pid, carry_sol_pid);
+    assert!(!newly_adopted_open);
+    let sol_after_sync = db.get_position_by_id(carry_sol_pid).unwrap().unwrap();
+    assert_eq!(sol_after_sync.take_profit_px, 0.0);
+    assert_eq!(sol_after_sync.take_profit_oid, None);
+    assert_eq!(
+        sol_after_sync.protective_stop_oid.as_deref(),
+        Some("sl-sol-sync")
+    );
+
+    // 6b. promote_same_side_working_row_on_sync: promotes WORKING carry row with take_profit_px == 0.0
+    let (promoted_eth_pid, promoted_eth_flag) = db
+        .sync_open_position_from_exchange_v2_with_options(
+            &ExchangeOpenPositionSyncInput {
+                asset_id: eth_id,
+                coin: "ETH",
+                side: OrderSide::Short,
+                entry_price: 2000.0,
+                mark_price: 1995.0,
+                quantity: 1.0,
+                committed_notional_usdc: 1995.0,
+                unrealized_pnl_usdc: 5.0,
+                portfolio_weight: -0.10,
+                protective_stop_px: 2120.0,
+                take_profit_px: 0.0,
+                funding_accrued_usdc: 0.0,
+                opened_at_ms: None,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(promoted_eth_pid, eth_carry_adopt_pid);
+    assert!(promoted_eth_flag);
+    let eth_after_sync = db.get_position_by_id(promoted_eth_pid).unwrap().unwrap();
+    assert_eq!(eth_after_sync.status, "OPEN");
+    assert_eq!(eth_after_sync.take_profit_px, 0.0);
+
+    // 6c. adopt_new_open_row_on_sync: adopts new OPEN row with take_profit_px == 0.0 when disabled,
+    // and non-carry sync_open_position_from_exchange_v2 still derives TP when input.take_profit_px == 0.0.
+    let (adopted_link_pid, newly_adopted_link) = db
+        .sync_open_position_from_exchange_v2_with_options(
+            &ExchangeOpenPositionSyncInput {
+                asset_id: link_id,
+                coin: "LINK",
+                side: OrderSide::Short,
+                entry_price: 20.0,
+                mark_price: 19.8,
+                quantity: 10.0,
+                committed_notional_usdc: 198.0,
+                unrealized_pnl_usdc: 2.0,
+                portfolio_weight: -0.05,
+                protective_stop_px: 21.2,
+                take_profit_px: 0.0,
+                funding_accrued_usdc: 0.0,
+                opened_at_ms: None,
+            },
+            true,
+        )
+        .unwrap();
+    assert!(newly_adopted_link);
+    assert_eq!(
+        db.get_position_by_id(adopted_link_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px,
+        0.0
+    );
+
+    let (adopted_avax_pid, newly_adopted_avax) = db
+        .sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+            asset_id: avax_id,
+            coin: "AVAX",
+            side: OrderSide::Long,
+            entry_price: 40.0,
+            mark_price: 40.2,
+            quantity: 5.0,
+            committed_notional_usdc: 201.0,
+            unrealized_pnl_usdc: 1.0,
+            portfolio_weight: 0.05,
+            protective_stop_px: 38.0,
+            take_profit_px: 0.0,
+            funding_accrued_usdc: 0.0,
+            opened_at_ms: None,
+        })
+        .unwrap();
+    assert!(newly_adopted_avax);
+    assert!(
+        db.get_position_by_id(adopted_avax_pid)
+            .unwrap()
+            .unwrap()
+            .take_profit_px
+            > 0.0,
+        "Default sync_open_position_from_exchange_v2 must preserve derive_take_profit_px"
+    );
+
+    // 7. update_position_tpsl_orders SQL fix:
+    // - OidUpdate::Keep + 0.0 preserves legacy take_profit_px (R14-M26)
+    // - OidUpdate::Clear + 202.0 clears OID and sets 202.0 (db_integration.rs:3086)
+    // - OidUpdate::Clear + 0.0 zeroes legacy take_profit_px and clears take_profit_oid
+    db.update_position_tpsl_orders(
+        carry_sol_pid,
+        94.0,
+        OidUpdate::Set("sl-sol-2"),
+        112.0,
+        OidUpdate::Set("tp-sol-legacy-2"),
+    )
+    .unwrap();
+    db.update_position_tpsl_orders(carry_sol_pid, 94.0, OidUpdate::Keep, 0.0, OidUpdate::Keep)
+        .unwrap();
+    let sol_keep = db.get_position_by_id(carry_sol_pid).unwrap().unwrap();
+    assert!((sol_keep.take_profit_px - 112.0).abs() < 1e-6);
+    assert_eq!(sol_keep.take_profit_oid.as_deref(), Some("tp-sol-legacy-2"));
+
+    db.update_position_tpsl_orders(
+        carry_sol_pid,
+        94.0,
+        OidUpdate::Keep,
+        202.0,
+        OidUpdate::Clear,
+    )
+    .unwrap();
+    let sol_clear_nonzero = db.get_position_by_id(carry_sol_pid).unwrap().unwrap();
+    assert!((sol_clear_nonzero.take_profit_px - 202.0).abs() < 1e-6);
+    assert_eq!(sol_clear_nonzero.take_profit_oid, None);
+
+    db.update_position_tpsl_orders(carry_sol_pid, 94.0, OidUpdate::Keep, 0.0, OidUpdate::Clear)
+        .unwrap();
+    let sol_clear_zero = db.get_position_by_id(carry_sol_pid).unwrap().unwrap();
+    assert_eq!(sol_clear_zero.take_profit_px, 0.0);
+    assert_eq!(sol_clear_zero.take_profit_oid, None);
+
+    // Verify all 7 MariaDB views remain healthy and queryable.
+    let (_, final_views) = db.list_tables_and_views().unwrap();
+    assert_eq!(final_views.len(), 7);
+    let held = db.get_assets_held().unwrap();
+    assert!(held
+        .iter()
+        .any(|h| h.position_id == carry_sol_pid && h.take_profit_px == 0.0));
+    let ordered = db.get_assets_ordered().unwrap();
+    assert!(ordered
+        .iter()
+        .any(|o| o.position_id == doge_cp_prefix_pid && o.take_profit_px == 0.0));
 }

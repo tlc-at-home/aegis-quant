@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "2.2.1";
+pub const PLATFORM_VERSION: &str = "2.2.2";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
 /// Seeded by default at `Standard (1.00x)` per Rev 3.1 architecture spec.
@@ -532,7 +532,7 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "2.2.1", "string", "Aegis Quant v2.2.1 Modular Multi-Sleeve Engine"),
+        ("platform_version", "2.2.2", "string", "Aegis Quant v2.2.2 Modular Multi-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
         ("trading_run_mode_reason", "", "string", "Operator reason or audit note for the latest trading_run_mode transition"),
@@ -622,7 +622,9 @@ pub fn default_v2_system_config_seeds(
         ("carry_min_hold_edge_mult", "2.0", "float", "Minimum expected 24h carry spread multiple over round-trip execution cost required to open a carry pair (0.5-10.0)"),
         ("carry_spread_compress_exit_ratio", "0.50", "float", "Minimum fraction of entry funding spread below which an open carry pair exits on spread compression (0.10-0.95)"),
         ("carry_flip_exit_hours", "2.0", "float", "Maximum consecutive hours a carry pair funding spread may remain inverted before exiting (0.5-24.0)"),
-        ("carry_sl_pct", "0.018", "float", "Fixed fractional protective basis stop-loss distance for Sleeve 4 carry pair legs (1.8% default)"),
+        ("carry_sl_pct", "0.018", "float", "Legacy fixed fractional protective basis stop-loss distance for Sleeve 4 carry pair legs (1.8% default; superseded by carry_pair_sl_pct and carry_leg_emergency_sl_pct)"),
+        ("carry_pair_sl_pct", "0.030", "float", "Combined net-PnL (basis + accrued funding) stop-loss fraction of average leg notional for Sleeve 4 carry pairs (0.0 disables; 0.030 recommended)"),
+        ("carry_leg_emergency_sl_pct", "0.060", "float", "Fixed fractional exchange-native single-leg catastrophe stop-loss distance for Sleeve 4 carry legs (0.02-0.25; 0.060 recommended)"),
         ("carry_unhedged_max_hold_hours", "2.0", "float", "Maximum hold hours to retain an unhedged Sleeve 4 carry leg when no opposite hedge exists (0.0 disables; 2.0 recommended)"),
         ("carry_max_pair_beta_gap", "0.25", "float", "Maximum absolute market-beta gap between the two legs of a carry pair"),
         ("carry_min_oi_usdc", "15000000.0", "float", "Minimum open interest in USDC for carry-pair candidates ($15M)"),
@@ -1358,6 +1360,12 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         "carry_sl_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.005, 0.10)?;
         }
+        "carry_pair_sl_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.15)?;
+        }
+        "carry_leg_emergency_sl_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.02, 0.25)?;
+        }
         "carry_unhedged_max_hold_hours" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 72.0)?;
         }
@@ -1600,7 +1608,7 @@ mod tests {
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
         // Tier-1 & R14-H1 updated seed defaults
-        assert_eq!(find("platform_version"), Some("2.2.1"));
+        assert_eq!(find("platform_version"), Some("2.2.2"));
         assert_eq!(find("risk_capital_cap_usdc"), Some("1000.0"));
         assert_eq!(find("risk_capital_cap_updated_at_ms"), Some("0"));
         assert_eq!(find("max_single_asset_weight"), Some("0.15"));
@@ -1618,6 +1626,8 @@ mod tests {
         assert_eq!(find("carry_spread_compress_exit_ratio"), Some("0.50"));
         assert_eq!(find("carry_flip_exit_hours"), Some("2.0"));
         assert_eq!(find("carry_sl_pct"), Some("0.018"));
+        assert_eq!(find("carry_pair_sl_pct"), Some("0.030"));
+        assert_eq!(find("carry_leg_emergency_sl_pct"), Some("0.060"));
         assert_eq!(find("carry_unhedged_max_hold_hours"), Some("2.0"));
         assert_eq!(find("enable_funding_hold_cost_gate"), Some("true"));
         assert_eq!(find("expected_directional_hold_hours"), Some("4.0"));
@@ -2218,6 +2228,9 @@ mod tests {
         assert!(validate_core_config_key_value("carry_max_pairs", "0").is_err());
         assert!(validate_core_config_key_value("carry_max_pairs", "5").is_err());
 
+        assert!(validate_core_config_key_value("carry_pair_sl_pct", "0.030").is_ok());
+        assert!(validate_core_config_key_value("carry_leg_emergency_sl_pct", "0.060").is_ok());
+
         for (k, ok_lo, ok_hi, err_lo, err_hi) in [
             ("carry_min_hold_edge_mult", "0.5", "10.0", "0.49", "10.01"),
             (
@@ -2229,6 +2242,14 @@ mod tests {
             ),
             ("carry_flip_exit_hours", "0.5", "24.0", "0.49", "24.01"),
             ("carry_sl_pct", "0.005", "0.10", "0.0049", "0.101"),
+            ("carry_pair_sl_pct", "0.0", "0.15", "-0.001", "0.151"),
+            (
+                "carry_leg_emergency_sl_pct",
+                "0.02",
+                "0.25",
+                "0.019",
+                "0.251",
+            ),
             (
                 "carry_unhedged_max_hold_hours",
                 "0.0",
@@ -2409,7 +2430,7 @@ mod tests {
         let cfg = ConfigMap::from_defaults();
         assert_eq!(cfg.risk_tier(), RiskTier::Standard);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "2.2.1");
+        assert_eq!(cfg.get_str("platform_version", ""), "2.2.2");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
     }
 

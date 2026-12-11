@@ -354,6 +354,7 @@ fn make_signal_output(signals: Vec<SleeveSignalInput>) -> SignalCycleOutput {
         s4_gross_weight: 0.0,
         total_gross_weight: 0.7,
         total_net_weight: 0.3,
+        carry_partner_by_asset: std::collections::HashMap::new(),
     }
 }
 
@@ -8337,5 +8338,275 @@ fn test_v2_1_adverse_funding_carry_gate_and_configurable_early_loser_min_hold() 
     assert_eq!(
         db.get_position_by_id(eth_pid).unwrap().unwrap().status,
         "CLOSED"
+    );
+}
+
+#[test]
+fn test_s4_cross_tick_pair_group_reuse_and_signal_exit_exemptions() {
+    use aegis_risk::{extract_carry_pair_group_id, EXIT_REASON_CARRY_PEER_STOPPED};
+    use aegis_signals::{ACTION_OPEN_SHORT, TRIGGER_CARRY_PAIR};
+
+    let db = fresh_isolated_db();
+    let engine = ExecutionEngine::new(db.clone());
+    db.set_config_value("execution_mode", "PAPER", None)
+        .unwrap();
+    db.set_config_value("carry_leg_emergency_sl_pct", "0.060", None)
+        .unwrap();
+    db.set_config_value("min_entry_interval_sec", "300", None)
+        .unwrap();
+    db.set_config_value("funding_entry_timing_enabled", "false", None)
+        .unwrap();
+    db.set_config_value("passive_close_rest_sec", "0", None)
+        .unwrap();
+    seed_test_assets(&db);
+
+    let btc = db.get_asset_by_symbol("BTC-USDC").unwrap().unwrap();
+    let eth = db.get_asset_by_symbol("ETH-USDC").unwrap().unwrap();
+    let sol = db.get_asset_by_symbol("SOL-USDC").unwrap().unwrap();
+
+    // Seed BTC/ETH with negative/positive funding and strong OI/volume
+    for (asset, fr) in [(&btc, -0.0003), (&eth, 0.0005), (&sol, -0.0003)] {
+        db.upsert_exchange_asset(&AssetUpsertInput {
+            raw_symbol_or_coin: asset.coin.clone(),
+            asset_index: asset.asset_index,
+            sz_decimals: asset.sz_decimals,
+            tick_size: asset.tick_size,
+            lot_step_size: asset.lot_step_size,
+            max_leverage: asset.max_leverage,
+            mark_price: asset.mark_price,
+            mid_price: asset.mid_price,
+            oracle_price: asset.oracle_price,
+            funding_rate_hourly: fr,
+            day_volume_usdc: 30_000_000.0,
+            open_interest_usdc: 25_000_000.0,
+            prev_day_price: asset.prev_day_price,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: true,
+        })
+        .unwrap();
+    }
+    let btc = db.get_asset_by_id(btc.id).unwrap().unwrap();
+    let eth = db.get_asset_by_id(eth.id).unwrap().unwrap();
+    let sol = db.get_asset_by_id(sol.id).unwrap().unwrap();
+
+    let mk_carry_sig = |asset: &aegis_core::ExchangeAsset, target_w: f64, cur_w: f64, act: &str| {
+        let mut sig = make_signal_input(asset, target_w, cur_w, act);
+        sig.w_s1_carry_mom = 0.0;
+        sig.w_s2_trend_breakout = 0.0;
+        sig.w_s3_event_reversion = target_w;
+        sig.event_trigger = Some(TRIGGER_CARRY_PAIR.to_string());
+        sig
+    };
+
+    let mut partners = HashMap::new();
+    partners.insert(btc.id, eth.id);
+    partners.insert(eth.id, btc.id);
+
+    let t0 = 1_760_000_000_000_i64 - (1_760_000_000_000_i64 % 3_600_000) + 10 * 60_000;
+
+    // 1. Cross-tick v2-cp-<group> reuse across 3s rebalance ticks
+    let mut sig_out_t1 = make_signal_output(vec![
+        mk_carry_sig(&btc, 0.075, 0.0, ACTION_OPEN_LONG),
+        mk_carry_sig(&eth, -0.075, 0.0, ACTION_OPEN_SHORT),
+    ]);
+    sig_out_t1.carry_partner_by_asset = partners.clone();
+    let rep1 = engine
+        .execute_signal_rebalance_at(&sig_out_t1, 10_000.0, Some(t0))
+        .unwrap();
+    assert_eq!(rep1.working_orders_placed, 1);
+    let leg1_pid = rep1.placed_position_ids[0];
+    let leg1_pos = db.get_position_by_id(leg1_pid).unwrap().unwrap();
+    let group1 = extract_carry_pair_group_id(&leg1_pos.client_order_id)
+        .expect("Leg 1 must carry v2-cp-<group> tag")
+        .to_string();
+    assert_eq!(leg1_pos.take_profit_px, 0.0);
+
+    // Tick 2 (+3s): remaining leg reuses the exact same v2-cp-<group> ID
+    let leg1_is_btc = leg1_pos.asset_id == btc.id;
+    let sig_out_t2_sigs = if leg1_is_btc {
+        vec![
+            mk_carry_sig(&btc, 0.075, 0.075, "HOLD"),
+            mk_carry_sig(&eth, -0.075, 0.0, ACTION_OPEN_SHORT),
+        ]
+    } else {
+        vec![
+            mk_carry_sig(&btc, 0.075, 0.0, ACTION_OPEN_LONG),
+            mk_carry_sig(&eth, -0.075, -0.075, "HOLD"),
+        ]
+    };
+    let mut sig_out_t2 = make_signal_output(sig_out_t2_sigs);
+    sig_out_t2.carry_partner_by_asset = partners;
+    let rep2 = engine
+        .execute_signal_rebalance_at(&sig_out_t2, 10_000.0, Some(t0 + 3_000))
+        .unwrap();
+    assert_eq!(rep2.working_orders_placed, 1);
+    let leg2_pid = rep2.placed_position_ids[0];
+    let leg2_pos = db.get_position_by_id(leg2_pid).unwrap().unwrap();
+    assert_eq!(
+        extract_carry_pair_group_id(&leg2_pos.client_order_id),
+        Some(group1.as_str()),
+        "Leg 2 placed 3s later must reuse Leg 1's exact carry pair group ID"
+    );
+    assert_eq!(leg2_pos.take_profit_px, 0.0);
+
+    // Promote both WORKING legs to OPEN and confirm TP remains 0.0 / None
+    for ord in db.get_assets_ordered().unwrap() {
+        db.update_asset_live_quote(ord.asset_id, ord.limit_price, ord.limit_price)
+            .unwrap();
+        let fresh_ord = db
+            .get_assets_ordered()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.position_id == ord.position_id)
+            .unwrap();
+        assert!(matches!(
+            engine.chaser.advance_working_order(&fresh_ord).unwrap(),
+            ChaseStepOutcome::FilledOpen { .. }
+        ));
+    }
+    for pid in [leg1_pid, leg2_pid] {
+        let p = db.get_position_by_id(pid).unwrap().unwrap();
+        assert_eq!(p.status, "OPEN");
+        assert_eq!(p.take_profit_px, 0.0);
+        assert_eq!(p.take_profit_oid, None);
+    }
+
+    // 2. Signal ACTION_CLOSE exemptions: carry legs bypass min_hold_ms, funding_exit_defer, and profit_gate
+    db.set_config_value("min_position_hold_sec", "3600", None)
+        .unwrap();
+    db.set_config_value("funding_exit_timing_enabled", "true", None)
+        .unwrap();
+    db.set_config_value("funding_exit_defer_window_sec", "600", None)
+        .unwrap();
+    db.set_config_value("funding_entry_defer_min_rate", "0.0001", None)
+        .unwrap();
+    db.set_config_value("profit_gate_signal_exits", "true", None)
+        .unwrap();
+    db.set_config_value("signal_exit_min_net_profit_pct", "0.02", None)
+        .unwrap();
+
+    // Move ETH price up +1% so ETH short is underwater (-1% < +2% profit gate),
+    // and SOL directional long down -0.5% (held only 60s < 3600s, earning -0.0003 funding at UTC :55)
+    let eth_pos = db
+        .get_assets_held()
+        .unwrap()
+        .into_iter()
+        .find(|h| h.asset_id == eth.id)
+        .unwrap();
+    update_test_asset_px(&db, &eth, eth_pos.entry_price * 1.01);
+    let eth_up = db.get_asset_by_id(eth.id).unwrap().unwrap();
+
+    let close_now = 1_760_000_000_000_i64 - (1_760_000_000_000_i64 % 3_600_000) + 55 * 60_000;
+    let (sol_pid, _) = db
+        .sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+            asset_id: sol.id,
+            coin: &sol.coin,
+            side: OrderSide::Long,
+            entry_price: 184.25,
+            mark_price: 183.0,
+            quantity: 3.0,
+            committed_notional_usdc: 549.0,
+            unrealized_pnl_usdc: -3.75,
+            portfolio_weight: 0.05,
+            protective_stop_px: 175.0,
+            take_profit_px: 205.0,
+            funding_accrued_usdc: 0.0,
+            opened_at_ms: Some(close_now - 60_000),
+        })
+        .unwrap();
+    update_test_asset_px(&db, &sol, 183.0);
+    let sol_down = db.get_asset_by_id(sol.id).unwrap().unwrap();
+
+    let sig_close_btc = mk_carry_sig(&btc, 0.0, 0.075, ACTION_CLOSE);
+    let sig_close_eth = mk_carry_sig(&eth_up, 0.0, -0.075, ACTION_CLOSE);
+    let sig_close_sol = make_signal_input(&sol_down, 0.0, 0.05, ACTION_CLOSE);
+
+    let rep_close = engine
+        .execute_signal_rebalance_at(
+            &make_signal_output(vec![sig_close_btc, sig_close_eth, sig_close_sol]),
+            10_000.0,
+            Some(close_now),
+        )
+        .unwrap();
+    assert_eq!(rep_close.positions_closed, 2);
+    assert_eq!(
+        db.get_position_by_id(leg1_pid).unwrap().unwrap().status,
+        "CLOSED"
+    );
+    assert_eq!(
+        db.get_position_by_id(leg2_pid).unwrap().unwrap().status,
+        "CLOSED"
+    );
+    assert_eq!(
+        db.get_position_by_id(sol_pid).unwrap().unwrap().status,
+        "OPEN",
+        "Directional S1 position must still be blocked by min_hold / funding_defer / profit_gate"
+    );
+
+    // 3. Reconciled carry peer close helper closes OPEN peer and cancels WORKING peer with CARRY_PEER_STOPPED
+    let avax = db.get_asset_by_symbol("AVAX-USDC").unwrap().unwrap();
+    let link = db.get_asset_by_symbol("LINK-USDC").unwrap().unwrap();
+    let open_peer = db
+        .create_working_order(&aegis_db::WorkingOrderInput {
+            asset_id: avax.id,
+            client_order_id: "v2-cp-3x4-500-l-1".to_string(),
+            side: OrderSide::Long,
+            limit_price: avax.mark_price,
+            requested_quantity: 10.0,
+            reserved_margin_usdc: 350.0,
+            portfolio_weight: 0.05,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.05,
+            protective_stop_px: avax.mark_price * 0.94,
+            take_profit_px: Some(0.0),
+            exchange_order_id: Some("hl-peer-open".to_string()),
+            reason: TRIGGER_CARRY_PAIR.to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open_with_options(
+        open_peer,
+        avax.mark_price,
+        10.0,
+        0.1,
+        avax.mark_price * 0.94,
+        Some(0.0),
+        Some("hl-peer-open"),
+        "FILLED",
+        true,
+    )
+    .unwrap();
+    let working_peer = db
+        .create_working_order(&aegis_db::WorkingOrderInput {
+            asset_id: link.id,
+            client_order_id: "v2-cp-3x4-500-s-2".to_string(),
+            side: OrderSide::Short,
+            limit_price: link.mark_price,
+            requested_quantity: 10.0,
+            reserved_margin_usdc: 185.0,
+            portfolio_weight: -0.05,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: -0.05,
+            protective_stop_px: link.mark_price * 1.06,
+            take_profit_px: Some(0.0),
+            exchange_order_id: Some("hl-peer-work".to_string()),
+            reason: TRIGGER_CARRY_PAIR.to_string(),
+        })
+        .unwrap();
+
+    engine.close_or_cancel_reconciled_carry_peers(&[open_peer, working_peer]);
+    let p_open_res = db.get_position_by_id(open_peer).unwrap().unwrap();
+    let p_work_res = db.get_position_by_id(working_peer).unwrap().unwrap();
+    assert_eq!(p_open_res.status, "CLOSED");
+    assert_eq!(
+        p_open_res.exit_reason.as_deref(),
+        Some(EXIT_REASON_CARRY_PEER_STOPPED)
+    );
+    assert_eq!(p_work_res.status, "CANCELLED");
+    assert_eq!(
+        p_work_res.exit_reason.as_deref(),
+        Some(EXIT_REASON_CARRY_PEER_STOPPED)
     );
 }

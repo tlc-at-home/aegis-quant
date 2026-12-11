@@ -13,23 +13,31 @@ pub struct FundingForecastInputs {
     pub spot_funding: f64,
     /// Causal 24h EWMA of historical hourly funding rates.
     pub ewma_24h: f64,
-    /// Current mark-vs-oracle premium index `(mark_price - oracle_price) / oracle_price`.
-    pub premium_index: f64,
+    /// Optional live mark-vs-oracle premium index `(mark_price - oracle_price) / oracle_price`.
+    /// `None` when unobserved (e.g. OHLCV backtests where `mark_price == oracle_price == close`).
+    #[serde(default)]
+    pub premium_index: Option<f64>,
     /// Trailing 1h fractional open-interest change `(oi_now - oi_1h_ago) / oi_1h_ago`.
     pub oi_change_1h_pct: f64,
     /// Optional venue-reported next-hour predicted funding rate (e.g. Hyperliquid `HlPerp`).
     pub venue_predicted_funding: Option<f64>,
 }
 
+/// Computes mark-vs-oracle premium index `(mark - oracle) / oracle`, returning `None` on invalid inputs.
+#[inline]
+pub fn compute_premium_index_opt(mark_price: f64, oracle_price: f64) -> Option<f64> {
+    if mark_price.is_finite() && oracle_price.is_finite() && mark_price > 0.0 && oracle_price > 0.0
+    {
+        Some((mark_price - oracle_price) / oracle_price)
+    } else {
+        None
+    }
+}
+
 /// Computes mark-vs-oracle premium index `(mark - oracle) / oracle`, returning `0.0` on invalid inputs.
 #[inline]
 pub fn compute_premium_index(mark_price: f64, oracle_price: f64) -> f64 {
-    if mark_price.is_finite() && oracle_price.is_finite() && mark_price > 0.0 && oracle_price > 0.0
-    {
-        (mark_price - oracle_price) / oracle_price
-    } else {
-        0.0
-    }
+    compute_premium_index_opt(mark_price, oracle_price).unwrap_or(0.0)
 }
 
 /// Evaluates the Hyperliquid clamped-premium hourly funding formula:
@@ -45,10 +53,12 @@ pub fn hyperliquid_clamped_hourly_funding(premium_index: f64) -> f64 {
 }
 
 /// Forecasts next-hour funding rate by blending:
-/// - `0.50 * ewma_24h`
-/// - `0.35 * venue_predicted_or_clamped_formula`
-/// - `0.15 * spot_funding`
-/// - `+ 0.00005 * oi_change_1h_pct.clamp(-0.5, 0.5)`
+/// - When `venue_predicted_funding` or live `premium_index` is present:
+///   `0.50 * ewma_24h + 0.35 * predicted_component + 0.15 * spot_funding`
+/// - When BOTH are `None` (OHLCV backtest or missing oracle/predicted feeds):
+///   renormalized `(0.50 / 0.65) * ewma_24h + (0.15 / 0.65) * spot_funding`
+///   so cross-sectional spreads suffer zero shrinkage.
+/// - Plus `+ 0.00005 * oi_change_1h_pct.clamp(-0.5, 0.5)`.
 pub fn forecast_hourly_funding(inp: &FundingForecastInputs) -> f64 {
     let spot = if inp.spot_funding.is_finite() {
         inp.spot_funding
@@ -60,16 +70,31 @@ pub fn forecast_hourly_funding(inp: &FundingForecastInputs) -> f64 {
     } else {
         spot
     };
-    let predicted_component = inp
+    let predicted_opt = inp
         .venue_predicted_funding
         .filter(|v| v.is_finite())
-        .unwrap_or_else(|| hyperliquid_clamped_hourly_funding(inp.premium_index));
+        .or_else(|| {
+            inp.premium_index
+                .filter(|p| p.is_finite())
+                .map(hyperliquid_clamped_hourly_funding)
+        });
     let oi_chg = if inp.oi_change_1h_pct.is_finite() {
         inp.oi_change_1h_pct.clamp(-0.5, 0.5)
     } else {
         0.0
     };
-    let forecast = 0.50 * ewma + 0.35 * predicted_component + 0.15 * spot + 0.00005 * oi_chg;
+    let base_forecast = match predicted_opt {
+        Some(predicted_component) => {
+            // Live path (venue predicted or live oracle premium): weights sum to 1.00
+            0.50 * ewma + 0.35 * predicted_component + 0.15 * spot
+        }
+        None => {
+            // Backtest / missing predicted+oracle path: renormalize (50/65, 15/65) so
+            // weights still sum to 1.00 and cross-sectional spreads suffer 0% shrinkage
+            (0.50 / 0.65) * ewma + (0.15 / 0.65) * spot
+        }
+    };
+    let forecast = base_forecast + 0.00005 * oi_chg;
     if forecast.is_finite() {
         forecast
     } else {
@@ -172,7 +197,7 @@ mod tests {
         let inp_formula = FundingForecastInputs {
             spot_funding: 0.00020,
             ewma_24h: 0.00010,
-            premium_index: 0.0015, // clamped formula -> 0.000125
+            premium_index: Some(0.0015), // clamped formula -> 0.000125
             oi_change_1h_pct: 0.20,
             venue_predicted_funding: None,
         };
@@ -190,7 +215,7 @@ mod tests {
         let inp_extreme_oi = FundingForecastInputs {
             spot_funding: 0.00010,
             ewma_24h: 0.00010,
-            premium_index: 0.0,
+            premium_index: Some(0.0),
             oi_change_1h_pct: 5.0,
             venue_predicted_funding: Some(0.00010),
         };
@@ -200,11 +225,95 @@ mod tests {
         let inp_nan = FundingForecastInputs {
             spot_funding: f64::NAN,
             ewma_24h: f64::INFINITY,
-            premium_index: f64::NAN,
+            premium_index: Some(f64::NAN),
             oi_change_1h_pct: f64::NEG_INFINITY,
             venue_predicted_funding: Some(f64::NAN),
         };
         assert!(forecast_hourly_funding(&inp_nan).is_finite());
+    }
+
+    #[test]
+    fn test_forecast_hourly_funding_preserves_spread_when_predicted_and_premium_absent() {
+        // 1. Both None -> renormalize (50/65, 15/65): zero cross-sectional spread attenuation
+        let long_inp = FundingForecastInputs {
+            spot_funding: -0.00010,
+            ewma_24h: -0.00010,
+            premium_index: None,
+            oi_change_1h_pct: 0.0,
+            venue_predicted_funding: None,
+        };
+        let short_inp = FundingForecastInputs {
+            spot_funding: 0.00030,
+            ewma_24h: 0.00030,
+            premium_index: None,
+            oi_change_1h_pct: 0.0,
+            venue_predicted_funding: None,
+        };
+        let f_long = forecast_hourly_funding(&long_inp);
+        let f_short = forecast_hourly_funding(&short_inp);
+        assert!((f_long - (-0.00010)).abs() < 1e-15);
+        assert!((f_short - 0.00030).abs() < 1e-15);
+        assert!(((f_short - f_long) - 0.00040).abs() < 1e-15);
+
+        // Asymmetric spot vs ewma uses exact (0.50/0.65)*ewma + (0.15/0.65)*spot
+        let mixed = FundingForecastInputs {
+            spot_funding: 0.00026,
+            ewma_24h: 0.00013,
+            premium_index: None,
+            oi_change_1h_pct: 0.10,
+            venue_predicted_funding: None,
+        };
+        let expected_mixed = (0.50 / 0.65) * 0.00013 + (0.15 / 0.65) * 0.00026 + 0.00005 * 0.10;
+        assert!((forecast_hourly_funding(&mixed) - expected_mixed).abs() < 1e-15);
+
+        // Non-finite live inputs fall back to None -> renormalized branch
+        let nan_live = FundingForecastInputs {
+            premium_index: Some(f64::NAN),
+            venue_predicted_funding: Some(f64::INFINITY),
+            ..mixed
+        };
+        assert!((forecast_hourly_funding(&nan_live) - expected_mixed).abs() < 1e-15);
+
+        // 2. Live paths (either Some(venue_predicted) or Some(premium_index)) use 0.50/0.35/0.15
+        let with_prem = FundingForecastInputs {
+            premium_index: Some(0.0), // clamped formula -> 0.0000125
+            ..mixed
+        };
+        let expected_prem = 0.50 * 0.00013 + 0.35 * 0.0000125 + 0.15 * 0.00026 + 0.00005 * 0.10;
+        assert!((forecast_hourly_funding(&with_prem) - expected_prem).abs() < 1e-15);
+
+        let with_venue = FundingForecastInputs {
+            venue_predicted_funding: Some(0.00040),
+            ..mixed
+        };
+        let expected_venue = 0.50 * 0.00013 + 0.35 * 0.00040 + 0.15 * 0.00026 + 0.00005 * 0.10;
+        assert!((forecast_hourly_funding(&with_venue) - expected_venue).abs() < 1e-15);
+
+        // 3. compute_premium_index_opt and wrapper compute_premium_index
+        assert!((compute_premium_index_opt(100.15, 100.0).unwrap() - 0.0015).abs() < 1e-12);
+        assert_eq!(compute_premium_index_opt(100.0, 0.0), None);
+        assert_eq!(compute_premium_index_opt(-1.0, 100.0), None);
+        assert_eq!(compute_premium_index_opt(f64::NAN, 100.0), None);
+        assert_eq!(compute_premium_index(100.0, 0.0), 0.0);
+
+        // 4. Serde compatibility: float -> Some(x), null/omitted -> None
+        let from_float: FundingForecastInputs = serde_json::from_str(
+            r#"{"spot_funding":0.0001,"ewma_24h":0.0001,"premium_index":0.0015,"oi_change_1h_pct":0.0,"venue_predicted_funding":null}"#,
+        )
+        .unwrap();
+        assert_eq!(from_float.premium_index, Some(0.0015));
+
+        let from_null: FundingForecastInputs = serde_json::from_str(
+            r#"{"spot_funding":0.0001,"ewma_24h":0.0001,"premium_index":null,"oi_change_1h_pct":0.0,"venue_predicted_funding":null}"#,
+        )
+        .unwrap();
+        assert_eq!(from_null.premium_index, None);
+
+        let from_omitted: FundingForecastInputs = serde_json::from_str(
+            r#"{"spot_funding":0.0001,"ewma_24h":0.0001,"oi_change_1h_pct":0.0}"#,
+        )
+        .unwrap();
+        assert_eq!(from_omitted.premium_index, None);
     }
 
     #[test]
@@ -264,7 +373,7 @@ mod tests {
             let pred_next = forecast_hourly_funding(&FundingForecastInputs {
                 spot_funding: funding,
                 ewma_24h: ewma,
-                premium_index: premium,
+                premium_index: Some(premium),
                 oi_change_1h_pct: oi_chg,
                 venue_predicted_funding: None,
             });
