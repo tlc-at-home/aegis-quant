@@ -7,8 +7,10 @@ use aegis_core::{
     PositionRecord, PositionStatus, Result,
 };
 use aegis_risk::{
-    compute_atr_from_bars, compute_covariance_matrix_30d, evaluate_graduated_drawdown,
-    round_to_lot, round_to_tick, CapitalLedgerState, DrawdownTier, RiskEngine, StopEvaluationInput,
+    compute_atr_from_bars, compute_covariance_matrix_30d, evaluate_carry_pair_stops,
+    evaluate_graduated_drawdown, extract_carry_pair_group_id, find_linked_carry_peer_position_id,
+    round_to_lot, round_to_tick, CapitalLedgerState, CarryPairLegSnapshot, DrawdownTier,
+    RiskEngine, StopEvaluationInput, EXIT_REASON_CARRY_PAIR_STOP, EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{
     effective_early_loser_threshold, SignalCycleOutput, SleeveSignalInput, ACTION_CLOSE,
@@ -671,6 +673,52 @@ pub fn settle_full_close(
     Ok(pos)
 }
 
+/// Closes an `OPEN` position (and any pending increase on the same asset) at `asset.mark_price`
+/// with taker slippage + taker fee, settling `S1..S4` attribution before clearing PID tracking.
+#[allow(clippy::too_many_arguments)]
+fn close_open_position_at_mark(
+    aid: i64,
+    asset: &ExchangeAsset,
+    bars: &[OhlcvBar],
+    bar_duration_ms: i64,
+    bar_close_ts_ms: i64,
+    reason: &str,
+    config: &BacktestConfig,
+    state: &mut SimulationState,
+) -> Result<bool> {
+    if let Some(inc) = state.pending_increases.remove(&aid) {
+        clear_pid_tracking(state, inc.id);
+    }
+    let Some(pos) = state.active_positions.remove(&aid) else {
+        return Ok(false);
+    };
+    if PositionStatus::parse(&pos.status) != PositionStatus::Open {
+        state.active_positions.insert(aid, pos);
+        return Ok(false);
+    }
+    let pid = pos.id;
+    let side = OrderSide::parse(&pos.side)?;
+    let tick_floor = asset.tick_size.max(1e-8);
+    let raw_px = asset.mark_price;
+    let exit_notional = (raw_px * pos.filled_quantity).abs();
+    let (slip, walk_bps) =
+        compute_taker_slippage_frac(asset, bars, exit_notional, bar_duration_ms, config, false);
+    let exit_px = round_dp((raw_px * (1.0 - side.sign() * slip)).max(tick_floor), 8);
+    let closed = settle_full_close(
+        pos,
+        raw_px,
+        exit_px,
+        config.taker_fee_bps,
+        bar_close_ts_ms,
+        reason.to_string(),
+        state,
+    )?;
+    clear_pid_tracking(state, pid);
+    record_fill_microstructure(state, asset, exit_notional, Some(walk_bps));
+    state.closed_positions.push(closed);
+    Ok(true)
+}
+
 /// Settles a partial reduction (`ACTION_REDUCE`) of an `OPEN` position, recording a synthetic closed child record.
 #[allow(clippy::too_many_arguments)]
 pub fn settle_partial_reduce(
@@ -888,14 +936,6 @@ pub fn fill_working_orders_with_config(
                     let eff_carry_risk = carry_risk
                         .as_ref()
                         .expect("carry_risk built when carry_position_pids is non-empty");
-                    let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
-                    let atr = resolve_bar_atr(
-                        bars,
-                        asset.mark_price,
-                        eff_carry_risk.limits.protective_stop_default_pct,
-                        config,
-                        bar_duration_ms,
-                    );
                     eff_carry_risk.confirm_order_fill_to_open(
                         side,
                         pos.entry_price,
@@ -903,7 +943,7 @@ pub fn fill_working_orders_with_config(
                         pos.reserved_margin_usdc,
                         true,
                         asset.tick_size,
-                        Some(atr),
+                        None,
                         &pre_ledger,
                     )
                 } else {
@@ -1136,17 +1176,12 @@ pub fn process_intrabar_stops_and_funding(
                 None,
             )
         } else if is_carry {
-            let eff_carry_risk = carry_risk
-                .as_ref()
-                .expect("carry_risk built when carry_position_pids is non-empty");
-            let atr = resolve_bar_atr(
-                bars,
-                asset.mark_price,
-                eff_carry_risk.limits.protective_stop_default_pct,
-                config,
-                bar_duration_ms,
-            );
-            (eff_carry_risk, Some(atr))
+            (
+                carry_risk
+                    .as_ref()
+                    .expect("carry_risk built when carry_position_pids is non-empty"),
+                None,
+            )
         } else {
             let atr = resolve_bar_atr(
                 bars,
@@ -1197,7 +1232,10 @@ pub fn process_intrabar_stops_and_funding(
                         walk_bps,
                         exit_notional,
                     ))
-                } else if pos.take_profit_px > 0.0 && cur_bar.high >= pos.take_profit_px {
+                } else if !is_carry
+                    && pos.take_profit_px > 0.0
+                    && cur_bar.high >= pos.take_profit_px
+                {
                     let raw_px = if cur_bar.open > pos.take_profit_px {
                         cur_bar.open
                     } else {
@@ -1250,7 +1288,8 @@ pub fn process_intrabar_stops_and_funding(
                         walk_bps,
                         exit_notional,
                     ))
-                } else if pos.take_profit_px > 0.0 && cur_bar.low <= pos.take_profit_px {
+                } else if !is_carry && pos.take_profit_px > 0.0 && cur_bar.low <= pos.take_profit_px
+                {
                     let raw_px = if cur_bar.open < pos.take_profit_px {
                         cur_bar.open
                     } else {
@@ -1362,7 +1401,7 @@ pub fn process_intrabar_stops_and_funding(
                 },
                 atr_opt,
                 tick_size: asset.tick_size,
-                check_tp: true,
+                check_tp: !is_carry,
                 held_duration_ms,
                 entry_r0,
             },
@@ -1471,6 +1510,7 @@ pub fn process_intrabar_stops_and_funding(
         }
     }
 
+    let mut stopped_carry_legs: Vec<(i64, OrderSide, String)> = Vec::new();
     for StoppedAssetClose {
         asset_id: aid,
         symbol: sym,
@@ -1488,6 +1528,9 @@ pub fn process_intrabar_stops_and_funding(
         if let Some(pos) = state.active_positions.remove(&aid) {
             let pid = pos.id;
             let is_chop_closed = state.chop_position_pids.contains(&pid);
+            let is_carry_closed = state.carry_position_pids.contains(&pid);
+            let closed_side = OrderSide::parse(&pos.side)?;
+            let closed_coid = pos.client_order_id.clone();
             let closed = settle_full_close(
                 pos,
                 raw_px,
@@ -1498,6 +1541,9 @@ pub fn process_intrabar_stops_and_funding(
                 state,
             )?;
             clear_pid_tracking(state, pid);
+            if is_carry_closed {
+                stopped_carry_legs.push((pid, closed_side, closed_coid));
+            }
             if let Some(&asset) = asset_by_id.get(&aid) {
                 record_fill_microstructure(state, asset, exit_notional, Some(walk_bps));
             }
@@ -1538,6 +1584,143 @@ pub fn process_intrabar_stops_and_funding(
                         .cooldown_until_ms
                         .insert(aid, (bar_close_ts_ms + cd_ms, sym, "STOP_OUT".to_string()));
                 }
+            }
+        }
+    }
+
+    // Immediate atomic peer close/cancel when a Sleeve 4 carry leg stops out on emergency SL
+    if !stopped_carry_legs.is_empty() && !state.carry_position_pids.is_empty() {
+        let mut candidates: Vec<(i64, i64, OrderSide, String, i64)> = state
+            .active_positions
+            .values()
+            .filter(|p| state.carry_position_pids.contains(&p.id))
+            .filter_map(|p| {
+                let p_side = OrderSide::parse(&p.side).ok()?;
+                let ts_ms = p.opened_at_ms.unwrap_or(p.created_at_ms);
+                Some((p.asset_id, p.id, p_side, p.client_order_id.clone(), ts_ms))
+            })
+            .collect();
+        for (stopped_pid, stopped_side, stopped_coid) in &stopped_carry_legs {
+            let cand_refs: Vec<(i64, OrderSide, &str, i64)> = candidates
+                .iter()
+                .map(|&(_, pid, side, ref coid, ts)| (pid, side, coid.as_str(), ts))
+                .collect();
+            let Some(peer_pid) = find_linked_carry_peer_position_id(
+                *stopped_pid,
+                *stopped_side,
+                stopped_coid,
+                &cand_refs,
+            ) else {
+                continue;
+            };
+            let Some(pos_idx) = candidates.iter().position(|c| c.1 == peer_pid) else {
+                continue;
+            };
+            let (peer_aid, _, _, _, _) = candidates.swap_remove(pos_idx);
+            let Some(peer_status) = state
+                .active_positions
+                .get(&peer_aid)
+                .map(|p| PositionStatus::parse(&p.status))
+            else {
+                continue;
+            };
+            if peer_status == PositionStatus::Working {
+                if let Some(inc) = state.pending_increases.remove(&peer_aid) {
+                    clear_pid_tracking(state, inc.id);
+                }
+                if let Some(peer_pos) = state.active_positions.remove(&peer_aid) {
+                    clear_pid_tracking(state, peer_pos.id);
+                }
+            } else if peer_status == PositionStatus::Open {
+                if let Some(&peer_asset) = asset_by_id.get(&peer_aid) {
+                    if close_open_position_at_mark(
+                        peer_aid,
+                        peer_asset,
+                        point_bars.get(&peer_aid).copied().unwrap_or(&[]),
+                        bar_duration_ms,
+                        bar_close_ts_ms,
+                        EXIT_REASON_CARRY_PEER_STOPPED,
+                        config,
+                        state,
+                    )? {
+                        state.cooldown_until_ms.insert(
+                            peer_aid,
+                            (
+                                bar_close_ts_ms + 300_000,
+                                peer_asset.symbol.clone(),
+                                "CHURN_GUARD".to_string(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Bar-close combined pair-spread stop for surviving OPEN Sleeve 4 carry pairs
+    if risk_engine.limits.carry_pair_sl_pct.is_finite()
+        && risk_engine.limits.carry_pair_sl_pct > 0.0
+        && !state.carry_position_pids.is_empty()
+    {
+        let carry_snapshots: Vec<CarryPairLegSnapshot> = state
+            .active_positions
+            .values()
+            .filter(|p| {
+                state.carry_position_pids.contains(&p.id)
+                    && PositionStatus::parse(&p.status) == PositionStatus::Open
+            })
+            .filter_map(|p| {
+                let side = OrderSide::parse(&p.side).ok()?;
+                let &asset = asset_by_id.get(&p.asset_id)?;
+                Some(CarryPairLegSnapshot {
+                    position_id: p.id,
+                    asset_id: p.asset_id,
+                    side,
+                    client_order_id: p.client_order_id.clone(),
+                    entry_price: p.entry_price,
+                    mark_price: asset.mark_price,
+                    quantity: p.filled_quantity,
+                    funding_accrued_usdc: p.funding_accrued_usdc,
+                    opened_at_ms: p.opened_at_ms.unwrap_or(p.created_at_ms),
+                })
+            })
+            .collect();
+        let pair_triggers =
+            evaluate_carry_pair_stops(&carry_snapshots, risk_engine.limits.carry_pair_sl_pct);
+        let pair_cd_ms = config
+            .stop_out_cooldown_override_bars
+            .map(|bars| (bars as i64) * bar_duration_ms)
+            .unwrap_or_else(|| risk_engine.limits.stop_out_cooldown_sec * 1000);
+        for trig in pair_triggers {
+            let mut closed_any = false;
+            for leg_aid in [trig.long_asset_id, trig.short_asset_id] {
+                if let Some(&leg_asset) = asset_by_id.get(&leg_aid) {
+                    if close_open_position_at_mark(
+                        leg_aid,
+                        leg_asset,
+                        point_bars.get(&leg_aid).copied().unwrap_or(&[]),
+                        bar_duration_ms,
+                        bar_close_ts_ms,
+                        EXIT_REASON_CARRY_PAIR_STOP,
+                        config,
+                        state,
+                    )? {
+                        closed_any = true;
+                        if pair_cd_ms > 0 {
+                            state.cooldown_until_ms.insert(
+                                leg_aid,
+                                (
+                                    bar_close_ts_ms + pair_cd_ms,
+                                    leg_asset.symbol.clone(),
+                                    "STOP_OUT".to_string(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if closed_any {
+                state.stop_out_count += 1;
             }
         }
     }
@@ -1652,6 +1835,89 @@ fn compute_active_carry_net_notional(state: &SimulationState, lev_mult: f64) -> 
             Some(notional * side.sign())
         })
         .sum()
+}
+
+/// Finds `OPEN` Sleeve 4 `CARRY_PAIR` asset IDs that remain unhedged beyond `max_hold_hours`.
+///
+/// Matches legs by shared `bt-cp-` group ID first, then falls back chronologically by
+/// `(epoch_ms, position_id)` within untagged legs (matching live `find_stale_unhedged_carry_leg_ids`),
+/// so multi-pair imbalances (such as `2 vs 1`) are detected accurately.
+fn find_stale_unhedged_carry_asset_ids(
+    state: &SimulationState,
+    bar_close_ts_ms: i64,
+    max_hold_hours: f64,
+) -> Vec<i64> {
+    if state.carry_position_pids.is_empty() || !max_hold_hours.is_finite() || max_hold_hours <= 0.0
+    {
+        return Vec::new();
+    }
+    let max_unhedged_ms = (max_hold_hours * 3_600_000.0).round() as i64;
+    if max_unhedged_ms <= 0 {
+        return Vec::new();
+    }
+
+    type LegTuple = (i64, i64, i64, bool); // (epoch_ms, pid, asset_id, is_open)
+    let mut grouped: BTreeMap<String, (Vec<LegTuple>, Vec<LegTuple>)> = BTreeMap::new();
+    let mut untagged_longs: Vec<LegTuple> = Vec::new();
+    let mut untagged_shorts: Vec<LegTuple> = Vec::new();
+
+    for pos in state.active_positions.values() {
+        if !state.carry_position_pids.contains(&pos.id) {
+            continue;
+        }
+        let Ok(side) = OrderSide::parse(&pos.side) else {
+            continue;
+        };
+        let is_open = PositionStatus::parse(&pos.status) == PositionStatus::Open;
+        let epoch_ms = if is_open {
+            pos.opened_at_ms.unwrap_or(pos.created_at_ms)
+        } else {
+            pos.created_at_ms
+        };
+        let entry = (epoch_ms, pos.id, pos.asset_id, is_open);
+        match extract_carry_pair_group_id(&pos.client_order_id) {
+            Some(group) => {
+                let bucket = grouped.entry(group.to_string()).or_default();
+                match side {
+                    OrderSide::Long => bucket.0.push(entry),
+                    OrderSide::Short => bucket.1.push(entry),
+                }
+            }
+            None => match side {
+                OrderSide::Long => untagged_longs.push(entry),
+                OrderSide::Short => untagged_shorts.push(entry),
+            },
+        }
+    }
+
+    let mut stale: Vec<(i64, i64, i64)> = Vec::new();
+    let mut collect_surplus = |longs: &mut Vec<LegTuple>, shorts: &mut Vec<LegTuple>| {
+        if longs.len() == shorts.len() {
+            return;
+        }
+        let paired_count = longs.len().min(shorts.len());
+        let surplus = if longs.len() > shorts.len() {
+            longs
+        } else {
+            shorts
+        };
+        surplus.sort_by_key(|&(ts, pid, _, _)| (ts, pid));
+        for &(epoch_ms, pid, aid, is_open) in surplus.iter().skip(paired_count) {
+            if is_open
+                && epoch_ms > 0
+                && bar_close_ts_ms.saturating_sub(epoch_ms) >= max_unhedged_ms
+            {
+                stale.push((epoch_ms, pid, aid));
+            }
+        }
+    };
+
+    for (g_longs, g_shorts) in grouped.values_mut() {
+        collect_surplus(g_longs, g_shorts);
+    }
+    collect_surplus(&mut untagged_longs, &mut untagged_shorts);
+    stale.sort_by_key(|&(ts, pid, _)| (ts, pid));
+    stale.into_iter().map(|(_, _, aid)| aid).collect()
 }
 
 /// Returns the dominant sleeve label (`"S1"`, `"S2"`, `"S3"`, `"S4"`) for a candidate signal.
@@ -1783,72 +2049,21 @@ pub fn execute_rebalance_actions_with_duration(
 
     // Auto-close unhedged Sleeve 4 CARRY_PAIR legs older than `carry_unhedged_max_hold_hours` (`v2.2`)
     let carry_unhedged_max_h = config.allocator.carry_sleeve.unhedged_max_hold_hours;
-    if carry_unhedged_max_h.is_finite()
-        && carry_unhedged_max_h > 0.0
-        && !state.carry_position_pids.is_empty()
-    {
-        let mut carry_longs = 0usize;
-        let mut carry_shorts = 0usize;
-        for pos in state.active_positions.values() {
-            if state.carry_position_pids.contains(&pos.id) {
-                if let Ok(side) = OrderSide::parse(&pos.side) {
-                    if side == OrderSide::Long {
-                        carry_longs += 1;
-                    } else {
-                        carry_shorts += 1;
-                    }
-                }
-            }
-        }
-        if (carry_longs == 0) ^ (carry_shorts == 0) {
-            let max_unhedged_ms = (carry_unhedged_max_h * 3_600_000.0).round() as i64;
-            let unhedged_ids: Vec<i64> = state
-                .active_positions
-                .iter()
-                .filter_map(|(&aid, pos)| {
-                    if !state.carry_position_pids.contains(&pos.id)
-                        || PositionStatus::parse(&pos.status) != PositionStatus::Open
-                    {
-                        return None;
-                    }
-                    let opened_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
-                    (bar_close_ts_ms.saturating_sub(opened_ts) >= max_unhedged_ms).then_some(aid)
-                })
-                .collect();
-            for aid in unhedged_ids {
-                if let Some(&asset) = asset_by_id.get(&aid) {
-                    if let Some(pos) = state.active_positions.remove(&aid) {
-                        let pid = pos.id;
-                        let side = OrderSide::parse(&pos.side)?;
-                        let bars = point_bars.get(&aid).copied().unwrap_or(&[]);
-                        let tick_floor = asset.tick_size.max(1e-8);
-                        let raw_px = asset.mark_price;
-                        let exit_notional = (raw_px * pos.filled_quantity).abs();
-                        let (slip, walk_bps) = compute_taker_slippage_frac(
-                            asset,
-                            bars,
-                            exit_notional,
-                            eff_bar_duration_ms,
-                            config,
-                            false,
-                        );
-                        let exit_px =
-                            round_dp((raw_px * (1.0 - side.sign() * slip)).max(tick_floor), 8);
-                        let closed = settle_full_close(
-                            pos,
-                            raw_px,
-                            exit_px,
-                            config.taker_fee_bps,
-                            bar_close_ts_ms,
-                            "CARRY_UNHEDGED_TIMEOUT".to_string(),
-                            state,
-                        )?;
-                        clear_pid_tracking(state, pid);
-                        record_fill_microstructure(state, asset, exit_notional, Some(walk_bps));
-                        state.closed_positions.push(closed);
-                    }
-                }
-            }
+    let unhedged_ids =
+        find_stale_unhedged_carry_asset_ids(state, bar_close_ts_ms, carry_unhedged_max_h);
+    for aid in unhedged_ids {
+        if let Some(&asset) = asset_by_id.get(&aid) {
+            let bars = point_bars.get(&aid).copied().unwrap_or(&[]);
+            close_open_position_at_mark(
+                aid,
+                asset,
+                bars,
+                eff_bar_duration_ms,
+                bar_close_ts_ms,
+                "CARRY_UNHEDGED_TIMEOUT",
+                config,
+                state,
+            )?;
         }
     }
 
@@ -1902,6 +2117,7 @@ pub fn execute_rebalance_actions_with_duration(
             let can_exit = if let Some(pos) = state.active_positions.get(&sig.asset_id) {
                 if PositionStatus::parse(&pos.status) == PositionStatus::Open {
                     let side = OrderSide::parse(&pos.side)?;
+                    let is_carry_pos = state.carry_position_pids.contains(&pos.id);
                     let opened_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
                     let held_ms = bar_close_ts_ms.saturating_sub(opened_ts);
                     let upnl_frac = ((asset.mark_price - pos.entry_price)
@@ -1913,13 +2129,14 @@ pub fn execute_rebalance_actions_with_duration(
                         early_loser_max_loss_pct,
                     );
                     let bypass_hold = !state.chop_position_pids.contains(&pos.id)
-                        && !state.carry_position_pids.contains(&pos.id)
+                        && !is_carry_pos
                         && early_loser_enabled
                         && upnl_frac <= loser_thresh
                         && held_ms >= 120_000;
                     let favorable_funding = -side.sign() * asset.funding_rate_hourly;
                     let adverse_funding = side.sign() * asset.funding_rate_hourly;
-                    let defer_for_favorable_funding = config.funding_exit_timing_enabled
+                    let defer_for_favorable_funding = !is_carry_pos
+                        && config.funding_exit_timing_enabled
                         && sig.rebalance_action == ACTION_CLOSE
                         && !bypass_hold
                         && exit_defer_window_ms > 0
@@ -1929,12 +2146,13 @@ pub fn execute_rebalance_actions_with_duration(
                         && ms_to_hour <= 300_000
                         && adverse_funding >= 0.0003;
 
-                    if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_hold {
+                    if !is_carry_pos && min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_hold {
                         false
                     } else if defer_for_favorable_funding {
                         state.funding_exit_defer_blocks += 1;
                         false
-                    } else if config.profit_gate_signal_exits
+                    } else if !is_carry_pos
+                        && config.profit_gate_signal_exits
                         && sig.rebalance_action == ACTION_CLOSE
                         && !accelerate_adverse_exit
                     {
@@ -2231,14 +2449,7 @@ pub fn execute_rebalance_actions_with_duration(
                 let (eff_risk, atr_opt) = if is_chop_working {
                     (&chop_risk, None)
                 } else if is_carry_working {
-                    let atr = resolve_bar_atr(
-                        bars,
-                        asset.mark_price,
-                        carry_risk.limits.protective_stop_default_pct,
-                        config,
-                        eff_bar_duration_ms,
-                    );
-                    (&carry_risk, Some(atr))
+                    (&carry_risk, None)
                 } else {
                     let atr = resolve_bar_atr(
                         bars,
@@ -2493,15 +2704,7 @@ pub fn execute_rebalance_actions_with_duration(
             let (eff_risk, atr_opt) = if is_chop_sig {
                 (&chop_risk, None)
             } else if is_carry_sig {
-                let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
-                let atr = resolve_bar_atr(
-                    bars,
-                    asset.mark_price,
-                    carry_risk.limits.protective_stop_default_pct,
-                    config,
-                    eff_bar_duration_ms,
-                );
-                (&carry_risk, Some(atr))
+                (&carry_risk, None)
             } else {
                 let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
                 let atr = resolve_bar_atr(
@@ -2719,15 +2922,43 @@ pub fn execute_rebalance_actions_with_duration(
                     ),
                 );
             } else {
+                let client_order_id = if is_carry_sig {
+                    if let Some(partner_id) =
+                        cycle_out.carry_partner_by_asset.get(&asset.id).copied()
+                    {
+                        let existing_group = state
+                            .active_positions
+                            .get(&partner_id)
+                            .filter(|p| {
+                                state.carry_position_pids.contains(&p.id)
+                                    && OrderSide::parse(&p.side)
+                                        .ok()
+                                        .is_some_and(|ps| ps != plan.side)
+                            })
+                            .and_then(|p| extract_carry_pair_group_id(&p.client_order_id))
+                            .map(str::to_string);
+                        let group = existing_group.unwrap_or_else(|| {
+                            format!(
+                                "{}x{}-{}",
+                                asset.id.min(partner_id),
+                                asset.id.max(partner_id),
+                                bar_close_ts_ms / 1000
+                            )
+                        });
+                        let side_ch = match plan.side {
+                            OrderSide::Long => 'l',
+                            OrderSide::Short => 's',
+                        };
+                        format!("bt-cp-{group}-{side_ch}-{pid}")
+                    } else {
+                        format!("bt-coid-{pid}")
+                    }
+                } else {
+                    format!("bt-coid-{pid}")
+                };
                 state.active_positions.insert(
                     asset.id,
-                    build_working_position(
-                        pid,
-                        asset.id,
-                        format!("bt-coid-{pid}"),
-                        &plan,
-                        bar_close_ts_ms,
-                    ),
+                    build_working_position(pid, asset.id, client_order_id, &plan, bar_close_ts_ms),
                 );
             }
             if is_chop_sig {
