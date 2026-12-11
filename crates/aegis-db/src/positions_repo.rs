@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SYNC_COID_SEQ: AtomicU64 = AtomicU64::new(1);
+const CARRY_PAIR_TRIGGER: &str = "CARRY_PAIR";
 
 /// Tri-state update directive for exchange trigger order IDs (`R14-M26`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +165,23 @@ fn derive_take_profit_px(side: OrderSide, entry_price: f64, protective_stop_px: 
     }
 }
 
+fn resolve_working_order_take_profit_px(
+    input: &WorkingOrderInput,
+    allow_v2_cp_prefix: bool,
+) -> f64 {
+    let is_carry = input.reason == CARRY_PAIR_TRIGGER
+        || (allow_v2_cp_prefix && input.client_order_id.starts_with("v2-cp-"));
+    if is_carry && input.take_profit_px == Some(0.0) {
+        return 0.0;
+    }
+    input
+        .take_profit_px
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| {
+            derive_take_profit_px(input.side, input.limit_price, input.protective_stop_px)
+        })
+}
+
 /// Resolves synced SL/TP targets during 15s exchange reconciliation (`#18` Loophole #1).
 /// Never loosens an existing same-side `OPEN` or `WORKING` `protective_stop_px` or `take_profit_px`
 /// even when breached against current mark price.
@@ -178,6 +196,35 @@ pub fn resolve_synced_tpsl_targets(
     existing_tp_oid: Option<&str>,
     incoming_stop_px: f64,
     incoming_tp_px: f64,
+) -> (f64, Option<String>, f64, Option<String>) {
+    resolve_synced_tpsl_targets_with_opts(
+        side,
+        entry_price,
+        existing_side,
+        existing_stop_px,
+        existing_stop_oid,
+        existing_tp_px,
+        existing_tp_oid,
+        incoming_stop_px,
+        incoming_tp_px,
+        false,
+    )
+}
+
+/// Resolves synced SL/TP targets during 15s exchange reconciliation (`#18` Loophole #1),
+/// optionally suppressing synthetic TP generation (`disable_take_profit = true` for `CARRY_PAIR`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_synced_tpsl_targets_with_opts(
+    side: OrderSide,
+    entry_price: f64,
+    existing_side: Option<&str>,
+    existing_stop_px: f64,
+    existing_stop_oid: Option<&str>,
+    existing_tp_px: f64,
+    existing_tp_oid: Option<&str>,
+    incoming_stop_px: f64,
+    incoming_tp_px: f64,
+    disable_take_profit: bool,
 ) -> (f64, Option<String>, f64, Option<String>) {
     let side_matches = existing_side.is_some_and(|s| s.eq_ignore_ascii_case(side.as_str()));
 
@@ -194,6 +241,10 @@ pub fn resolve_synced_tpsl_targets(
     } else {
         None
     };
+
+    if disable_take_profit {
+        return (eff_stop, eff_sl_oid, 0.0, None);
+    }
 
     let eff_tp = if side_matches && existing_tp_px.is_finite() && existing_tp_px > 0.0 {
         existing_tp_px
@@ -451,12 +502,7 @@ impl DatabaseManager {
     /// and writes the initial transition into `order_audit`.
     pub fn create_working_order(&self, input: &WorkingOrderInput) -> Result<i64> {
         let ts = now_ms();
-        let take_profit_px = input
-            .take_profit_px
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or_else(|| {
-                derive_take_profit_px(input.side, input.limit_price, input.protective_stop_px)
-            });
+        let take_profit_px = resolve_working_order_take_profit_px(input, false);
 
         let px_dec = decimal_param(input.limit_price, 8, DEC_20_8_MAX_ABS)?;
         let qty_dec = decimal_param(input.requested_quantity, 8, DEC_20_8_MAX_ABS)?;
@@ -556,6 +602,34 @@ impl DatabaseManager {
         exchange_order_id: Option<&str>,
         reason: &str,
     ) -> Result<()> {
+        self.promote_working_to_open_with_options(
+            position_id,
+            fill_price,
+            filled_quantity,
+            fees_paid_usdc,
+            protective_stop_px,
+            take_profit_px,
+            exchange_order_id,
+            reason,
+            false,
+        )
+    }
+
+    /// Transitions a `WORKING` order to `OPEN` once the exchange confirms fill,
+    /// optionally suppressing synthetic TP derivation/preservation (`disable_tp = true` for `CARRY_PAIR`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_working_to_open_with_options(
+        &self,
+        position_id: i64,
+        fill_price: f64,
+        filled_quantity: f64,
+        fees_paid_usdc: f64,
+        protective_stop_px: f64,
+        take_profit_px: Option<f64>,
+        exchange_order_id: Option<&str>,
+        reason: &str,
+        disable_tp: bool,
+    ) -> Result<()> {
         if !fill_price.is_finite() || fill_price <= 0.0 {
             return Err(AegisError::Validation(format!(
                 "promote_working_to_open requires positive fill_price, got {fill_price}"
@@ -631,12 +705,16 @@ impl DatabaseManager {
         };
         let stop_dec = decimal_param(eff_stop_px, 8, DEC_20_8_MAX_ABS)?;
         let entry_r0_dec = decimal_param(entry_r0, 8, DEC_20_8_MAX_ABS)?;
-        let eff_tp = take_profit_px
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .or_else(|| {
-                (existing_tp_px.is_finite() && existing_tp_px > 0.0).then_some(existing_tp_px)
-            })
-            .unwrap_or_else(|| derive_take_profit_px(side, fill_price, eff_stop_px));
+        let eff_tp = if disable_tp {
+            0.0
+        } else {
+            take_profit_px
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .or_else(|| {
+                    (existing_tp_px.is_finite() && existing_tp_px > 0.0).then_some(existing_tp_px)
+                })
+                .unwrap_or_else(|| derive_take_profit_px(side, fill_price, eff_stop_px))
+        };
         let tp_dec = decimal_param(eff_tp, 8, DEC_20_8_MAX_ABS)?;
         let req_qty_dec = decimal_param(requested_qty, 8, DEC_20_8_MAX_ABS)?;
         let lim_px_dec = decimal_param(limit_px, 8, DEC_20_8_MAX_ABS)?;
@@ -809,6 +887,10 @@ impl DatabaseManager {
         let upnl = round_dp((mark_price - entry_price) * qty * side.sign(), 4);
         let eff_tp = if cur_tp > 0.0 {
             cur_tp
+        } else if Self::list_active_trigger_position_ids_with_conn(&mut tx, CARRY_PAIR_TRIGGER)?
+            .contains(&position_id)
+        {
+            0.0
         } else {
             derive_take_profit_px(side, entry_price, new_protective_stop_px)
         };
@@ -939,6 +1021,12 @@ impl DatabaseManager {
             })
             .collect();
 
+        let carry_pids: HashSet<i64> = if by_id.values().any(|s| s.cur_tp <= 0.0) {
+            Self::list_active_trigger_position_ids_with_conn(&mut tx, CARRY_PAIR_TRIGGER)?
+        } else {
+            HashSet::new()
+        };
+
         struct BatchUpdate {
             pid: i64,
             mark_dec: String,
@@ -973,6 +1061,8 @@ impl DatabaseManager {
             };
             let eff_tp = if s.cur_tp > 0.0 {
                 s.cur_tp
+            } else if carry_pids.contains(&pid) {
+                0.0
             } else {
                 derive_take_profit_px(side, s.entry_px, eff_stop)
             };
@@ -1217,6 +1307,7 @@ impl DatabaseManager {
                        ELSE protective_stop_oid
                    END,
                    take_profit_px = CASE
+                       WHEN :tp_mode = 2 AND CAST(:tp_px AS DECIMAL(20,8)) = 0 THEN 0.00000000
                        WHEN CAST(:tp_px AS DECIMAL(20,8)) > 0 THEN CAST(:tp_px AS DECIMAL(20,8))
                        ELSE take_profit_px
                    END,
@@ -1886,6 +1977,19 @@ impl DatabaseManager {
         &self,
         input: &ExchangeOpenPositionSyncInput<'_>,
     ) -> Result<(i64, bool)> {
+        self.sync_open_position_from_exchange_v2_with_options(input, false)
+    }
+
+    /// Synchronizes MariaDB `positions` 1:1 with a live Hyperliquid `clearinghouseState` position for
+    /// `input.asset_id`, optionally suppressing synthetic TP generation (`disable_take_profit = true`
+    /// for `CARRY_PAIR`).
+    ///
+    /// Returns `(position_id, was_newly_adopted)`.
+    pub fn sync_open_position_from_exchange_v2_with_options(
+        &self,
+        input: &ExchangeOpenPositionSyncInput<'_>,
+        disable_take_profit: bool,
+    ) -> Result<(i64, bool)> {
         if !input.entry_price.is_finite() || input.entry_price <= 0.0 {
             return Err(AegisError::Validation(format!(
                 "sync_open_position_from_exchange_v2 requires positive finite entry_price, got {}",
@@ -1971,6 +2075,7 @@ impl DatabaseManager {
                 low,
                 last_closed_ms,
                 ts,
+                disable_take_profit,
             )?;
             (pid, false)
         } else if let Some(working_row) = active_rows
@@ -2003,6 +2108,7 @@ impl DatabaseManager {
                 low,
                 last_closed_ms,
                 ts,
+                disable_take_profit,
             )?;
             (pid, true)
         } else {
@@ -2025,7 +2131,15 @@ impl DatabaseManager {
                     ts,
                 )?;
             }
-            let pid = adopt_new_open_row_on_sync(&mut tx, input, high, low, last_closed_ms, ts)?;
+            let pid = adopt_new_open_row_on_sync(
+                &mut tx,
+                input,
+                high,
+                low,
+                last_closed_ms,
+                ts,
+                disable_take_profit,
+            )?;
             (pid, true)
         };
 
@@ -2643,8 +2757,8 @@ impl DatabaseManager {
         Self::list_active_trigger_position_ids_with_conn(&mut conn, trigger_reason)
     }
 
-    pub(crate) fn list_active_trigger_position_ids_with_conn(
-        conn: &mut PooledConn,
+    pub(crate) fn list_active_trigger_position_ids_with_conn<Q: mysql::prelude::Queryable>(
+        conn: &mut Q,
         trigger_reason: &str,
     ) -> Result<HashSet<i64>> {
         let clean_reason = trigger_reason.trim();
@@ -3265,12 +3379,7 @@ impl DatabaseManager {
         relink_cancelled_id: Option<i64>,
     ) -> Result<(i64, bool)> {
         let ts = now_ms();
-        let take_profit_px = input
-            .take_profit_px
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or_else(|| {
-                derive_take_profit_px(input.side, input.limit_price, input.protective_stop_px)
-            });
+        let take_profit_px = resolve_working_order_take_profit_px(input, true);
 
         let px_dec = decimal_param(input.limit_price.max(1e-8), 8, DEC_20_8_MAX_ABS)?;
         let qty_dec = decimal_param(input.requested_quantity.max(0.0), 8, DEC_20_8_MAX_ABS)?;
@@ -4070,6 +4179,7 @@ fn query_latest_closed_timestamp_in_tx(
         .filter(|&ts| ts > 0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_existing_open_row_on_sync(
     tx: &mut Transaction<'_>,
     open_row: &ActiveSyncRow,
@@ -4078,8 +4188,9 @@ fn update_existing_open_row_on_sync(
     low: f64,
     last_closed_ms: i64,
     ts: i64,
+    disable_take_profit: bool,
 ) -> Result<i64> {
-    let (eff_stop, eff_sl_oid, eff_tp, eff_tp_oid) = resolve_synced_tpsl_targets(
+    let (eff_stop, eff_sl_oid, eff_tp, eff_tp_oid) = resolve_synced_tpsl_targets_with_opts(
         input.side,
         input.entry_price,
         Some(&open_row.side),
@@ -4089,6 +4200,7 @@ fn update_existing_open_row_on_sync(
         open_row.take_profit_oid.as_deref(),
         input.protective_stop_px,
         input.take_profit_px,
+        disable_take_profit,
     );
 
     let eff_r0 = if open_row.entry_r0.is_finite() && open_row.entry_r0 > 0.0 {
@@ -4165,6 +4277,7 @@ fn update_existing_open_row_on_sync(
     Ok(open_row.id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn promote_same_side_working_row_on_sync(
     tx: &mut Transaction<'_>,
     w: &ActiveSyncRow,
@@ -4173,8 +4286,9 @@ fn promote_same_side_working_row_on_sync(
     low: f64,
     last_closed_ms: i64,
     ts: i64,
+    disable_take_profit: bool,
 ) -> Result<i64> {
-    let (eff_stop, _, eff_tp, _) = resolve_synced_tpsl_targets(
+    let (eff_stop, _, eff_tp, _) = resolve_synced_tpsl_targets_with_opts(
         input.side,
         input.entry_price,
         Some(&w.side),
@@ -4184,6 +4298,7 @@ fn promote_same_side_working_row_on_sync(
         w.take_profit_oid.as_deref(),
         input.protective_stop_px,
         input.take_profit_px,
+        disable_take_profit,
     );
 
     let eff_r0 = if w.entry_r0.is_finite() && w.entry_r0 > 0.0 {
@@ -4299,8 +4414,9 @@ fn adopt_new_open_row_on_sync(
     low: f64,
     last_closed_ms: i64,
     ts: i64,
+    disable_take_profit: bool,
 ) -> Result<i64> {
-    let (eff_stop, _, eff_tp, _) = resolve_synced_tpsl_targets(
+    let (eff_stop, _, eff_tp, _) = resolve_synced_tpsl_targets_with_opts(
         input.side,
         input.entry_price,
         None,
@@ -4310,6 +4426,7 @@ fn adopt_new_open_row_on_sync(
         None,
         input.protective_stop_px,
         input.take_profit_px,
+        disable_take_profit,
     );
 
     let seq = SYNC_COID_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -4468,5 +4585,41 @@ mod tests {
         let short_fb = derive_take_profit_px(OrderSide::Short, 100.0, 0.0);
         assert!((long_fb - 107.0).abs() < 1e-8, "got {long_fb}");
         assert!((short_fb - 93.0).abs() < 1e-8, "got {short_fb}");
+    }
+
+    #[test]
+    fn test_resolve_synced_tpsl_targets_with_opts_suppresses_tp_when_disabled() {
+        let (sl, sl_oid, tp, tp_oid) = resolve_synced_tpsl_targets_with_opts(
+            OrderSide::Long,
+            100.0,
+            Some("LONG"),
+            94.0,
+            Some("sl-oid-1"),
+            115.0,
+            Some("tp-oid-legacy"),
+            93.0,
+            120.0,
+            true,
+        );
+        assert!((sl - 94.0).abs() < 1e-8);
+        assert_eq!(sl_oid.as_deref(), Some("sl-oid-1"));
+        assert_eq!(tp, 0.0);
+        assert_eq!(tp_oid, None);
+
+        let (sl2, sl_oid2, tp2, tp_oid2) = resolve_synced_tpsl_targets(
+            OrderSide::Long,
+            100.0,
+            Some("LONG"),
+            94.0,
+            Some("sl-oid-1"),
+            115.0,
+            Some("tp-oid-legacy"),
+            93.0,
+            120.0,
+        );
+        assert!((sl2 - 94.0).abs() < 1e-8);
+        assert_eq!(sl_oid2.as_deref(), Some("sl-oid-1"));
+        assert!((tp2 - 115.0).abs() < 1e-8);
+        assert_eq!(tp_oid2.as_deref(), Some("tp-oid-legacy"));
     }
 }
