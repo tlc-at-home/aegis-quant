@@ -41,7 +41,8 @@ use aegis_core::{
 };
 use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput, WorkingOrderInput};
 use aegis_risk::{
-    compute_covariance_matrix_30d, evaluate_graduated_drawdown, DrawdownTier, RiskEngine,
+    compute_covariance_matrix_30d, evaluate_graduated_drawdown, extract_carry_pair_group_id,
+    DrawdownTier, RiskEngine, EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{
     compute_portfolio_ewma_vol, effective_early_loser_threshold, AllocatorConfig,
@@ -1618,6 +1619,89 @@ pub fn should_route_scale_order_entry(
         && target_notional_usdc >= 2.0 * min_order_notional_usdc.max(10.0)
 }
 
+fn resolve_carry_pair_group_id(
+    asset_id: i64,
+    side: OrderSide,
+    partner_id_opt: Option<i64>,
+    all_held: &[HeldAssetView],
+    all_ordered: &[OrderedAssetView],
+    carry_pids: &HashSet<i64>,
+    now_ms: i64,
+) -> String {
+    let partner_group = partner_id_opt.and_then(|partner_id| {
+        all_held
+            .iter()
+            .filter(|h| {
+                h.asset_id == partner_id
+                    && carry_pids.contains(&h.position_id)
+                    && OrderSide::parse(&h.side).is_ok_and(|s| s != side)
+            })
+            .map(|h| h.client_order_id.as_str())
+            .chain(
+                all_ordered
+                    .iter()
+                    .filter(|o| {
+                        o.asset_id == partner_id
+                            && carry_pids.contains(&o.position_id)
+                            && OrderSide::parse(&o.side).is_ok_and(|s| s != side)
+                    })
+                    .map(|o| o.client_order_id.as_str()),
+            )
+            .find_map(extract_carry_pair_group_id)
+    });
+    if let Some(group) = partner_group {
+        return group.to_string();
+    }
+    if let Some(partner_id) = partner_id_opt {
+        let (lo, hi) = if asset_id <= partner_id {
+            (asset_id, partner_id)
+        } else {
+            (partner_id, asset_id)
+        };
+        return format!("{lo}x{hi}-{}", now_ms / 1000);
+    }
+
+    let mut counts_by_group: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for h in all_held
+        .iter()
+        .filter(|h| carry_pids.contains(&h.position_id))
+    {
+        if let (Some(g), Ok(s)) = (
+            extract_carry_pair_group_id(&h.client_order_id),
+            OrderSide::parse(&h.side),
+        ) {
+            let e = counts_by_group.entry(g).or_default();
+            match s {
+                OrderSide::Long => e.0 += 1,
+                OrderSide::Short => e.1 += 1,
+            }
+        }
+    }
+    for o in all_ordered
+        .iter()
+        .filter(|o| carry_pids.contains(&o.position_id))
+    {
+        if let (Some(g), Ok(s)) = (
+            extract_carry_pair_group_id(&o.client_order_id),
+            OrderSide::parse(&o.side),
+        ) {
+            let e = counts_by_group.entry(g).or_default();
+            match s {
+                OrderSide::Long => e.0 += 1,
+                OrderSide::Short => e.1 += 1,
+            }
+        }
+    }
+    if let Some((group, _)) = counts_by_group.into_iter().find(|&(_, (l, s))| match side {
+        OrderSide::Long => l == 0 && s == 1,
+        OrderSide::Short => s == 0 && l == 1,
+    }) {
+        return group.to_string();
+    }
+
+    format!("{asset_id}x0-{}", now_ms / 1000)
+}
+
 /// Returns `true` when a live entry should route through Hyperliquid's native `twapOrder` L1 endpoint
 /// instead of standard single-shot `OrderChaser` passive/IOC execution.
 #[allow(clippy::too_many_arguments)]
@@ -1629,12 +1713,14 @@ pub fn should_route_twap_entry(
     entry_urgency: EntryUrgency,
     is_high_urgency_entry: bool,
     is_chop_sig: bool,
+    is_carry_sig: bool,
     has_private_key: bool,
 ) -> bool {
     if !enable_twap_execution
         || !should_use_twap
         || is_high_urgency_entry
         || is_chop_sig
+        || is_carry_sig
         || !has_private_key
         || !target_notional_usdc.is_finite()
         || target_notional_usdc <= 0.0
@@ -1977,6 +2063,7 @@ impl ExecutionEngine {
         let reconcile = self
             .reconciler
             .run_cutover_reconciliation(close_legacy_positions)?;
+        self.close_or_cancel_reconciled_carry_peers(&reconcile.carry_peer_close_ids);
         let _ = self.aux_sync.sync_post_reconcile_views();
 
         let post_reconcile_cfg = self.db.load_config()?;
@@ -2146,6 +2233,7 @@ impl ExecutionEngine {
                 .watcher
                 .cached_predicted_fundings_by_asset(&assets),
             now_ms: Some(cycle_now),
+            has_live_oracle_premium: true,
         };
 
         let output = {
@@ -3380,12 +3468,13 @@ impl ExecutionEngine {
                 early_loser_r0_mult,
                 early_loser_max_loss_pct,
             );
+            let is_carry_pos = carry_pids.contains(&h.position_id);
             let bypass_for_loser = !chop_pids.contains(&h.position_id)
-                && !carry_pids.contains(&h.position_id)
+                && !is_carry_pos
                 && early_loser_enabled
                 && frac_upnl <= loser_thresh
                 && held_ms >= early_loser_min_hold_ms;
-            if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_for_loser {
+            if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_for_loser && !is_carry_pos {
                 continue;
             }
             if report.closed_position_ids.contains(&h.position_id)
@@ -3410,7 +3499,10 @@ impl ExecutionEngine {
                 || is_over_single_cap;
 
             let mut accelerate_ioc = false;
-            if funding_exit_timing_enabled && !is_urgent_exit && sig.rebalance_action != ACTION_FLIP
+            if funding_exit_timing_enabled
+                && !is_urgent_exit
+                && !is_carry_pos
+                && sig.rebalance_action != ACTION_FLIP
             {
                 if let Ok(side) = OrderSide::parse(&h.side) {
                     match evaluate_funding_exit_timing(
@@ -3533,8 +3625,8 @@ impl ExecutionEngine {
                 continue;
             }
 
-            // R14-M10: PROFIT_GATE only applies to CLOSE when explicitly enabled; FLIP is exempt.
-            if profit_gate_signal_exits && sig.rebalance_action == ACTION_CLOSE {
+            // R14-M10: PROFIT_GATE only applies to CLOSE when explicitly enabled; FLIP and CARRY_PAIR are exempt.
+            if profit_gate_signal_exits && !is_carry_pos && sig.rebalance_action == ACTION_CLOSE {
                 let (passes_profit_gate, net_exit_pnl_usdc, min_required_profit_usdc) =
                     signal_exit_passes_profit_gate(
                         h,
@@ -4356,7 +4448,7 @@ impl ExecutionEngine {
                 continue;
             };
 
-            let atr_opt = if is_chop_sig {
+            let atr_opt = if is_chop_sig || is_carry_sig {
                 None
             } else {
                 resolve_signal_matched_atr_unlocked(
@@ -4366,11 +4458,7 @@ impl ExecutionEngine {
                     asset.id,
                     &cfg,
                     asset.mark_price,
-                    if is_carry_sig {
-                        risk.limits.carry_sl_pct
-                    } else {
-                        risk.limits.protective_stop_default_pct
-                    },
+                    risk.limits.protective_stop_default_pct,
                 )
             };
 
@@ -4695,6 +4783,7 @@ impl ExecutionEngine {
                     entry_urgency,
                     is_high_urgency_entry,
                     is_chop_sig,
+                    is_carry_sig,
                     !pk.trim().is_empty(),
                 ) {
                     let cross_ok = is_scale_in_action
@@ -4968,21 +5057,37 @@ impl ExecutionEngine {
                 }
             }
 
-            if let Ok(pos_id) = self.chaser.place_working_order(&NewWorkingOrderRequest {
-                asset: asset.clone(),
-                side: plan.side,
-                requested_quantity: plan.requested_quantity,
-                reserved_margin_usdc: plan.reserved_margin_usdc,
-                portfolio_weight: plan.portfolio_weight,
-                s1_weight_contrib: plan.s1_weight_contrib,
-                s2_weight_contrib: plan.s2_weight_contrib,
-                s3_weight_contrib: plan.s3_weight_contrib,
-                protective_stop_px: plan.protective_stop_px,
-                reason,
-                bypass_entry_interval: is_confirmed_flip || is_chop_hedge_leg || is_carry_hedge_leg,
-                entry_urgency,
-                is_scale_in: is_scale_in_action,
-            }) {
+            let pair_group_id = is_carry_sig.then(|| {
+                resolve_carry_pair_group_id(
+                    asset.id,
+                    plan.side,
+                    signal_out.carry_partner_by_asset.get(&asset.id).copied(),
+                    &all_held,
+                    &all_ordered,
+                    &carry_pids,
+                    rebalance_now,
+                )
+            });
+            if let Ok(pos_id) = self.chaser.place_working_order_with_pair_group(
+                &NewWorkingOrderRequest {
+                    asset: asset.clone(),
+                    side: plan.side,
+                    requested_quantity: plan.requested_quantity,
+                    reserved_margin_usdc: plan.reserved_margin_usdc,
+                    portfolio_weight: plan.portfolio_weight,
+                    s1_weight_contrib: plan.s1_weight_contrib,
+                    s2_weight_contrib: plan.s2_weight_contrib,
+                    s3_weight_contrib: plan.s3_weight_contrib,
+                    protective_stop_px: plan.protective_stop_px,
+                    reason,
+                    bypass_entry_interval: is_confirmed_flip
+                        || is_chop_hedge_leg
+                        || is_carry_hedge_leg,
+                    entry_urgency,
+                    is_scale_in: is_scale_in_action,
+                },
+                pair_group_id.as_deref(),
+            ) {
                 report.working_orders_placed += 1;
                 report.placed_position_ids.push(pos_id);
                 break;
@@ -5527,6 +5632,38 @@ impl ExecutionEngine {
                     fee_usdc,
                     close_eoid_opt: None,
                     exchange_close_unfilled: true,
+                }
+            }
+        }
+    }
+
+    /// Closes or cancels surviving linked carry peers emitted by exchange-flat reconciliation.
+    pub fn close_or_cancel_reconciled_carry_peers(&self, peer_pids: &[i64]) {
+        for &peer_pid in peer_pids {
+            match self.close_or_cancel_position(peer_pid, EXIT_REASON_CARRY_PEER_STOPPED, Some(300))
+            {
+                Ok(rep) => {
+                    tracing::info!(
+                        position_id = peer_pid,
+                        symbol = %rep.symbol,
+                        final_status = %rep.final_status,
+                        reason = EXIT_REASON_CARRY_PEER_STOPPED,
+                        "Closed/cancelled linked carry peer after EXCHANGE_RECONCILED_FLAT"
+                    );
+                }
+                Err(e) if is_benign_closed_or_cancelled_race(&e) => {
+                    tracing::debug!(
+                        position_id = peer_pid,
+                        error = %e,
+                        "Skipping benign already-closed/cancelled race on reconciled carry peer"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        position_id = peer_pid,
+                        error = %e,
+                        "Failed closing/cancelling reconciled carry peer"
+                    );
                 }
             }
         }
@@ -6301,10 +6438,15 @@ impl ExecutionEngine {
                     continue;
                 }
                 if cfg.execution_mode().is_live_or_testnet() {
-                    if let Err(e) = rec_engine.reconciler.sync_db_with_hyperliquid() {
-                        tracing::warn!(error = %e, "15s Hyperliquid 1:1 synchronization error");
-                    } else {
-                        let _ = rec_engine.record_portfolio_snapshot(None, None);
+                    match rec_engine.reconciler.sync_db_with_hyperliquid() {
+                        Ok(rep) => {
+                            rec_engine
+                                .close_or_cancel_reconciled_carry_peers(&rep.carry_peer_close_ids);
+                            let _ = rec_engine.record_portfolio_snapshot(None, None);
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "15s Hyperliquid 1:1 synchronization error");
+                        }
                     }
                     if rec_engine.ws_cache.needs_rest_gap_reconcile() {
                         gap_fill_retry_streak = gap_fill_retry_streak.saturating_add(1);
@@ -7818,6 +7960,7 @@ mod tests {
             EntryUrgency::MakerOnly,
             false,
             false,
+            false,
             true,
         ));
         assert!(!should_route_twap_entry(
@@ -7828,6 +7971,7 @@ mod tests {
             EntryUrgency::MakerOnly,
             false,
             false,
+            false,
             true,
         ));
         assert!(!should_route_twap_entry(
@@ -7836,6 +7980,7 @@ mod tests {
             5_000.0,
             50_000.0,
             EntryUrgency::MakerOnly,
+            false,
             false,
             false,
             true,
@@ -7848,6 +7993,7 @@ mod tests {
             EntryUrgency::ChaseToIoc,
             false,
             false,
+            false,
             true,
         ));
         assert!(should_route_twap_entry(
@@ -7858,6 +8004,18 @@ mod tests {
             EntryUrgency::MakerOnly,
             false,
             false,
+            false,
+            true,
+        ));
+        assert!(!should_route_twap_entry(
+            true,
+            true,
+            50_000.0,
+            50_000.0,
+            EntryUrgency::MakerOnly,
+            false,
+            false,
+            true,
             true,
         ));
 

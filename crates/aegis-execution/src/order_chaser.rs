@@ -825,14 +825,7 @@ impl OrderChaser {
             compute_initial_protective_stop(side, est_fill_px, None, eff_tick, &chop_limits)
         } else if self.is_carry_position(ordered.position_id, None) {
             let carry_limits = risk.limits.for_carry_pair();
-            let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
-                &self.db,
-                asset.id,
-                cfg,
-                est_fill_px,
-                carry_limits.protective_stop_default_pct,
-            );
-            compute_initial_protective_stop(side, est_fill_px, atr_opt, eff_tick, &carry_limits)
+            compute_initial_protective_stop(side, est_fill_px, None, eff_tick, &carry_limits)
         } else {
             let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
                 &self.db,
@@ -1009,6 +1002,16 @@ impl OrderChaser {
     /// Places a new `WORKING` (`WORKING_ALO`) order, reserving `reserved_margin_usdc`
     /// without deducting `committed_notional_usdc` yet, and enqueues a non-blocking HTML alert.
     pub fn place_working_order(&self, req: &NewWorkingOrderRequest) -> Result<i64> {
+        self.place_working_order_with_pair_group(req, None)
+    }
+
+    /// Places a new `WORKING` (`WORKING_ALO`) order with an optional `v2-cp-<group>-<l|s>-<nonce>`
+    /// carry-pair linkage tag in `client_order_id`.
+    pub fn place_working_order_with_pair_group(
+        &self,
+        req: &NewWorkingOrderRequest,
+        pair_group_id: Option<&str>,
+    ) -> Result<i64> {
         let (cfg, ccfg, is_live_exchange, ref_mid, tick, qty, limits, scale_in_open_pos) = {
             let _guard = acquire_execution_lock();
             if self.db.is_asset_in_cooldown(req.asset.id)? {
@@ -1123,7 +1126,8 @@ impl OrderChaser {
         };
 
         let is_chop_entry = req.reason == TRIGGER_CHOP_CARRY_RV_PAIR;
-        let atr_opt = if is_chop_entry {
+        let is_carry_entry = !is_chop_entry && req.reason == TRIGGER_CARRY_PAIR;
+        let atr_opt = if is_chop_entry || is_carry_entry {
             None
         } else {
             crate::engine::resolve_signal_matched_atr_unlocked(
@@ -1154,12 +1158,17 @@ impl OrderChaser {
             snap_to_tick(ref_mid + tick, tick)
         };
 
-        let coid = format!(
-            "v2-{}-{}-{}",
-            req.asset.coin.to_ascii_lowercase(),
-            req.side.as_str().to_ascii_lowercase(),
-            now_ms()
-        );
+        let ts_coid = now_ms();
+        let side_ch = if req.side.is_buy() { 'l' } else { 's' };
+        let coid = match pair_group_id.map(str::trim).filter(|g| !g.is_empty()) {
+            Some(group) => format!("v2-cp-{group}-{side_ch}-{}", ts_coid.rem_euclid(100_000)),
+            None => format!(
+                "v2-{}-{}-{}",
+                req.asset.coin.to_ascii_lowercase(),
+                req.side.as_str().to_ascii_lowercase(),
+                ts_coid
+            ),
+        };
         let expected_cloid = derive_hl_cloid_hex(&coid);
 
         let mut exchange_oid: Option<String> = None;
@@ -1978,7 +1987,7 @@ impl OrderChaser {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn abort_working_order_with_cooldown(
+    pub(crate) fn abort_working_order_with_cooldown(
         &self,
         ordered: &OrderedAssetView,
         asset: &ExchangeAsset,
@@ -3546,6 +3555,7 @@ impl OrderChaser {
                 existing_tp_oid,
                 replace_sl,
                 replace_tp,
+                skip_tp: self.is_carry_position(position_id, None),
             },
             resting_exchange_oids,
             None,
@@ -3587,6 +3597,7 @@ impl OrderChaser {
                 existing_tp_oid,
                 replace_sl,
                 replace_tp,
+                skip_tp: self.is_carry_position(position_id, None),
             },
             None,
             open_orders_snapshot,
@@ -3660,7 +3671,7 @@ impl OrderChaser {
         } else {
             base_limits
         };
-        let atr_opt = if is_chop_entry {
+        let atr_opt = if is_chop_entry || is_carry_entry {
             None
         } else {
             crate::engine::resolve_signal_matched_atr_unlocked(
@@ -3747,7 +3758,7 @@ impl OrderChaser {
                     compute_initial_protective_stop(side, fill_price, atr_opt, eff_tick, &limits);
                 let eff_tp_px =
                     compute_initial_take_profit(side, fill_price, atr_opt, eff_tick, &limits);
-                self.db.promote_working_to_open(
+                self.db.promote_working_to_open_with_options(
                     position_id,
                     fill_price,
                     filled_qty,
@@ -3756,6 +3767,7 @@ impl OrderChaser {
                     Some(eff_tp_px),
                     exchange_order_id,
                     reason,
+                    is_carry_entry,
                 )?;
                 self.clear_working_tracking_state(position_id);
                 (

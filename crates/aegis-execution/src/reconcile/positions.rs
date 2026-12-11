@@ -22,7 +22,10 @@ use aegis_db::{
     AssetUpsertInput, BarUpsertInput, DatabaseManager, ExchangeOpenPositionSyncInput,
     FundingEventUpsertInput, ReconciledClosedTradeInput, WorkingOrderInput,
 };
-use aegis_risk::{compute_initial_protective_stop, compute_initial_take_profit, RiskLimitsConfig};
+use aegis_risk::{
+    compute_initial_protective_stop, compute_initial_take_profit,
+    find_linked_carry_peer_position_id, RiskLimitsConfig,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -187,6 +190,16 @@ pub(crate) struct PendingTpslSync {
     pub desired_tp_px: f64,
     pub existing_sl_oid: Option<String>,
     pub existing_tp_oid: Option<String>,
+    pub skip_tp: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PositionsCommitResult {
+    pub legacy_positions_closed: usize,
+    pub legacy_positions_adopted: usize,
+    pub local_orphans_closed: usize,
+    pub tpsl_syncs: Vec<PendingTpslSync>,
+    pub carry_peer_close_ids: Vec<i64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,13 +432,18 @@ pub(crate) fn commit_positions_and_ledger_locked(
     in_flight_positions: &HashSet<i64>,
     close_legacy_positions: bool,
     details: &mut Vec<String>,
-) -> Result<(usize, usize, usize, Vec<PendingTpslSync>)> {
+) -> Result<PositionsCommitResult> {
     let mut legacy_positions_found = 0usize;
     let mut legacy_positions_closed = 0usize;
     let mut legacy_positions_adopted = 0usize;
     let mut local_orphans_closed = 0usize;
     let mut tpsl_syncs = Vec::new();
+    let mut carry_peer_close_ids: Vec<i64> = Vec::new();
     let limits = RiskLimitsConfig::from_config_map(fresh_cfg);
+    let carry_pids = db
+        .list_active_chop_position_ids(aegis_signals::TRIGGER_CARRY_PAIR)
+        .unwrap_or_default();
+    let mut working_carry_asset_ids: HashSet<i64> = HashSet::new();
     let eff_basis_eq = if eff_cap_eq >= 10.0 {
         exchange_equity_usdc.min(eff_cap_eq)
     } else {
@@ -440,6 +458,7 @@ pub(crate) fn commit_positions_and_ledger_locked(
     let mut claimed_fill_oids: HashSet<u64> = HashSet::new();
     if let Ok(local_ordered) = db.get_assets_ordered() {
         for o in local_ordered {
+            let is_carry_working = carry_pids.contains(&o.position_id);
             let coin_upper = o.coin.to_ascii_uppercase();
             let all_resting_oids = resolve_all_working_entry_oids_with_resting(
                 &o,
@@ -459,10 +478,16 @@ pub(crate) fn commit_positions_and_ledger_locked(
                 if o.exchange_order_id.as_deref() != Some(canonical_eoid.as_str()) {
                     let _ = db.set_working_order_exchange_id(o.position_id, &canonical_eoid);
                 }
+                if is_carry_working {
+                    working_carry_asset_ids.insert(o.asset_id);
+                }
                 continue;
             }
 
             if in_flight_positions.contains(&o.position_id) || o.created_at_ms > snapshot_ts_ms {
+                if is_carry_working {
+                    working_carry_asset_ids.insert(o.asset_id);
+                }
                 continue;
             }
 
@@ -506,9 +531,10 @@ pub(crate) fn commit_positions_and_ledger_locked(
                     }
                 } else if !open_coins.contains(&coin_upper) {
                     let fill_eoid = format!("hl-{fill_oid}");
-                    let tp_opt = (o.take_profit_px > 0.0).then_some(o.take_profit_px);
+                    let tp_opt =
+                        (!is_carry_working && o.take_profit_px > 0.0).then_some(o.take_profit_px);
                     if db
-                        .promote_working_to_open(
+                        .promote_working_to_open_with_options(
                             o.position_id,
                             vwap_px,
                             total_qty,
@@ -517,14 +543,21 @@ pub(crate) fn commit_positions_and_ledger_locked(
                             tp_opt,
                             Some(&fill_eoid),
                             "HL_RECONCILE_WORKING_FILLED",
+                            is_carry_working,
                         )
                         .is_ok()
                     {
                         claimed_fill_oids.insert(fill_oid);
+                        if is_carry_working {
+                            working_carry_asset_ids.insert(o.asset_id);
+                        }
                         continue;
                     }
                 } else {
                     // Open on exchange with no OPEN parent row yet -> let sync_open_position_from_exchange_v2 promote in-place.
+                    if is_carry_working {
+                        working_carry_asset_ids.insert(o.asset_id);
+                    }
                     continue;
                 }
             }
@@ -534,6 +567,8 @@ pub(crate) fn commit_positions_and_ledger_locked(
             if close_legacy_positions || (open_orders_fetch_ok && !is_resting && is_expired) {
                 let _ =
                     db.cancel_working_order(o.position_id, "EXCHANGE_RECONCILED_WORKING_CLEARED");
+            } else if is_carry_working {
+                working_carry_asset_ids.insert(o.asset_id);
             }
         }
     }
@@ -631,33 +666,46 @@ pub(crate) fn commit_positions_and_ledger_locked(
             round_dp(-prep.since_open, 4)
         };
 
+        let is_carry = existing_open_by_coin
+            .get(&prep.coin_upper)
+            .is_some_and(|e| carry_pids.contains(&e.position_id))
+            || working_carry_asset_ids.contains(&asset.id);
+        let eff_limits = if is_carry {
+            limits.for_carry_pair()
+        } else {
+            limits.clone()
+        };
         let tick = asset.tick_size.max(1e-8);
-        let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
-            db,
-            asset.id,
-            fresh_cfg,
-            prep.mark_px,
-            limits.protective_stop_default_pct,
-        );
+        let atr_opt = if is_carry {
+            None
+        } else {
+            crate::engine::resolve_signal_matched_atr_from_db(
+                db,
+                asset.id,
+                fresh_cfg,
+                prep.mark_px,
+                eff_limits.protective_stop_default_pct,
+            )
+        };
         let entry_stop =
-            compute_initial_protective_stop(prep.side, prep.entry_px, atr_opt, tick, &limits);
+            compute_initial_protective_stop(prep.side, prep.entry_px, atr_opt, tick, &eff_limits);
         let stop_px = if match prep.side {
             OrderSide::Long => entry_stop < prep.mark_px - tick * 0.5,
             OrderSide::Short => entry_stop > prep.mark_px + tick * 0.5,
         } {
             entry_stop
         } else {
-            compute_initial_protective_stop(prep.side, prep.mark_px, atr_opt, tick, &limits)
+            compute_initial_protective_stop(prep.side, prep.mark_px, atr_opt, tick, &eff_limits)
         };
         let entry_tp =
-            compute_initial_take_profit(prep.side, prep.entry_px, atr_opt, tick, &limits);
+            compute_initial_take_profit(prep.side, prep.entry_px, atr_opt, tick, &eff_limits);
         let tp_px = if match prep.side {
             OrderSide::Long => entry_tp > prep.mark_px + tick * 0.5,
             OrderSide::Short => entry_tp < prep.mark_px - tick * 0.5,
         } {
             entry_tp
         } else {
-            compute_initial_take_profit(prep.side, prep.mark_px, atr_opt, tick, &limits)
+            compute_initial_take_profit(prep.side, prep.mark_px, atr_opt, tick, &eff_limits)
         };
 
         let committed_usdc = if prep.pos_val > 0.0 {
@@ -688,8 +736,8 @@ pub(crate) fn commit_positions_and_ledger_locked(
                 derive_open_position_opened_at_ms(fills, prep.szi, min_valid_open_ms)
             });
 
-        let (pid, _newly_adopted) =
-            db.sync_open_position_from_exchange_v2(&ExchangeOpenPositionSyncInput {
+        let (pid, _newly_adopted) = db.sync_open_position_from_exchange_v2_with_options(
+            &ExchangeOpenPositionSyncInput {
                 asset_id: asset.id,
                 coin: &prep.coin,
                 side: prep.side,
@@ -703,7 +751,9 @@ pub(crate) fn commit_positions_and_ledger_locked(
                 take_profit_px: tp_px,
                 funding_accrued_usdc,
                 opened_at_ms: opened_at_ms_opt,
-            })?;
+            },
+            is_carry,
+        )?;
         // W3: Self-heal any pre-existing phantom `hl-closed-%` rows in the active open epoch
         // and idempotently synchronize active open-epoch partial-trim realized PnL & fees.
         let _ = db.heal_open_epoch_phantom_closed_rows(asset.id, pid, prep.side);
@@ -732,6 +782,7 @@ pub(crate) fn commit_positions_and_ledger_locked(
                 desired_tp_px: synced_pos.take_profit_px,
                 existing_sl_oid: synced_pos.protective_stop_oid.clone(),
                 existing_tp_oid: synced_pos.take_profit_oid.clone(),
+                skip_tp: is_carry,
             });
         }
         let _ = db.set_asset_priority_watch(asset.id, true);
@@ -878,13 +929,24 @@ pub(crate) fn commit_positions_and_ledger_locked(
 
     // Close local `OPEN` rows flat on Hyperliquid (guarded by snapshot_ts_ms + in_flight_positions + P1-Acct cooldowns)
     if let Ok(local_held) = db.get_assets_held() {
+        let local_ordered = db.get_assets_ordered().unwrap_or_default();
         let chop_pids = if local_held.is_empty() {
             HashSet::new()
         } else {
             db.list_active_chop_position_ids(aegis_signals::TRIGGER_CHOP_CARRY_RV_PAIR)
                 .unwrap_or_default()
         };
-        for h in local_held {
+        let carry_pids_after_sync = if local_held.is_empty() {
+            carry_pids
+        } else {
+            db.list_active_chop_position_ids(aegis_signals::TRIGGER_CARRY_PAIR)
+                .unwrap_or(carry_pids)
+        };
+        let mut flat_closed_pids: HashSet<i64> = HashSet::new();
+        let mut flat_closed_carry_legs: Vec<(i64, OrderSide, String)> = Vec::new();
+
+        // Pass 1: Close every flat OPEN row on Hyperliquid.
+        for h in &local_held {
             if exchange_open_asset_ids.contains(&h.asset_id) {
                 continue;
             }
@@ -898,7 +960,7 @@ pub(crate) fn commit_positions_and_ledger_locked(
             let is_chop = chop_pids.contains(&h.position_id);
             let coin_upper = h.coin.to_ascii_uppercase();
             let (exit_px, close_fee) =
-                resolve_flat_exit_fill_stats(&h, parsed_fills_by_coin.get(&coin_upper));
+                resolve_flat_exit_fill_stats(h, parsed_fills_by_coin.get(&coin_upper));
             match db.close_position(
                 h.position_id,
                 exit_px,
@@ -934,6 +996,16 @@ pub(crate) fn commit_positions_and_ledger_locked(
                             cd_sec,
                         );
                     }
+                    flat_closed_pids.insert(h.position_id);
+                    if carry_pids_after_sync.contains(&h.position_id) {
+                        if let Ok(closed_side) = OrderSide::parse(&h.side) {
+                            flat_closed_carry_legs.push((
+                                h.position_id,
+                                closed_side,
+                                h.client_order_id.clone(),
+                            ));
+                        }
+                    }
                     local_orphans_closed += 1;
                     details.push(format!(
                         "Closed local position #{} on {} (flat on Hyperliquid, exit=${exit_px:.4}, rpnl=${realized_pnl:+.2})",
@@ -947,6 +1019,57 @@ pub(crate) fn commit_positions_and_ledger_locked(
                         error = %e,
                         "Failed closing local flat position during EXCHANGE_RECONCILED_FLAT"
                     );
+                }
+            }
+        }
+
+        // Pass 2: Resolve surviving linked carry peers ONLY against surviving exchange-open or WORKING legs.
+        if !flat_closed_carry_legs.is_empty() {
+            let mut candidate_pool: Vec<(i64, OrderSide, String, i64)> = Vec::new();
+            for p in &local_held {
+                if carry_pids_after_sync.contains(&p.position_id)
+                    && exchange_open_asset_ids.contains(&p.asset_id)
+                    && !flat_closed_pids.contains(&p.position_id)
+                    && !in_flight_positions.contains(&p.position_id)
+                {
+                    if let Ok(side) = OrderSide::parse(&p.side) {
+                        candidate_pool.push((
+                            p.position_id,
+                            side,
+                            p.client_order_id.clone(),
+                            p.opened_at_ms.unwrap_or(p.created_at_ms),
+                        ));
+                    }
+                }
+            }
+            for o in &local_ordered {
+                if carry_pids_after_sync.contains(&o.position_id)
+                    && !in_flight_positions.contains(&o.position_id)
+                {
+                    if let Ok(side) = OrderSide::parse(&o.side) {
+                        candidate_pool.push((
+                            o.position_id,
+                            side,
+                            o.client_order_id.clone(),
+                            o.created_at_ms,
+                        ));
+                    }
+                }
+            }
+
+            for (closed_pid, closed_side, closed_coid) in flat_closed_carry_legs {
+                let cand_refs: Vec<(i64, OrderSide, &str, i64)> = candidate_pool
+                    .iter()
+                    .map(|(pid, side, coid, ts_ms)| (*pid, *side, coid.as_str(), *ts_ms))
+                    .collect();
+                if let Some(peer_pid) = find_linked_carry_peer_position_id(
+                    closed_pid,
+                    closed_side,
+                    &closed_coid,
+                    &cand_refs,
+                ) {
+                    carry_peer_close_ids.push(peer_pid);
+                    candidate_pool.retain(|(pid, ..)| *pid != peer_pid);
                 }
             }
         }
@@ -1067,12 +1190,13 @@ pub(crate) fn commit_positions_and_ledger_locked(
     }
 
     let _ = legacy_positions_found;
-    Ok((
+    Ok(PositionsCommitResult {
         legacy_positions_closed,
         legacy_positions_adopted,
         local_orphans_closed,
         tpsl_syncs,
-    ))
+        carry_peer_close_ids,
+    })
 }
 
 /// Phase 4 unlocked TP/SL sync across all adopted/open positions using `sync_tpsl_batch_for_positions`.
@@ -1100,6 +1224,7 @@ pub(crate) fn sync_tpsl_unlocked(
             existing_tp_oid: t.existing_tp_oid.as_deref(),
             replace_sl: false,
             replace_tp: false,
+            skip_tp: t.skip_tp,
         })
         .collect();
     let _ = sync_tpsl_batch_for_positions(http, db, &reqs, None, open_orders_snap, cfg);

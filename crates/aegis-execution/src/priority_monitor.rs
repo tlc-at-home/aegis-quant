@@ -22,12 +22,14 @@ use crate::ws_client::WsStateCache;
 use aegis_alerts::{format_position_closed_html, AlertEngine, PositionClosedAlert};
 use aegis_core::{
     now_ms, parse_hl_f64, parse_hl_i64_opt, parse_hl_u64_opt, round_dp, AegisError, ConfigMap,
-    ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderSide, PriorityMonitorHealth, Result,
+    ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderSide, OrderedAssetView,
+    PriorityMonitorHealth, Result,
 };
 use aegis_db::DatabaseManager;
 use aegis_risk::{
-    evaluate_1s_position_lifecycle_with_partial, is_earning_chop_carry, RiskEngine,
-    StopEvaluationInput,
+    evaluate_1s_position_lifecycle_with_partial, evaluate_carry_pair_stops,
+    find_linked_carry_peer_position_id, is_earning_chop_carry, CarryPairLegSnapshot, RiskEngine,
+    StopEvaluationInput, EXIT_REASON_CARRY_PAIR_STOP, EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR};
 use parking_lot::Mutex;
@@ -242,6 +244,7 @@ struct TriggeredExitItem {
     exit_price: f64,
     exit_reason: String,
     urgency: CloseUrgency,
+    cooldown_sec_override: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -253,6 +256,7 @@ struct PendingTpslItem {
     stop_px: f64,
     tp_px: f64,
     replace_sl: bool,
+    skip_tp: bool,
 }
 
 #[derive(Clone)]
@@ -276,6 +280,7 @@ pub struct PriorityMonitor {
     unfilled_breaches: Arc<Mutex<HashMap<i64, UnfilledBreachState>>>,
     last_confirmed_open_ms: Arc<Mutex<HashMap<i64, i64>>>,
     consecutive_adverse_basis_sl_ticks: Arc<Mutex<HashMap<i64, u32>>>,
+    consecutive_adverse_basis_pair_sl_ticks: Arc<Mutex<HashMap<(i64, i64), u32>>>,
     partial_tp_taken_pids: Arc<Mutex<HashSet<i64>>>,
     partial_tp_seeded: Arc<Mutex<bool>>,
     health_state: Arc<Mutex<SurveillanceHealthState>>,
@@ -303,6 +308,7 @@ impl PriorityMonitor {
             unfilled_breaches: Arc::new(Mutex::new(HashMap::new())),
             last_confirmed_open_ms: Arc::new(Mutex::new(HashMap::new())),
             consecutive_adverse_basis_sl_ticks: Arc::new(Mutex::new(HashMap::new())),
+            consecutive_adverse_basis_pair_sl_ticks: Arc::new(Mutex::new(HashMap::new())),
             partial_tp_taken_pids: Arc::new(Mutex::new(seeded_pids)),
             partial_tp_seeded: Arc::new(Mutex::new(is_seeded)),
             health_state: Arc::new(Mutex::new(SurveillanceHealthState::default())),
@@ -664,6 +670,9 @@ impl PriorityMonitor {
         let mut held: Vec<HeldAssetView> = Vec::new();
         let mut active_open_ids: HashSet<i64> = HashSet::new();
         let mut assets_by_id: HashMap<i64, ExchangeAsset> = HashMap::new();
+        let chop_pids: HashSet<i64>;
+        let carry_pids: HashSet<i64>;
+        let mut ordered_for_carry: Vec<OrderedAssetView> = Vec::new();
         let mut passive_checks: Vec<(
             HeldAssetView,
             Option<ExchangeAsset>,
@@ -737,7 +746,7 @@ impl PriorityMonitor {
             if !held.is_empty() {
                 self.ensure_partial_tp_seeded();
             }
-            let (chop_pids, carry_pids) = if held.is_empty() {
+            (chop_pids, carry_pids) = if held.is_empty() {
                 (HashSet::new(), HashSet::new())
             } else {
                 (
@@ -749,6 +758,24 @@ impl PriorityMonitor {
                         .unwrap_or_default(),
                 )
             };
+            if !carry_pids.is_empty() {
+                ordered_for_carry = self
+                    .db
+                    .get_assets_ordered()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|o| carry_pids.contains(&o.position_id))
+                    .collect();
+                for o in &ordered_for_carry {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        assets_by_id.entry(o.asset_id)
+                    {
+                        if let Ok(Some(a)) = self.db.get_asset_by_id(o.asset_id) {
+                            e.insert(a);
+                        }
+                    }
+                }
+            }
             let chop_risk =
                 (!chop_pids.is_empty()).then(|| RiskEngine::new(risk.limits.for_chop_carry_rv()));
             let carry_risk =
@@ -846,7 +873,7 @@ impl PriorityMonitor {
                 } else {
                     &risk
                 };
-                let atr_opt = if is_chop {
+                let atr_opt = if is_chop || is_carry {
                     None
                 } else {
                     crate::engine::resolve_signal_matched_atr_from_db(
@@ -888,7 +915,7 @@ impl PriorityMonitor {
                         lowest_price_seen: h.lowest_price_seen,
                         atr_opt,
                         tick_size,
-                        check_tp: true,
+                        check_tp: !is_carry,
                         held_duration_ms,
                         entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
                     },
@@ -959,6 +986,7 @@ impl PriorityMonitor {
                                     exit_price: oracle_ref,
                                     exit_reason,
                                     urgency,
+                                    cooldown_sec_override: None,
                                 });
                             } else {
                                 pos_updates.push((h.position_id, live_mark, h.protective_stop_px));
@@ -994,6 +1022,7 @@ impl PriorityMonitor {
                         exit_price: live_mark,
                         exit_reason,
                         urgency,
+                        cooldown_sec_override: None,
                     });
                 } else {
                     let missing_sl = h
@@ -1002,13 +1031,16 @@ impl PriorityMonitor {
                         .map(str::trim)
                         .unwrap_or("")
                         .is_empty();
-                    let missing_tp = h
-                        .take_profit_oid
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .is_empty()
-                        || h.take_profit_px <= 0.0;
+                    let missing_tp = if is_carry {
+                        false
+                    } else {
+                        h.take_profit_oid
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                            || h.take_profit_px <= 0.0
+                    };
                     let safe_for_live_mark = eval.new_protective_stop_px > 0.0
                         && live_mark.is_finite()
                         && live_mark > 0.0
@@ -1065,10 +1097,136 @@ impl PriorityMonitor {
                                 stop_px: decision.persisted_stop_px,
                                 tp_px: eval.take_profit_px,
                                 replace_sl: decision.sl_ratcheted_materially,
+                                skip_tp: is_carry,
                             });
                         }
                     }
                 }
+            }
+
+            // Evaluate combined pair-spread stop on surviving OPEN carry legs before committing batch updates.
+            if !carry_pids.is_empty() && risk.limits.carry_pair_sl_pct > 0.0 {
+                let mut skip_pids: HashSet<i64> = failed_position_ids.clone();
+                for t in &triggered_exits {
+                    skip_pids.insert(t.held.position_id);
+                }
+                for (ph, ..) in &passive_checks {
+                    skip_pids.insert(ph.position_id);
+                }
+
+                let mut live_mark_snaps: Vec<CarryPairLegSnapshot> = Vec::new();
+                let mut oracle_snap_by_pid: HashMap<i64, (CarryPairLegSnapshot, f64)> =
+                    HashMap::new();
+                let mut held_by_pid: HashMap<i64, (&HeldAssetView, f64)> = HashMap::new();
+
+                for h in &held {
+                    if !carry_pids.contains(&h.position_id)
+                        || chop_pids.contains(&h.position_id)
+                        || skip_pids.contains(&h.position_id)
+                    {
+                        continue;
+                    }
+                    let Ok(side) = OrderSide::parse(&h.side) else {
+                        continue;
+                    };
+                    let asset_opt = assets_by_id.get(&h.asset_id);
+                    let live_mark = asset_opt
+                        .map(|a| a.mark_price)
+                        .filter(|&p| p > 0.0)
+                        .unwrap_or(h.mark_price);
+                    let oracle_ref = resolve_surveillance_trigger_price(
+                        asset_opt,
+                        live_mark,
+                        trigger_oracle_fallback_basis_bps,
+                    );
+                    let opened_at_ms = h.opened_at_ms.unwrap_or(h.created_at_ms);
+                    let live_snap = CarryPairLegSnapshot {
+                        position_id: h.position_id,
+                        asset_id: h.asset_id,
+                        side,
+                        client_order_id: h.client_order_id.clone(),
+                        entry_price: h.entry_price,
+                        mark_price: live_mark,
+                        quantity: h.quantity,
+                        funding_accrued_usdc: h.funding_accrued_usdc,
+                        opened_at_ms,
+                    };
+                    let mut oracle_snap = live_snap.clone();
+                    oracle_snap.mark_price = oracle_ref;
+                    live_mark_snaps.push(live_snap);
+                    oracle_snap_by_pid.insert(h.position_id, (oracle_snap, live_mark));
+                    held_by_pid.insert(h.position_id, (h, live_mark));
+                }
+
+                let pair_triggers =
+                    evaluate_carry_pair_stops(&live_mark_snaps, risk.limits.carry_pair_sl_pct);
+                let live_trigger_keys: HashSet<(i64, i64)> = pair_triggers
+                    .iter()
+                    .map(|t| (t.long_position_id, t.short_position_id))
+                    .collect();
+                self.consecutive_adverse_basis_pair_sl_ticks
+                    .lock()
+                    .retain(|k, _| live_trigger_keys.contains(k));
+
+                for trigger in pair_triggers {
+                    let pair_key = (trigger.long_position_id, trigger.short_position_id);
+                    let oracle_safe = match (
+                        oracle_snap_by_pid.get(&trigger.long_position_id),
+                        oracle_snap_by_pid.get(&trigger.short_position_id),
+                    ) {
+                        (Some((l_orac, l_live)), Some((s_orac, s_live))) => {
+                            let basis_diverged = (l_orac.mark_price - l_live).abs() > 1e-12
+                                || (s_orac.mark_price - s_live).abs() > 1e-12;
+                            basis_diverged
+                                && evaluate_carry_pair_stops(
+                                    &[l_orac.clone(), s_orac.clone()],
+                                    risk.limits.carry_pair_sl_pct,
+                                )
+                                .is_empty()
+                        }
+                        _ => false,
+                    };
+                    if oracle_safe {
+                        let streak = {
+                            let mut map = self.consecutive_adverse_basis_pair_sl_ticks.lock();
+                            let entry = map.entry(pair_key).or_insert(0);
+                            *entry = entry.saturating_add(1);
+                            *entry
+                        };
+                        if streak < 3 {
+                            continue;
+                        }
+                    }
+                    self.consecutive_adverse_basis_pair_sl_ticks
+                        .lock()
+                        .remove(&pair_key);
+
+                    for (pid, leg_side) in [
+                        (trigger.long_position_id, OrderSide::Long),
+                        (trigger.short_position_id, OrderSide::Short),
+                    ] {
+                        if let Some(&(h, live_mark)) = held_by_pid.get(&pid) {
+                            triggered_exits.push(TriggeredExitItem {
+                                held: h.clone(),
+                                asset: assets_by_id.get(&h.asset_id).cloned(),
+                                side: leg_side,
+                                exit_price: live_mark,
+                                exit_reason: EXIT_REASON_CARRY_PAIR_STOP.to_string(),
+                                urgency: CloseUrgency::ImmediateIoc,
+                                cooldown_sec_override: None,
+                            });
+                        }
+                    }
+                }
+            } else {
+                self.consecutive_adverse_basis_pair_sl_ticks.lock().clear();
+            }
+
+            if !triggered_exits.is_empty() {
+                let triggered_pids: HashSet<i64> =
+                    triggered_exits.iter().map(|t| t.held.position_id).collect();
+                pos_updates.retain(|(pid, _, _)| !triggered_pids.contains(pid));
+                tpsl_syncs.retain(|t| !triggered_pids.contains(&t.held.position_id));
             }
 
             if !pos_updates.is_empty() {
@@ -1089,6 +1247,8 @@ impl PriorityMonitor {
             }
         }
 
+        let mut closed_in_phase_4c: HashSet<i64> = HashSet::new();
+
         // Phase 4B: Unlocked monitoring of pending PassiveFirst closes (`P1-Strat`)
         for (h, asset_opt, side, ref_px, pending) in passive_checks {
             match self.process_pending_passive_close(
@@ -1104,6 +1264,7 @@ impl PriorityMonitor {
                 &cfg,
             ) {
                 Ok(true) => {
+                    closed_in_phase_4c.insert(h.position_id);
                     report.stops_triggered_closed += 1;
                 }
                 Ok(false) => {}
@@ -1123,7 +1284,10 @@ impl PriorityMonitor {
 
         // Phase 4C: Unlocked execution of newly triggered exits (`R14-H5`, `R14-M2`, `R14-M3`, `P1-Strat`)
         for item in triggered_exits {
-            match self.execute_exit_with_urgency(
+            if closed_in_phase_4c.contains(&item.held.position_id) {
+                continue;
+            }
+            match self.execute_exit_with_urgency_and_cooldown(
                 &item.held,
                 item.asset.as_ref(),
                 item.side,
@@ -1131,12 +1295,218 @@ impl PriorityMonitor {
                 &item.exit_reason,
                 item.urgency,
                 shared_ch_state.as_ref(),
+                item.cooldown_sec_override,
                 &risk,
                 &cfg,
             ) {
                 Ok(Some(_realized_pnl)) => {
                     self.unfilled_breaches.lock().remove(&item.held.position_id);
+                    closed_in_phase_4c.insert(item.held.position_id);
                     report.stops_triggered_closed += 1;
+
+                    if carry_pids.contains(&item.held.position_id)
+                        && !chop_pids.contains(&item.held.position_id)
+                        && item.exit_reason.starts_with("PROTECTIVE_STOP")
+                    {
+                        let mut candidates: Vec<(i64, OrderSide, &str, i64)> = Vec::new();
+                        for h in &held {
+                            if carry_pids.contains(&h.position_id)
+                                && !chop_pids.contains(&h.position_id)
+                                && !closed_in_phase_4c.contains(&h.position_id)
+                            {
+                                if let Ok(s) = OrderSide::parse(&h.side) {
+                                    candidates.push((
+                                        h.position_id,
+                                        s,
+                                        h.client_order_id.as_str(),
+                                        h.opened_at_ms.unwrap_or(h.created_at_ms),
+                                    ));
+                                }
+                            }
+                        }
+                        for o in &ordered_for_carry {
+                            if carry_pids.contains(&o.position_id)
+                                && !chop_pids.contains(&o.position_id)
+                                && !closed_in_phase_4c.contains(&o.position_id)
+                            {
+                                if let Ok(s) = OrderSide::parse(&o.side) {
+                                    candidates.push((
+                                        o.position_id,
+                                        s,
+                                        o.client_order_id.as_str(),
+                                        o.created_at_ms,
+                                    ));
+                                }
+                            }
+                        }
+
+                        if let Some(peer_pid) = find_linked_carry_peer_position_id(
+                            item.held.position_id,
+                            item.side,
+                            &item.held.client_order_id,
+                            &candidates,
+                        ) {
+                            if let Some(peer_held) = held.iter().find(|h| h.position_id == peer_pid)
+                            {
+                                if let Ok(peer_side) = OrderSide::parse(&peer_held.side) {
+                                    let peer_asset = assets_by_id.get(&peer_held.asset_id);
+                                    if let Some(pending_peer) = self.passive_closes.remove(peer_pid)
+                                    {
+                                        if is_live_exchange {
+                                            let pk = cfg.get_str("private_key", "");
+                                            if let (Some(asset), Some(oid)) =
+                                                (peer_asset, pending_peer.oid)
+                                            {
+                                                if !pk.trim().is_empty() {
+                                                    let _ = self.http.cancel_orders_batch(
+                                                        vec![CancelWire {
+                                                            a: asset.asset_index,
+                                                            o: oid,
+                                                        }],
+                                                        &pk,
+                                                        Some(&self.db),
+                                                        &cfg,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let peer_mark = peer_asset
+                                        .map(|a| a.mark_price)
+                                        .filter(|&p| p > 0.0)
+                                        .unwrap_or(peer_held.mark_price);
+                                    match self.execute_exit_with_urgency_and_cooldown(
+                                        peer_held,
+                                        peer_asset,
+                                        peer_side,
+                                        peer_mark,
+                                        EXIT_REASON_CARRY_PEER_STOPPED,
+                                        CloseUrgency::ImmediateIoc,
+                                        shared_ch_state.as_ref(),
+                                        Some(300),
+                                        &risk,
+                                        &cfg,
+                                    ) {
+                                        Ok(Some(_)) => {
+                                            self.unfilled_breaches.lock().remove(&peer_pid);
+                                            closed_in_phase_4c.insert(peer_pid);
+                                            report.stops_triggered_closed += 1;
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            report.open_holding_errors += 1;
+                                            failed_position_ids.insert(peer_pid);
+                                            Self::push_tick_error(
+                                                &mut report,
+                                                "carry_peer_close",
+                                                Some(peer_pid),
+                                                Some(peer_held.symbol.clone()),
+                                                &e.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if let Some(peer_ord) =
+                                ordered_for_carry.iter().find(|o| o.position_id == peer_pid)
+                            {
+                                if let Ok(peer_side) = OrderSide::parse(&peer_ord.side) {
+                                    let peer_asset_opt = assets_by_id
+                                        .get(&peer_ord.asset_id)
+                                        .cloned()
+                                        .or_else(|| {
+                                            self.db
+                                                .get_asset_by_id(peer_ord.asset_id)
+                                                .ok()
+                                                .flatten()
+                                        });
+                                    if let Some(ref peer_asset) = peer_asset_opt {
+                                        match self.chaser.abort_working_order_with_cooldown(
+                                            peer_ord,
+                                            peer_asset,
+                                            peer_side,
+                                            is_live_exchange,
+                                            risk.limits.maker_fee_bps.max(0.0),
+                                            EXIT_REASON_CARRY_PEER_STOPPED,
+                                            300,
+                                            &cfg,
+                                        ) {
+                                            Ok(ChaseStepOutcome::Cancelled { .. }) => {
+                                                closed_in_phase_4c.insert(peer_pid);
+                                            }
+                                            Ok(ChaseStepOutcome::FilledOpen {
+                                                position_id,
+                                                ..
+                                            }) => {
+                                                let promoted_opt = {
+                                                    let _guard = acquire_execution_lock();
+                                                    self.db.get_assets_held().ok().and_then(|v| {
+                                                        v.into_iter()
+                                                            .find(|h| h.position_id == position_id)
+                                                    })
+                                                };
+                                                if let Some(promoted_held) = promoted_opt {
+                                                    let close_mark = if peer_asset.mark_price > 0.0
+                                                    {
+                                                        peer_asset.mark_price
+                                                    } else {
+                                                        promoted_held.mark_price
+                                                    };
+                                                    match self
+                                                        .execute_exit_with_urgency_and_cooldown(
+                                                            &promoted_held,
+                                                            Some(peer_asset),
+                                                            peer_side,
+                                                            close_mark,
+                                                            EXIT_REASON_CARRY_PEER_STOPPED,
+                                                            CloseUrgency::ImmediateIoc,
+                                                            None,
+                                                            Some(300),
+                                                            &risk,
+                                                            &cfg,
+                                                        ) {
+                                                        Ok(Some(_)) => {
+                                                            self.unfilled_breaches
+                                                                .lock()
+                                                                .remove(&position_id);
+                                                            closed_in_phase_4c.insert(position_id);
+                                                            report.stops_triggered_closed += 1;
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(e) => {
+                                                            report.open_holding_errors += 1;
+                                                            failed_position_ids.insert(position_id);
+                                                            Self::push_tick_error(
+                                                                &mut report,
+                                                                "carry_peer_filled_open_close",
+                                                                Some(position_id),
+                                                                Some(promoted_held.symbol.clone()),
+                                                                &e.to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Ok(
+                                                ChaseStepOutcome::Resting { .. }
+                                                | ChaseStepOutcome::Chased { .. },
+                                            ) => {}
+                                            Err(e) => {
+                                                report.open_holding_errors += 1;
+                                                failed_position_ids.insert(peer_pid);
+                                                Self::push_tick_error(
+                                                    &mut report,
+                                                    "carry_peer_working_cancel",
+                                                    Some(peer_pid),
+                                                    Some(peer_ord.symbol.clone()),
+                                                    &e.to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -1151,6 +1521,11 @@ impl PriorityMonitor {
                     );
                 }
             }
+        }
+
+        if !closed_in_phase_4c.is_empty() {
+            tpsl_syncs.retain(|t| !closed_in_phase_4c.contains(&t.held.position_id));
+            partial_tp_items.retain(|p| !closed_in_phase_4c.contains(&p.held.position_id));
         }
 
         // Phase 4C2: Unlocked execution of 1R partial profit-taking trims (`v2.2`)
@@ -1184,6 +1559,7 @@ impl PriorityMonitor {
                     existing_tp_oid: t.held.take_profit_oid.as_deref(),
                     replace_sl: t.replace_sl,
                     replace_tp: false,
+                    skip_tp: t.skip_tp,
                 })
                 .collect();
             let ws_open_orders = self
@@ -1243,6 +1619,11 @@ impl PriorityMonitor {
         self.consecutive_adverse_basis_sl_ticks
             .lock()
             .retain(|pid, _| active_open_ids.contains(pid));
+        self.consecutive_adverse_basis_pair_sl_ticks
+            .lock()
+            .retain(|&(l_pid, s_pid), _| {
+                active_open_ids.contains(&l_pid) && active_open_ids.contains(&s_pid)
+            });
         self.partial_tp_taken_pids
             .lock()
             .retain(|pid| active_open_ids.contains(pid));
@@ -4112,6 +4493,541 @@ mod tests {
         assert!(
             !carry_eval.partial_tp_1r_triggered,
             "carry pair limits must disable 1R partial TP"
+        );
+    }
+
+    #[test]
+    fn test_s4_priority_monitor_pair_stop_oracle_guard_and_pruning() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.set_config_value("carry_pair_sl_pct", "0.030", None)
+            .unwrap();
+        db.set_config_value("carry_leg_emergency_sl_pct", "0.060", None)
+            .unwrap();
+        db.set_config_value("trigger_oracle_fallback_basis_bps", "50.0", None)
+            .unwrap();
+        db.set_config_value("passive_close_rest_sec", "0", None)
+            .unwrap();
+
+        let sol_id = db
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "SOL".to_string(),
+                asset_index: 3,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 98.0, // -2.0% (< 6% emergency SL)
+                mid_price: 98.0,
+                oracle_price: 100.0, // >50bps basis divergence; oracle PnL = 0%
+                funding_rate_hourly: -0.0001,
+                day_volume_usdc: 20_000_000.0,
+                open_interest_usdc: 20_000_000.0,
+                prev_day_price: 100.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+        let avax_id = db
+            .upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: "AVAX".to_string(),
+                asset_index: 4,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: 101.5, // -1.5% on short (< 6% emergency SL)
+                mid_price: 101.5,
+                oracle_price: 100.0, // >50bps basis divergence; oracle PnL = 0%
+                funding_rate_hourly: 0.0003,
+                day_volume_usdc: 20_000_000.0,
+                open_interest_usdc: 20_000_000.0,
+                prev_day_price: 100.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap();
+
+        let create_open_carry = |aid: i64, coid: &str, side: OrderSide, stop_px: f64| -> i64 {
+            let pid = db
+                .create_working_order(&aegis_db::WorkingOrderInput {
+                    asset_id: aid,
+                    client_order_id: coid.to_string(),
+                    side,
+                    limit_price: 100.0,
+                    requested_quantity: 10.0,
+                    reserved_margin_usdc: 1000.0,
+                    portfolio_weight: 0.1 * side.sign(),
+                    s1_weight_contrib: 0.0,
+                    s2_weight_contrib: 0.0,
+                    s3_weight_contrib: 0.1 * side.sign(),
+                    protective_stop_px: stop_px,
+                    take_profit_px: Some(0.0),
+                    exchange_order_id: Some(format!("hl-entry-{coid}")),
+                    reason: TRIGGER_CARRY_PAIR.to_string(),
+                })
+                .unwrap();
+            db.promote_working_to_open_with_options(
+                pid,
+                100.0,
+                10.0,
+                0.15,
+                stop_px,
+                Some(0.0),
+                Some(&format!("hl-entry-{coid}")),
+                "FILLED",
+                true,
+            )
+            .unwrap();
+            pid
+        };
+
+        // Combined pair PnL = -20 - 15 = -35 / 1000 = -3.5% <= -3.0%, but oracle PnL = 0%
+        let long_pid = create_open_carry(sol_id, "v2-cp-3x4-1000-l-1", OrderSide::Long, 94.0);
+        let short_pid = create_open_carry(avax_id, "v2-cp-3x4-1000-s-2", OrderSide::Short, 106.0);
+
+        let srv_orders_submitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let srv_orders = Arc::clone(&srv_orders_submitted);
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let action = req.json_body.get("action").cloned().unwrap_or(Value::Null);
+                srv_orders.lock().push(action.clone());
+                let n = action
+                    .get("orders")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(1);
+                let statuses: Vec<Value> = (0..n)
+                    .map(|i| json!({ "filled": { "totalSz": "10.0", "avgPx": "98.0", "oid": (88000 + i) as u64 } }))
+                    .collect();
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "order", "data": { "statuses": statuses } }
+                }));
+            }
+            match req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+            {
+                "allMids" => MockHttpResponse::ok_json(&json!({ "SOL": "98.0", "AVAX": "101.5" })),
+                "clearinghouseState" => MockHttpResponse::ok_json(&json!({
+                    "marginSummary": { "accountValue": "10000.0", "totalMarginUsed": "1000.0" },
+                    "withdrawable": "9000.0",
+                    "assetPositions": [
+                        { "position": { "coin": "SOL", "szi": "10.0", "entryPx": "100.0" } },
+                        { "position": { "coin": "AVAX", "szi": "-10.0", "entryPx": "100.0" } }
+                    ]
+                })),
+                "l2Book" => {
+                    let coin = req
+                        .json_body
+                        .get("coin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("SOL");
+                    let (bid, ask) = if coin == "SOL" {
+                        ("97.9", "98.1")
+                    } else {
+                        ("101.4", "101.6")
+                    };
+                    MockHttpResponse::ok_json(&json!({
+                        "levels": [[{ "px": bid, "sz": "100.0" }], [{ "px": ask, "sz": "100.0" }]]
+                    }))
+                }
+                "frontendOpenOrders" => MockHttpResponse::ok_json(&json!([
+                    { "coin": "SOL", "oid": 11101u64, "isTrigger": true, "orderType": "Stop Limit", "triggerPx": "94.0", "sz": "10.0" },
+                    { "coin": "AVAX", "oid": 11102u64, "isTrigger": true, "orderType": "Stop Limit", "triggerPx": "106.0", "sz": "10.0" }
+                ])),
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &srv.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value(
+            "wallet_address",
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+            None,
+        )
+        .unwrap();
+        db.set_config_value(
+            "private_key",
+            "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+            None,
+        )
+        .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let alerts = AlertEngine::new(db.clone());
+        let chaser = OrderChaser::new(db.clone(), http.clone(), alerts.clone());
+        let monitor = PriorityMonitor::new(db.clone(), http, chaser, alerts);
+
+        // Give both legs resting SL OIDs so Tick 1/2 only track pair oracle guard
+        db.update_position_tpsl_orders(
+            long_pid,
+            94.0,
+            OidUpdate::Set("hl-11101"),
+            0.0,
+            OidUpdate::Clear,
+        )
+        .unwrap();
+        db.update_position_tpsl_orders(
+            short_pid,
+            106.0,
+            OidUpdate::Set("hl-11102"),
+            0.0,
+            OidUpdate::Clear,
+        )
+        .unwrap();
+
+        // Tick 1 & Tick 2: oracle is safe while basis diverges -> 3-tick guard holds pair OPEN
+        let t1 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(t1.stops_triggered_closed, 0);
+        assert_eq!(
+            db.get_position_by_id(long_pid).unwrap().unwrap().status,
+            "OPEN"
+        );
+        assert_eq!(
+            db.get_position_by_id(short_pid).unwrap().unwrap().status,
+            "OPEN"
+        );
+
+        let t2 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(t2.stops_triggered_closed, 0);
+
+        // On Tick 3 clear SL OID on long_pid so Phase 4A would have queued tpsl_syncs if not pruned!
+        db.update_position_tpsl_orders(long_pid, 94.0, OidUpdate::Clear, 0.0, OidUpdate::Clear)
+            .unwrap();
+        srv_orders_submitted.lock().clear();
+
+        // Tick 3: 3rd consecutive adverse basis tick triggers CARRY_PAIR_STOP on BOTH legs (ImmediateIoc)
+        // AND prunes triggered PIDs from pos_updates & tpsl_syncs!
+        let t3 = monitor.run_1s_priority_tick().unwrap();
+        assert_eq!(t3.stops_triggered_closed, 2);
+        let l_closed = db.get_position_by_id(long_pid).unwrap().unwrap();
+        let s_closed = db.get_position_by_id(short_pid).unwrap().unwrap();
+        assert_eq!(l_closed.status, "CLOSED");
+        assert_eq!(s_closed.status, "CLOSED");
+        assert_eq!(
+            l_closed.exit_reason.as_deref(),
+            Some(EXIT_REASON_CARRY_PAIR_STOP)
+        );
+        assert_eq!(
+            s_closed.exit_reason.as_deref(),
+            Some(EXIT_REASON_CARRY_PAIR_STOP)
+        );
+        assert!(monitor
+            .consecutive_adverse_basis_pair_sl_ticks
+            .lock()
+            .is_empty());
+
+        // Verify NO trigger placement was submitted in Phase 4D for either closed leg (only IOC closes + trigger cancels)
+        let actions = srv_orders_submitted.lock();
+        let placed_trigger_orders: usize = actions
+            .iter()
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+            .flat_map(|a| {
+                a.get("orders")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|o| o.pointer("/t/trigger").is_some())
+            .count();
+        assert_eq!(
+            placed_trigger_orders, 0,
+            "triggered CARRY_PAIR_STOP legs must be pruned from Phase 4D tpsl_syncs"
+        );
+    }
+
+    #[test]
+    fn test_s4_priority_monitor_emergency_sl_closes_open_and_cancels_working_peer_with_filled_open_race(
+    ) {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.set_config_value("carry_pair_sl_pct", "0.0", None)
+            .unwrap();
+        db.set_config_value("carry_leg_emergency_sl_pct", "0.060", None)
+            .unwrap();
+        db.set_config_value("passive_close_rest_sec", "0", None)
+            .unwrap();
+
+        let mk_asset = |coin: &str, idx: u32, px: f64| -> i64 {
+            db.upsert_exchange_asset(&AssetUpsertInput {
+                raw_symbol_or_coin: coin.to_string(),
+                asset_index: idx,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 20.0,
+                mark_price: px,
+                mid_price: px,
+                oracle_price: px,
+                funding_rate_hourly: 0.0,
+                day_volume_usdc: 20_000_000.0,
+                open_interest_usdc: 20_000_000.0,
+                prev_day_price: 100.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: true,
+            })
+            .unwrap()
+        };
+
+        // Pair 1: SOL (OPEN breached -6.5%, live_szi == 0 on HL) <-> ETH (OPEN safe, missing SL OID so queued in tpsl_syncs)
+        let sol_id = mk_asset("SOL", 1, 93.5);
+        let eth_id = mk_asset("ETH", 2, 100.0);
+        // Pair 2: AVAX (OPEN breached -6.5%) <-> DOGE (WORKING resting oid 9090)
+        let avax_id = mk_asset("AVAX", 3, 93.5);
+        let doge_id = mk_asset("DOGE", 4, 100.0);
+        // Pair 3: LINK (OPEN breached -6.5%) <-> ARB (WORKING oid 9091 that fills on cancel -> FilledOpen race!)
+        let link_id = mk_asset("LINK", 5, 93.5);
+        let arb_id = mk_asset("ARB", 6, 100.0);
+
+        let mk_open =
+            |aid: i64, coid: &str, side: OrderSide, stop_px: f64, sl_oid: Option<&str>| {
+                let pid = db
+                    .create_working_order(&aegis_db::WorkingOrderInput {
+                        asset_id: aid,
+                        client_order_id: coid.to_string(),
+                        side,
+                        limit_price: 100.0,
+                        requested_quantity: 10.0,
+                        reserved_margin_usdc: 1000.0,
+                        portfolio_weight: 0.1 * side.sign(),
+                        s1_weight_contrib: 0.0,
+                        s2_weight_contrib: 0.0,
+                        s3_weight_contrib: 0.1 * side.sign(),
+                        protective_stop_px: stop_px,
+                        take_profit_px: Some(0.0),
+                        exchange_order_id: Some(format!("hl-e-{coid}")),
+                        reason: TRIGGER_CARRY_PAIR.to_string(),
+                    })
+                    .unwrap();
+                db.promote_working_to_open_with_options(
+                    pid,
+                    100.0,
+                    10.0,
+                    0.15,
+                    stop_px,
+                    Some(0.0),
+                    Some(&format!("hl-e-{coid}")),
+                    "FILLED",
+                    true,
+                )
+                .unwrap();
+                if let Some(oid) = sl_oid {
+                    db.update_position_tpsl_orders(
+                        pid,
+                        stop_px,
+                        OidUpdate::Set(oid),
+                        0.0,
+                        OidUpdate::Clear,
+                    )
+                    .unwrap();
+                }
+                pid
+            };
+        let mk_working = |aid: i64, coid: &str, side: OrderSide, eoid: &str| {
+            db.create_working_order(&aegis_db::WorkingOrderInput {
+                asset_id: aid,
+                client_order_id: coid.to_string(),
+                side,
+                limit_price: 100.0,
+                requested_quantity: 10.0,
+                reserved_margin_usdc: 1000.0,
+                portfolio_weight: 0.1 * side.sign(),
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.1 * side.sign(),
+                protective_stop_px: 106.0,
+                take_profit_px: Some(0.0),
+                exchange_order_id: Some(eoid.to_string()),
+                reason: TRIGGER_CARRY_PAIR.to_string(),
+            })
+            .unwrap()
+        };
+
+        let p1_l = mk_open(
+            sol_id,
+            "v2-cp-1x2-100-l-1",
+            OrderSide::Long,
+            94.0,
+            Some("hl-5001"),
+        );
+        let p1_s = mk_open(eth_id, "v2-cp-1x2-100-s-2", OrderSide::Short, 106.0, None);
+        let p2_l = mk_open(
+            avax_id,
+            "v2-cp-3x4-200-l-3",
+            OrderSide::Long,
+            94.0,
+            Some("hl-5003"),
+        );
+        let p2_s = mk_working(doge_id, "v2-cp-3x4-200-s-4", OrderSide::Short, "hl-9090");
+        let p3_l = mk_open(
+            link_id,
+            "v2-cp-5x6-300-l-5",
+            OrderSide::Long,
+            94.0,
+            Some("hl-5005"),
+        );
+        let p3_s = mk_working(arb_id, "v2-cp-5x6-300-s-6", OrderSide::Short, "hl-9091");
+
+        let arb_filled_race = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let arb_race_srv = Arc::clone(&arb_filled_race);
+        let cancelled_oids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cancelled_srv = Arc::clone(&cancelled_oids);
+        let trigger_orders_placed = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let trig_srv = Arc::clone(&trigger_orders_placed);
+
+        let srv = MockHttpServer::start(move |req| {
+            if req.path == "/exchange" {
+                let action = req.json_body.get("action").cloned().unwrap_or(Value::Null);
+                let typ = action.get("type").and_then(Value::as_str).unwrap_or("");
+                if typ == "cancel" {
+                    let mut statuses = Vec::new();
+                    if let Some(arr) = action.get("cancels").and_then(Value::as_array) {
+                        for c in arr {
+                            let oid = c.get("o").and_then(Value::as_u64).unwrap_or(0);
+                            cancelled_srv.lock().push(oid);
+                            if oid == 9091 {
+                                arb_race_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                                statuses.push(json!({ "error": "Order was never placed, already canceled, or filled." }));
+                            } else {
+                                statuses.push(json!("success"));
+                            }
+                        }
+                    }
+                    return MockHttpResponse::ok_json(&json!({
+                        "status": "ok",
+                        "response": { "type": "cancel", "data": { "statuses": statuses } }
+                    }));
+                }
+                let mut statuses = Vec::new();
+                if let Some(arr) = action.get("orders").and_then(Value::as_array) {
+                    for o in arr {
+                        if o.pointer("/t/trigger").is_some() {
+                            if let Some(a) = o.get("a").and_then(Value::as_u64) {
+                                trig_srv.lock().push(a as u32);
+                            }
+                            statuses.push(json!({ "waitingForTrigger": { "oid": 77001u64 } }));
+                        } else {
+                            statuses.push(json!({ "filled": { "totalSz": "10.0", "avgPx": "100.0", "oid": 77002u64 } }));
+                        }
+                    }
+                }
+                return MockHttpResponse::ok_json(&json!({
+                    "status": "ok",
+                    "response": { "type": "order", "data": { "statuses": statuses } }
+                }));
+            }
+
+            match req
+                .json_body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+            {
+                "allMids" => MockHttpResponse::ok_json(&json!({
+                    "SOL": "93.5", "ETH": "100.0", "AVAX": "93.5", "DOGE": "100.0", "LINK": "93.5", "ARB": "100.0"
+                })),
+                "clearinghouseState" => {
+                    // SOL (p1_l) is already flat (live_szi == 0) via HL native SL; AVAX & LINK & ETH are open;
+                    // ARB appears once arb_filled_race is triggered by cancel-vs-fill race!
+                    let mut positions = vec![
+                        json!({ "position": { "coin": "ETH", "szi": "-10.0", "entryPx": "100.0" } }),
+                        json!({ "position": { "coin": "AVAX", "szi": "10.0", "entryPx": "100.0" } }),
+                        json!({ "position": { "coin": "LINK", "szi": "10.0", "entryPx": "100.0" } }),
+                    ];
+                    if arb_race_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        positions.push(json!({ "position": { "coin": "ARB", "szi": "-10.0", "entryPx": "100.0" } }));
+                    }
+                    MockHttpResponse::ok_json(&json!({
+                        "marginSummary": { "accountValue": "10000.0", "totalMarginUsed": "1000.0" },
+                        "withdrawable": "9000.0",
+                        "assetPositions": positions
+                    }))
+                }
+                "frontendOpenOrders" => MockHttpResponse::ok_json(&json!([
+                    { "coin": "DOGE", "oid": 9090u64, "isTrigger": false, "limitPx": "100.0", "sz": "10.0" },
+                    { "coin": "ARB", "oid": 9091u64, "isTrigger": false, "limitPx": "100.0", "sz": "10.0" }
+                ])),
+                "userFillsByTime" => MockHttpResponse::ok_json(&json!([])),
+                "l2Book" => MockHttpResponse::ok_json(&json!({
+                    "levels": [[{ "px": "99.9", "sz": "100.0" }], [{ "px": "100.1", "sz": "100.0" }]]
+                })),
+                _ => MockHttpResponse::ok_json(&json!([])),
+            }
+        });
+
+        db.set_config_value("execution_mode", "TESTNET", None)
+            .unwrap();
+        db.set_config_value("hyperliquid_testnet_url", &srv.base_url(), None)
+            .unwrap();
+        db.set_config_value("hyperliquid_allowed_hosts", "127.0.0.1", None)
+            .unwrap();
+        db.set_config_value(
+            "wallet_address",
+            "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+            None,
+        )
+        .unwrap();
+        db.set_config_value(
+            "private_key",
+            "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+            None,
+        )
+        .unwrap();
+
+        let http = HyperliquidHttpClient::new(5);
+        let alerts = AlertEngine::new(db.clone());
+        let chaser = OrderChaser::new(db.clone(), http.clone(), alerts.clone());
+        let monitor = PriorityMonitor::new(db.clone(), http, chaser, alerts);
+
+        let rep = monitor.run_1s_priority_tick().unwrap();
+        // 3 primary emergency SLs (p1_l, p2_l, p3_l) + 1 OPEN peer (p1_s) + 1 FilledOpen-rescued peer (p3_s) = 5 closes (+ p2_s cancelled)!
+        assert_eq!(rep.stops_triggered_closed, 5);
+
+        let r1_l = db.get_position_by_id(p1_l).unwrap().unwrap();
+        let r1_s = db.get_position_by_id(p1_s).unwrap().unwrap();
+        let r2_l = db.get_position_by_id(p2_l).unwrap().unwrap();
+        let r2_s = db.get_position_by_id(p2_s).unwrap().unwrap();
+        let r3_l = db.get_position_by_id(p3_l).unwrap().unwrap();
+        let r3_s = db.get_position_by_id(p3_s).unwrap().unwrap();
+
+        assert_eq!(r1_l.status, "CLOSED");
+        assert_eq!(r1_l.exit_reason.as_deref(), Some("PROTECTIVE_STOP_LONG"));
+        assert_eq!(r1_s.status, "CLOSED");
+        assert_eq!(
+            r1_s.exit_reason.as_deref(),
+            Some(EXIT_REASON_CARRY_PEER_STOPPED)
+        );
+
+        assert_eq!(r2_l.status, "CLOSED");
+        assert_eq!(r2_s.status, "CANCELLED");
+        assert_eq!(
+            r2_s.exit_reason.as_deref(),
+            Some(EXIT_REASON_CARRY_PEER_STOPPED)
+        );
+        assert!(cancelled_oids.lock().contains(&9090));
+
+        assert_eq!(r3_l.status, "CLOSED");
+        assert_eq!(r3_s.status, "CLOSED");
+        assert_eq!(
+            r3_s.exit_reason.as_deref(),
+            Some(EXIT_REASON_CARRY_PEER_STOPPED)
+        );
+        assert!(cancelled_oids.lock().contains(&9091));
+
+        // ETH (asset_index 2, p1_s) had missing_sl in Phase 4A, so it MUST have been pruned before Phase 4D!
+        assert!(
+            !trigger_orders_placed.lock().contains(&2),
+            "Phase 4D tpsl_syncs must prune OPEN carry peer (ETH) closed in Phase 4C"
         );
     }
 }
