@@ -4,6 +4,7 @@ use crate::limits::{round_to_tick, RiskLimitsConfig};
 use aegis_core::indicators::compute_atr as core_compute_atr;
 use aegis_core::{round_dp, OhlcvBar, OrderSide};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Input bundle for single-source 1-second position lifecycle evaluation (`evaluate_1s_position_lifecycle`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -104,6 +105,15 @@ pub fn resolve_stop_distance(
         1.0
     };
     let step = tick_step(tick_size);
+    if limits.is_carry_pair_mode {
+        return resolve_fixed_fractional_distance(
+            ref_px,
+            limits.protective_stop_default_pct,
+            0.060,
+            limits.max_protective_stop_pct,
+            step * 2.0,
+        );
+    }
     if limits.allow_sub_1r_tp {
         return resolve_fixed_fractional_distance(
             ref_px,
@@ -134,6 +144,9 @@ pub fn resolve_take_profit_distance(
     tick_size: f64,
     limits: &RiskLimitsConfig,
 ) -> f64 {
+    if limits.is_carry_pair_mode {
+        return 0.0;
+    }
     let ref_px = if reference_price.is_finite() {
         reference_price.max(1e-8)
     } else {
@@ -196,7 +209,7 @@ pub fn compute_initial_take_profit(
     tick_size: f64,
     limits: &RiskLimitsConfig,
 ) -> f64 {
-    if !entry_price.is_finite() || entry_price <= 0.0 {
+    if limits.is_carry_pair_mode || !entry_price.is_finite() || entry_price <= 0.0 {
         return 0.0;
     }
     let dist = resolve_take_profit_distance(entry_price, atr_opt, tick_size, limits);
@@ -407,7 +420,9 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
     } else {
         init_stop
     };
-    let active_tp = if current_tp_px.is_finite() && current_tp_px > 0.0 {
+    let active_tp = if limits.is_carry_pair_mode {
+        0.0
+    } else if current_tp_px.is_finite() && current_tp_px > 0.0 {
         current_tp_px
     } else {
         init_tp
@@ -430,7 +445,11 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
         OrderSide::Short => active_stop > 0.0 && ref_mark >= active_stop,
     };
     if sl_hit {
-        let tp_dist_pct = round_dp(((active_tp - ref_mark).abs() / ref_mark) * 100.0, 2);
+        let tp_dist_pct = if active_tp > 0.0 {
+            round_dp(((active_tp - ref_mark).abs() / ref_mark) * 100.0, 2)
+        } else {
+            0.0
+        };
         let reason = match side {
             OrderSide::Long => "PROTECTIVE_STOP_LONG",
             OrderSide::Short => "PROTECTIVE_STOP_SHORT",
@@ -451,7 +470,8 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
         };
     }
 
-    let tp_hit = check_tp
+    let tp_hit = !limits.is_carry_pair_mode
+        && check_tp
         && active_tp > 0.0
         && match side {
             OrderSide::Long => ref_mark >= active_tp,
@@ -498,7 +518,10 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
         };
 
     // 3. Stagnation Time-Stop (`P1-Strat`): exit low-MFE drifting positions after `stagnation_time_stop_hours`
-    if limits.stagnation_time_stop_hours.is_finite() && limits.stagnation_time_stop_hours > 0.0 {
+    if !limits.is_carry_pair_mode
+        && limits.stagnation_time_stop_hours.is_finite()
+        && limits.stagnation_time_stop_hours > 0.0
+    {
         let min_held_ms = (limits.stagnation_time_stop_hours * 3_600_000.0).round() as i64;
         if input
             .held_duration_ms
@@ -581,10 +604,14 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
         pct_trail_cap = pct_trail_cap.min(0.45);
     }
 
-    let tier_params = match stepped_chandelier_params(excursion, r0, eff_be_dist, limits) {
-        Some((trail_mult, lock_mult)) => Some((trail_mult.min(pct_trail_cap), lock_mult)),
-        None if pct_trail_cap.is_finite() => Some((pct_trail_cap, 0.0)),
-        None => None,
+    let tier_params = if limits.is_carry_pair_mode {
+        None
+    } else {
+        match stepped_chandelier_params(excursion, r0, eff_be_dist, limits) {
+            Some((trail_mult, lock_mult)) => Some((trail_mult.min(pct_trail_cap), lock_mult)),
+            None if pct_trail_cap.is_finite() => Some((pct_trail_cap, 0.0)),
+            None => None,
+        }
     };
 
     // 4. Monotonic Chandelier / Breakeven Ratchet
@@ -636,17 +663,22 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
         (((ref_mark - ratcheted_stop) * side.sign()).max(0.0) / ref_mark) * 100.0,
         2,
     );
-    let tp_dist_pct = round_dp(
-        (((active_tp - ref_mark) * side.sign()).max(0.0) / ref_mark) * 100.0,
-        2,
-    );
+    let tp_dist_pct = if active_tp > 0.0 {
+        round_dp(
+            (((active_tp - ref_mark) * side.sign()).max(0.0) / ref_mark) * 100.0,
+            2,
+        )
+    } else {
+        0.0
+    };
 
     let partial_trigger_r = if limits.partial_tp_1r_trigger_r.is_finite() {
         limits.partial_tp_1r_trigger_r.clamp(0.5, 3.0)
     } else {
         1.0
     };
-    let partial_tp_1r_triggered = limits.partial_tp_1r_enabled
+    let partial_tp_1r_triggered = !limits.is_carry_pair_mode
+        && limits.partial_tp_1r_enabled
         && !partial_tp_1r_taken
         && r0.is_finite()
         && r0 > 0.0
@@ -666,6 +698,194 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
         cooldown_duration_ms: 0,
         partial_tp_1r_triggered,
     }
+}
+
+/// Canonical exit reason when a carry pair breaches `-carry_pair_sl_pct` combined net PnL.
+pub const EXIT_REASON_CARRY_PAIR_STOP: &str = "CARRY_PAIR_STOP";
+
+/// Canonical exit reason when a surviving carry leg is closed atomically after its linked peer stopped out.
+pub const EXIT_REASON_CARRY_PEER_STOPPED: &str = "CARRY_PEER_STOPPED";
+
+/// Snapshot of an active `OPEN` Sleeve 4 carry leg passed to [`evaluate_carry_pair_stops`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CarryPairLegSnapshot {
+    pub position_id: i64,
+    pub asset_id: i64,
+    pub side: OrderSide,
+    pub client_order_id: String,
+    pub entry_price: f64,
+    pub mark_price: f64,
+    pub quantity: f64,
+    pub funding_accrued_usdc: f64,
+    pub opened_at_ms: i64,
+}
+
+/// Trigger emitted by [`evaluate_carry_pair_stops`] when a matched carry pair breaches `-carry_pair_sl_pct`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CarryPairStopTrigger {
+    pub pair_group_id: Option<String>,
+    pub long_position_id: i64,
+    pub short_position_id: i64,
+    pub long_asset_id: i64,
+    pub short_asset_id: i64,
+    pub pair_pnl_usdc: f64,
+    pub pair_leg_notional_usdc: f64,
+    pub pair_pnl_pct: f64,
+}
+
+/// Extracts the canonical carry pair group tag (e.g. `"101x102-1796996254"`) from
+/// `"v2-cp-<group>-l-<nonce>"` or `"bt-cp-<group>-s-<pid>"`.
+pub fn extract_carry_pair_group_id(client_order_id: &str) -> Option<&str> {
+    let trimmed = client_order_id.trim();
+    let rest = trimmed
+        .strip_prefix("v2-cp-")
+        .or_else(|| trimmed.strip_prefix("bt-cp-"))?;
+    let (head, nonce) = rest.rsplit_once('-')?;
+    if nonce.is_empty() {
+        return None;
+    }
+    let (group, side_tok) = head.rsplit_once('-')?;
+    if matches!(side_tok, "l" | "s") && !group.is_empty() {
+        Some(group)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn has_valid_carry_leg_metrics(leg: &CarryPairLegSnapshot) -> bool {
+    leg.entry_price.is_finite()
+        && leg.entry_price > 0.0
+        && leg.mark_price.is_finite()
+        && leg.mark_price > 0.0
+        && leg.quantity.is_finite()
+        && leg.quantity.abs() > 0.0
+}
+
+fn evaluate_pair_stop_trigger(
+    pair_group_id: Option<String>,
+    long: &CarryPairLegSnapshot,
+    short: &CarryPairLegSnapshot,
+    carry_pair_sl_pct: f64,
+) -> Option<CarryPairStopTrigger> {
+    if !has_valid_carry_leg_metrics(long) || !has_valid_carry_leg_metrics(short) {
+        return None;
+    }
+    let q_l = long.quantity.abs();
+    let q_s = short.quantity.abs();
+    let upnl_l = (long.mark_price - long.entry_price) * q_l;
+    let upnl_s = (short.entry_price - short.mark_price) * q_s;
+    let f_l = if long.funding_accrued_usdc.is_finite() {
+        long.funding_accrued_usdc
+    } else {
+        0.0
+    };
+    let f_s = if short.funding_accrued_usdc.is_finite() {
+        short.funding_accrued_usdc
+    } else {
+        0.0
+    };
+    let pair_pnl_usdc = upnl_l + upnl_s + f_l + f_s;
+    let pair_leg_notional_usdc =
+        0.5 * ((long.entry_price * q_l).abs() + (short.entry_price * q_s).abs());
+    if !pair_leg_notional_usdc.is_finite() || pair_leg_notional_usdc <= 1e-6 {
+        return None;
+    }
+    let pair_pnl_pct = pair_pnl_usdc / pair_leg_notional_usdc;
+    if !pair_pnl_pct.is_finite() || pair_pnl_pct > -carry_pair_sl_pct {
+        return None;
+    }
+    Some(CarryPairStopTrigger {
+        pair_group_id,
+        long_position_id: long.position_id,
+        short_position_id: short.position_id,
+        long_asset_id: long.asset_id,
+        short_asset_id: short.asset_id,
+        pair_pnl_usdc,
+        pair_leg_notional_usdc,
+        pair_pnl_pct,
+    })
+}
+
+/// Pairs active `OPEN` carry legs (first by shared `cp-` group ID in `client_order_id`, then
+/// chronologically by `(opened_at_ms, position_id)` fallback for legs lacking `cp-`) and returns
+/// every pair whose combined `(uPnL_L + uPnL_S + F_L + F_S) / avg_leg_notional <= -carry_pair_sl_pct`.
+pub fn evaluate_carry_pair_stops(
+    legs: &[CarryPairLegSnapshot],
+    carry_pair_sl_pct: f64,
+) -> Vec<CarryPairStopTrigger> {
+    if !carry_pair_sl_pct.is_finite() || carry_pair_sl_pct <= 0.0 || legs.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut sorted_indices: Vec<usize> = (0..legs.len()).collect();
+    sorted_indices.sort_by_key(|&idx| (legs[idx].opened_at_ms, legs[idx].position_id));
+
+    let mut grouped: BTreeMap<&str, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    let mut untagged_longs: Vec<usize> = Vec::new();
+    let mut untagged_shorts: Vec<usize> = Vec::new();
+
+    for idx in sorted_indices {
+        let leg = &legs[idx];
+        match extract_carry_pair_group_id(&leg.client_order_id) {
+            Some(group) => {
+                let entry = grouped.entry(group).or_default();
+                match leg.side {
+                    OrderSide::Long => entry.0.push(idx),
+                    OrderSide::Short => entry.1.push(idx),
+                }
+            }
+            None => match leg.side {
+                OrderSide::Long => untagged_longs.push(idx),
+                OrderSide::Short => untagged_shorts.push(idx),
+            },
+        }
+    }
+
+    let mut triggers = Vec::new();
+    for (group, (g_longs, g_shorts)) in grouped {
+        for (&l_idx, &s_idx) in g_longs.iter().zip(g_shorts.iter()) {
+            if let Some(trigger) = evaluate_pair_stop_trigger(
+                Some(group.to_string()),
+                &legs[l_idx],
+                &legs[s_idx],
+                carry_pair_sl_pct,
+            ) {
+                triggers.push(trigger);
+            }
+        }
+    }
+    for (&l_idx, &s_idx) in untagged_longs.iter().zip(untagged_shorts.iter()) {
+        if let Some(trigger) =
+            evaluate_pair_stop_trigger(None, &legs[l_idx], &legs[s_idx], carry_pair_sl_pct)
+        {
+            triggers.push(trigger);
+        }
+    }
+    triggers.sort_by_key(|t| (t.long_position_id, t.short_position_id));
+    triggers
+}
+
+/// Resolves the linked surviving peer position ID (`OPEN` or `WORKING`) for a stopped/closed
+/// carry leg: matches exact `cp-` group ID when `closed_client_order_id` carries one, else
+/// falls back chronologically (`(opened_or_created_ms, position_id)`) across opposite-side
+/// carry legs lacking a `cp-` group ID.
+pub fn find_linked_carry_peer_position_id(
+    closed_pid: i64,
+    closed_side: OrderSide,
+    closed_client_order_id: &str,
+    candidates: &[(i64, OrderSide, &str, i64)],
+) -> Option<i64> {
+    let closed_group = extract_carry_pair_group_id(closed_client_order_id);
+    candidates
+        .iter()
+        .filter(|&&(pid, side, c_coid, _)| {
+            pid != closed_pid
+                && side != closed_side
+                && extract_carry_pair_group_id(c_coid) == closed_group
+        })
+        .min_by_key(|&&(pid, _, _, ts_ms)| (ts_ms, pid))
+        .map(|&(pid, _, _, _)| pid)
 }
 
 #[cfg(test)]
@@ -2116,24 +2336,37 @@ mod tests {
     #[test]
     fn test_for_carry_pair_basis_stop_distance_and_no_stagnation_exit() {
         let carry = RiskLimitsConfig::default().for_carry_pair();
-        // Basis stop capped at carry_sl_pct (1.8%) regardless of wide ATR, 2.0x ATR when tighter
-        let wide = resolve_stop_distance(100.0, Some(5.0), 0.01, &carry);
-        assert!((wide - 1.80).abs() < 1e-9, "got {wide}");
-        let no_atr = resolve_stop_distance(100.0, None, 0.01, &carry);
-        assert!((no_atr - 1.80).abs() < 1e-9, "got {no_atr}");
-        let mid_atr = resolve_stop_distance(100.0, Some(0.6), 0.01, &carry);
-        assert!((mid_atr - 1.20).abs() < 1e-9, "got {mid_atr}");
-        let tiny_atr = resolve_stop_distance(100.0, Some(0.1), 0.01, &carry);
-        assert!((tiny_atr - 0.80).abs() < 1e-9, "got {tiny_atr}");
+        assert!(carry.is_carry_pair_mode);
+
+        // Fixed-fractional 6.0% emergency SL regardless of wide, mid, tiny, or absent ATR
+        for atr_opt in [None, Some(5.0), Some(0.6), Some(0.1)] {
+            let sl_dist = resolve_stop_distance(100.0, atr_opt, 0.01, &carry);
+            assert!(
+                (sl_dist - 6.00).abs() < 1e-9,
+                "expected 6.0% fixed-fractional emergency stop for atr={atr_opt:?}, got {sl_dist}"
+            );
+            assert_eq!(
+                resolve_take_profit_distance(100.0, atr_opt, 0.01, &carry),
+                0.0
+            );
+            assert_eq!(
+                compute_initial_take_profit(OrderSide::Long, 100.0, atr_opt, 0.01, &carry),
+                0.0
+            );
+            assert_eq!(
+                compute_initial_take_profit(OrderSide::Short, 100.0, atr_opt, 0.01, &carry),
+                0.0
+            );
+        }
         assert!(
             (compute_initial_protective_stop(OrderSide::Long, 100.0, Some(5.0), 0.01, &carry)
-                - 98.20)
+                - 94.00)
                 .abs()
                 < 1e-9
         );
         assert!(
             (compute_initial_protective_stop(OrderSide::Short, 100.0, Some(5.0), 0.01, &carry)
-                - 101.80)
+                - 106.00)
                 .abs()
                 < 1e-9
         );
@@ -2145,21 +2378,103 @@ mod tests {
                 entry_price: 100.0,
                 mark_price: 100.05,
                 quantity: 1.0,
-                current_stop_px: 98.20,
+                current_stop_px: 94.00,
                 current_tp_px: 0.0,
                 highest_price_seen: 100.30,
                 lowest_price_seen: 99.70,
                 atr_opt: Some(5.0),
                 tick_size: 0.01,
-                check_tp: false,
+                check_tp: true,
                 held_duration_ms: Some(120 * 3_600_000),
-                entry_r0: Some(1.80),
+                entry_r0: Some(6.00),
             },
             &carry,
             false,
         );
         assert!(!flat_carry.triggered);
+        assert!(!flat_carry.stop_ratcheted);
         assert!(!flat_carry.partial_tp_1r_triggered);
+        assert_eq!(flat_carry.take_profit_px, 0.0);
+
+        // Favorable +5% move: no TP hit (even with check_tp=true and stale current_tp_px),
+        // no Chandelier / breakeven ratchet, no 1R partial TP
+        let bull_long = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 105.00,
+                quantity: 1.0,
+                current_stop_px: 94.00,
+                current_tp_px: 104.00,
+                highest_price_seen: 105.00,
+                lowest_price_seen: 99.50,
+                atr_opt: Some(2.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(4 * 3_600_000),
+                entry_r0: Some(6.00),
+            },
+            &carry,
+            false,
+        );
+        assert!(!bull_long.triggered);
+        assert!(bull_long.exit_reason.is_none());
+        assert!(!bull_long.stop_ratcheted);
+        assert!((bull_long.new_protective_stop_px - 94.00).abs() < 1e-9);
+        assert_eq!(bull_long.take_profit_px, 0.0);
+        assert_eq!(bull_long.tp_distance_pct, 0.0);
+        assert!(!bull_long.partial_tp_1r_triggered);
+
+        let bull_short = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Short,
+                entry_price: 100.0,
+                mark_price: 95.00,
+                quantity: 1.0,
+                current_stop_px: 106.00,
+                current_tp_px: 96.00,
+                highest_price_seen: 100.50,
+                lowest_price_seen: 95.00,
+                atr_opt: Some(2.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(4 * 3_600_000),
+                entry_r0: Some(6.00),
+            },
+            &carry,
+            false,
+        );
+        assert!(!bull_short.triggered);
+        assert!(!bull_short.stop_ratcheted);
+        assert!((bull_short.new_protective_stop_px - 106.00).abs() < 1e-9);
+        assert_eq!(bull_short.take_profit_px, 0.0);
+        assert_eq!(bull_short.tp_distance_pct, 0.0);
+
+        // Emergency 6.0% SL still triggers on catastrophe breach
+        let emergency_hit = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 93.90,
+                quantity: 1.0,
+                current_stop_px: 94.00,
+                current_tp_px: 0.0,
+                highest_price_seen: 100.20,
+                lowest_price_seen: 93.90,
+                atr_opt: Some(2.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(1_800_000),
+                entry_r0: Some(6.00),
+            },
+            &carry,
+            false,
+        );
+        assert!(emergency_hit.triggered);
+        assert_eq!(
+            emergency_hit.exit_reason.as_deref(),
+            Some("PROTECTIVE_STOP_LONG")
+        );
 
         // The same flat position under base limits IS stagnation-stopped after 12h
         let base_flat = evaluate_1s_position_lifecycle_with_partial(
@@ -2303,5 +2618,325 @@ mod tests {
             &nan_be,
         );
         assert!(!eval_nan_075.stop_ratcheted);
+    }
+
+    #[test]
+    fn test_extract_carry_pair_group_id_and_peer_resolution() {
+        assert_eq!(EXIT_REASON_CARRY_PAIR_STOP, "CARRY_PAIR_STOP");
+        assert_eq!(EXIT_REASON_CARRY_PEER_STOPPED, "CARRY_PEER_STOPPED");
+
+        // Valid v2-cp-* and bt-cp-* tags
+        assert_eq!(
+            extract_carry_pair_group_id("v2-cp-101x102-1796996254-l-54024"),
+            Some("101x102-1796996254")
+        );
+        assert_eq!(
+            extract_carry_pair_group_id("  bt-cp-101x102-1796996254-s-12  "),
+            Some("101x102-1796996254")
+        );
+        assert_eq!(extract_carry_pair_group_id("v2-cp-g1-l-1"), Some("g1"));
+
+        // Invalid / legacy tags
+        for bad in [
+            "",
+            "v2-101-12345",
+            "v2-cp-",
+            "v2-cp--l-123",
+            "v2-cp-101x102-x-123",
+            "v2-cp-101x102-l-",
+            "v2-cp-101x102-l",
+            "bt-101-12",
+        ] {
+            assert_eq!(extract_carry_pair_group_id(bad), None, "bad={bad}");
+        }
+
+        // Exact cp- group match beats an older opposite-side candidate from a different group
+        let candidates = [
+            (1, OrderSide::Long, "v2-cp-g1-l-1", 200),
+            (2, OrderSide::Short, "v2-cp-g1-s-2", 250),
+            (3, OrderSide::Short, "v2-cp-g2-s-3", 100),
+            (4, OrderSide::Short, "v2-legacy-4", 50),
+        ];
+        assert_eq!(
+            find_linked_carry_peer_position_id(1, OrderSide::Long, "v2-cp-g1-l-1", &candidates),
+            Some(2)
+        );
+        assert_eq!(
+            find_linked_carry_peer_position_id(2, OrderSide::Short, "v2-cp-g1-s-2", &candidates),
+            Some(1)
+        );
+
+        // Missing tagged peer never steals an unrelated tagged or untagged leg
+        assert_eq!(
+            find_linked_carry_peer_position_id(
+                9,
+                OrderSide::Long,
+                "v2-cp-g3-l-9",
+                &candidates[2..]
+            ),
+            None
+        );
+
+        // Legacy / untagged legs fall back chronologically by (ts_ms, position_id) across untagged candidates
+        let legacy_candidates = [
+            (10, OrderSide::Long, "v2-legacy-10", 300),
+            (11, OrderSide::Short, "v2-cp-g1-s-11", 50),
+            (12, OrderSide::Short, "v2-legacy-12", 200),
+            (13, OrderSide::Short, "v2-legacy-13", 200),
+            (14, OrderSide::Short, "v2-legacy-14", 400),
+        ];
+        assert_eq!(
+            find_linked_carry_peer_position_id(
+                10,
+                OrderSide::Long,
+                "v2-legacy-10",
+                &legacy_candidates
+            ),
+            Some(12)
+        );
+        // Same-side and self excluded
+        assert_eq!(
+            find_linked_carry_peer_position_id(
+                12,
+                OrderSide::Short,
+                "v2-legacy-12",
+                &legacy_candidates
+            ),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn test_evaluate_carry_pair_stops_linked_fallback_partial_and_funding_netting() {
+        let mk_leg = |pid: i64,
+                      aid: i64,
+                      side: OrderSide,
+                      coid: &str,
+                      entry: f64,
+                      mark: f64,
+                      qty: f64,
+                      funding: f64,
+                      opened_at_ms: i64| CarryPairLegSnapshot {
+            position_id: pid,
+            asset_id: aid,
+            side,
+            client_order_id: coid.to_string(),
+            entry_price: entry,
+            mark_price: mark,
+            quantity: qty,
+            funding_accrued_usdc: funding,
+            opened_at_ms,
+        };
+
+        // 1. Interleaved timestamps where cp- group linkage overrides chronological pairing:
+        //    g1: Long pid=1 (t=100, -$40 uPnL) + Short pid=4 (t=400, +$20 uPnL) -> combined -$20 / $1000 = -2.0% (SAFE)
+        //    g2: Short pid=2 (t=200, -$30 uPnL) + Long pid=3 (t=300, -$20 uPnL) -> combined -$50 / $1000 = -5.0% (BREACH)
+        //    (Chronological pairing would pair (1,2) = -7.0% and (3,4) = 0.0% instead!)
+        let linked_legs = vec![
+            mk_leg(
+                1,
+                101,
+                OrderSide::Long,
+                "v2-cp-g1-l-1",
+                100.0,
+                96.0,
+                10.0,
+                0.0,
+                100,
+            ),
+            mk_leg(
+                2,
+                102,
+                OrderSide::Short,
+                "v2-cp-g2-s-2",
+                100.0,
+                103.0,
+                10.0,
+                0.0,
+                200,
+            ),
+            mk_leg(
+                3,
+                103,
+                OrderSide::Long,
+                "v2-cp-g2-l-3",
+                100.0,
+                98.0,
+                10.0,
+                0.0,
+                300,
+            ),
+            mk_leg(
+                4,
+                104,
+                OrderSide::Short,
+                "v2-cp-g1-s-4",
+                100.0,
+                98.0,
+                10.0,
+                0.0,
+                400,
+            ),
+        ];
+        let linked_triggers = evaluate_carry_pair_stops(&linked_legs, 0.030);
+        assert_eq!(linked_triggers.len(), 1);
+        assert_eq!(linked_triggers[0].pair_group_id.as_deref(), Some("g2"));
+        assert_eq!(linked_triggers[0].long_position_id, 3);
+        assert_eq!(linked_triggers[0].short_position_id, 2);
+        assert_eq!(linked_triggers[0].long_asset_id, 103);
+        assert_eq!(linked_triggers[0].short_asset_id, 102);
+        assert!((linked_triggers[0].pair_leg_notional_usdc - 1_000.0).abs() < 1e-9);
+        assert!((linked_triggers[0].pair_pnl_usdc - (-50.0)).abs() < 1e-9);
+        // Combined uPnL = -20 + -30 = -50 over avg leg notional 1000 = -5.0%
+        assert!((linked_triggers[0].pair_pnl_pct - (-0.050)).abs() < 1e-9);
+
+        // 2. Chronological fallback for untagged legs + partial fill sizing + funding netting:
+        //    Pair A (untagged, older): Long pid=10 (qty=5 @ 100 -> $500, mark=96 -> -$20),
+        //                              Short pid=11 (qty=10 @ 100 -> $1000, mark=100.5 -> -$5).
+        //    Avg leg notional = 0.5 * (500 + 1000) = 750.
+        //    Basis PnL = -25 (-3.333%). With +$5.00 funding, PairPnL = -$20 / 750 = -2.667% (SAFE > -3.0%)!
+        //    With -$1.00 funding instead, PairPnL = -$26 / 750 = -3.467% (BREACH <= -3.0%)!
+        let funded_safe = vec![
+            mk_leg(
+                11,
+                202,
+                OrderSide::Short,
+                "legacy-s",
+                100.0,
+                100.5,
+                10.0,
+                3.0,
+                200,
+            ),
+            mk_leg(
+                10,
+                201,
+                OrderSide::Long,
+                "legacy-l",
+                100.0,
+                96.0,
+                5.0,
+                2.0,
+                100,
+            ),
+        ];
+        assert!(evaluate_carry_pair_stops(&funded_safe, 0.030).is_empty());
+
+        let funded_breach = vec![
+            mk_leg(
+                11,
+                202,
+                OrderSide::Short,
+                "legacy-s",
+                100.0,
+                100.5,
+                10.0,
+                -0.5,
+                200,
+            ),
+            mk_leg(
+                10,
+                201,
+                OrderSide::Long,
+                "legacy-l",
+                100.0,
+                96.0,
+                5.0,
+                -0.5,
+                100,
+            ),
+        ];
+        let breach_triggers = evaluate_carry_pair_stops(&funded_breach, 0.030);
+        assert_eq!(breach_triggers.len(), 1);
+        assert_eq!(breach_triggers[0].pair_group_id, None);
+        assert_eq!(breach_triggers[0].long_position_id, 10);
+        assert_eq!(breach_triggers[0].short_position_id, 11);
+        assert!((breach_triggers[0].pair_leg_notional_usdc - 750.0).abs() < 1e-9);
+        assert!((breach_triggers[0].pair_pnl_usdc - (-26.0)).abs() < 1e-9);
+        assert!((breach_triggers[0].pair_pnl_pct - (-26.0 / 750.0)).abs() < 1e-9);
+
+        // 3. Exact boundary trigger (`pair_pnl_pct == -0.030`) & disabled/degenerate guards:
+        //    Long entry=100, mark=97 -> -$30; Short entry=100, mark=100 -> $0; avg notional=$1000 -> -3.0%
+        let exact_boundary = vec![
+            mk_leg(
+                20,
+                301,
+                OrderSide::Long,
+                "bt-cp-301x302-1-l-20",
+                100.0,
+                97.0,
+                10.0,
+                0.0,
+                100,
+            ),
+            mk_leg(
+                21,
+                302,
+                OrderSide::Short,
+                "bt-cp-301x302-1-s-21",
+                100.0,
+                100.0,
+                10.0,
+                0.0,
+                100,
+            ),
+        ];
+        assert_eq!(evaluate_carry_pair_stops(&exact_boundary, 0.030).len(), 1);
+        assert!(evaluate_carry_pair_stops(&exact_boundary, 0.0).is_empty());
+        assert!(evaluate_carry_pair_stops(&exact_boundary, f64::NAN).is_empty());
+
+        // Distinct tagged orphans must NOT cross-pair
+        let distinct_orphans = vec![
+            mk_leg(
+                30,
+                401,
+                OrderSide::Long,
+                "v2-cp-gA-l-30",
+                100.0,
+                90.0,
+                10.0,
+                0.0,
+                100,
+            ),
+            mk_leg(
+                31,
+                402,
+                OrderSide::Short,
+                "v2-cp-gB-s-31",
+                100.0,
+                110.0,
+                10.0,
+                0.0,
+                200,
+            ),
+        ];
+        assert!(evaluate_carry_pair_stops(&distinct_orphans, 0.030).is_empty());
+
+        // Non-positive / non-finite leg metrics skip cleanly
+        let bad_price = vec![
+            mk_leg(
+                40,
+                501,
+                OrderSide::Long,
+                "v2-cp-gC-l-40",
+                100.0,
+                0.0,
+                10.0,
+                0.0,
+                100,
+            ),
+            mk_leg(
+                41,
+                502,
+                OrderSide::Short,
+                "v2-cp-gC-s-41",
+                100.0,
+                110.0,
+                10.0,
+                0.0,
+                100,
+            ),
+        ];
+        assert!(evaluate_carry_pair_stops(&bad_price, 0.030).is_empty());
     }
 }

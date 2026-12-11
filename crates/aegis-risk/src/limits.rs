@@ -74,6 +74,12 @@ pub struct RiskLimitsConfig {
     pub allow_sub_1r_tp: bool,
     #[serde(default = "default_carry_sl_pct")]
     pub carry_sl_pct: f64,
+    #[serde(default = "default_carry_pair_sl_pct")]
+    pub carry_pair_sl_pct: f64,
+    #[serde(default = "default_carry_leg_emergency_sl_pct")]
+    pub carry_leg_emergency_sl_pct: f64,
+    #[serde(default)]
+    pub is_carry_pair_mode: bool,
     #[serde(default = "default_carry_max_hold_hours")]
     pub carry_max_hold_hours: f64,
     #[serde(default = "default_max_portfolio_sigma_pct")]
@@ -148,6 +154,14 @@ fn default_carry_sl_pct() -> f64 {
     0.018
 }
 
+fn default_carry_pair_sl_pct() -> f64 {
+    0.030
+}
+
+fn default_carry_leg_emergency_sl_pct() -> f64 {
+    0.060
+}
+
 fn default_carry_max_hold_hours() -> f64 {
     120.0
 }
@@ -220,6 +234,9 @@ impl Default for RiskLimitsConfig {
             chop_exit_cooldown_sec: 1800,
             allow_sub_1r_tp: false,
             carry_sl_pct: 0.018,
+            carry_pair_sl_pct: 0.030,
+            carry_leg_emergency_sl_pct: 0.060,
+            is_carry_pair_mode: false,
             carry_max_hold_hours: 120.0,
             max_portfolio_sigma_pct: 0.55,
             partial_tp_1r_enabled: true,
@@ -327,6 +344,11 @@ impl RiskLimitsConfig {
             chop_exit_cooldown_sec: cfg.get_i64("chop_exit_cooldown_sec", 1800).clamp(0, 86_400),
             allow_sub_1r_tp: false,
             carry_sl_pct: cfg.get_f64("carry_sl_pct", 0.018).clamp(0.005, 0.10),
+            carry_pair_sl_pct: cfg.get_f64("carry_pair_sl_pct", 0.030).clamp(0.0, 0.15),
+            carry_leg_emergency_sl_pct: cfg
+                .get_f64("carry_leg_emergency_sl_pct", 0.060)
+                .clamp(0.02, 0.25),
+            is_carry_pair_mode: false,
             carry_max_hold_hours: cfg.get_f64("carry_max_hold_hours", 120.0).clamp(1.0, 720.0),
             max_portfolio_sigma_pct: cfg
                 .get_f64("max_portfolio_sigma_pct", 0.55)
@@ -378,20 +400,25 @@ impl RiskLimitsConfig {
     }
 
     /// Returns a cloned [`RiskLimitsConfig`] scoped to Sleeve 4 delta-neutral `CARRY_PAIR` legs:
-    /// tight basis stop (`carry_sl_pct`), `protective_stop_atr_mult = 2.0`, stagnation time-stop disabled,
-    /// 1R partial TP disabled, and profit-lock tiers 2/3 disabled so carry runs to spread exit or basis stop.
+    /// fixed-fractional exchange-native emergency stop (`carry_leg_emergency_sl_pct`),
+    /// single-leg TP/stagnation/1R-partial-TP/breakeven/profit-lock ratchets disabled so pair
+    /// exits are governed by `carry_pair_sl_pct` and signal spread exits.
     pub fn for_carry_pair(&self) -> Self {
-        let sl_pct = if self.carry_sl_pct.is_finite() {
-            self.carry_sl_pct.clamp(0.005, 0.10)
+        let emergency_sl_pct = if self.carry_leg_emergency_sl_pct.is_finite() {
+            self.carry_leg_emergency_sl_pct.clamp(0.02, 0.25)
         } else {
-            0.018
+            0.060
         };
         Self {
-            protective_stop_default_pct: sl_pct,
-            max_protective_stop_pct: sl_pct,
-            protective_stop_atr_mult: 2.0,
+            is_carry_pair_mode: true,
+            protective_stop_default_pct: emergency_sl_pct,
+            max_protective_stop_pct: emergency_sl_pct,
+            take_profit_default_pct: 0.0,
+            max_take_profit_pct: 0.0,
             stagnation_time_stop_hours: 0.0,
             partial_tp_1r_enabled: false,
+            breakeven_trigger_max_pct: 0.0,
+            breakeven_min_lock_pct: 0.0,
             profit_lock_tier2_trigger_pct: 0.0,
             profit_lock_tier2_floor_pct: 0.0,
             profit_lock_tier3_trigger_pct: 0.0,
@@ -997,6 +1024,9 @@ mod tests {
         assert!((defaults.take_profit_atr_mult - 3.8).abs() < 1e-12);
         assert!((defaults.breakeven_trigger_r - 0.80).abs() < 1e-12);
         assert!((defaults.carry_sl_pct - 0.018).abs() < 1e-12);
+        assert!((defaults.carry_pair_sl_pct - 0.030).abs() < 1e-12);
+        assert!((defaults.carry_leg_emergency_sl_pct - 0.060).abs() < 1e-12);
+        assert!(!defaults.is_carry_pair_mode);
         assert!((defaults.carry_max_hold_hours - 120.0).abs() < 1e-12);
         assert!((defaults.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
         assert!(defaults.partial_tp_1r_enabled);
@@ -1010,6 +1040,9 @@ mod tests {
         assert!((from_empty.take_profit_atr_mult - 3.8).abs() < 1e-12);
         assert!((from_empty.breakeven_trigger_r - 0.80).abs() < 1e-12);
         assert!((from_empty.carry_sl_pct - 0.018).abs() < 1e-12);
+        assert!((from_empty.carry_pair_sl_pct - 0.030).abs() < 1e-12);
+        assert!((from_empty.carry_leg_emergency_sl_pct - 0.060).abs() < 1e-12);
+        assert!(!from_empty.is_carry_pair_mode);
         assert!((from_empty.carry_max_hold_hours - 120.0).abs() < 1e-12);
         assert!((from_empty.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
         assert!(from_empty.partial_tp_1r_enabled);
@@ -1028,6 +1061,8 @@ mod tests {
         // In-range overrides
         let mut in_range = ConfigMap::new();
         in_range.insert("carry_sl_pct", "0.025");
+        in_range.insert("carry_pair_sl_pct", "0.035");
+        in_range.insert("carry_leg_emergency_sl_pct", "0.080");
         in_range.insert("carry_max_hold_hours", "48");
         in_range.insert("max_portfolio_sigma_pct", "0.15");
         in_range.insert("partial_tp_1r_enabled", "false");
@@ -1038,6 +1073,9 @@ mod tests {
         in_range.insert("min_maintenance_margin_buffer_mult", "4.0");
         let parsed = RiskLimitsConfig::from_config_map(&in_range);
         assert!((parsed.carry_sl_pct - 0.025).abs() < 1e-12);
+        assert!((parsed.carry_pair_sl_pct - 0.035).abs() < 1e-12);
+        assert!((parsed.carry_leg_emergency_sl_pct - 0.080).abs() < 1e-12);
+        assert!(!parsed.is_carry_pair_mode);
         assert!((parsed.carry_max_hold_hours - 48.0).abs() < 1e-12);
         assert!((parsed.max_portfolio_sigma_pct - 0.15).abs() < 1e-12);
         assert!(!parsed.partial_tp_1r_enabled);
@@ -1050,6 +1088,8 @@ mod tests {
         // Upper-bound clamping
         let mut too_high = ConfigMap::new();
         too_high.insert("carry_sl_pct", "0.50");
+        too_high.insert("carry_pair_sl_pct", "0.50");
+        too_high.insert("carry_leg_emergency_sl_pct", "0.50");
         too_high.insert("carry_max_hold_hours", "10000");
         too_high.insert("max_portfolio_sigma_pct", "2.99");
         too_high.insert("partial_tp_1r_trigger_r", "9.0");
@@ -1059,6 +1099,8 @@ mod tests {
         too_high.insert("min_maintenance_margin_buffer_mult", "50");
         let high = RiskLimitsConfig::from_config_map(&too_high);
         assert!((high.carry_sl_pct - 0.10).abs() < 1e-12);
+        assert!((high.carry_pair_sl_pct - 0.15).abs() < 1e-12);
+        assert!((high.carry_leg_emergency_sl_pct - 0.25).abs() < 1e-12);
         assert!((high.carry_max_hold_hours - 720.0).abs() < 1e-12);
         assert!((high.max_portfolio_sigma_pct - 2.00).abs() < 1e-12);
         assert!((high.partial_tp_1r_trigger_r - 3.0).abs() < 1e-12);
@@ -1070,6 +1112,8 @@ mod tests {
         // Lower-bound clamping and garbage fallback
         let mut too_low = ConfigMap::new();
         too_low.insert("carry_sl_pct", "0.0001");
+        too_low.insert("carry_pair_sl_pct", "-0.01");
+        too_low.insert("carry_leg_emergency_sl_pct", "0.001");
         too_low.insert("carry_max_hold_hours", "0.0");
         too_low.insert("max_portfolio_sigma_pct", "0.0");
         too_low.insert("partial_tp_1r_enabled", "not-a-bool");
@@ -1080,6 +1124,8 @@ mod tests {
         too_low.insert("min_maintenance_margin_buffer_mult", "1.0");
         let low = RiskLimitsConfig::from_config_map(&too_low);
         assert!((low.carry_sl_pct - 0.005).abs() < 1e-12);
+        assert_eq!(low.carry_pair_sl_pct, 0.0);
+        assert!((low.carry_leg_emergency_sl_pct - 0.02).abs() < 1e-12);
         assert!((low.carry_max_hold_hours - 1.0).abs() < 1e-12);
         assert!((low.max_portfolio_sigma_pct - 0.05).abs() < 1e-12);
         assert!(low.partial_tp_1r_enabled);
@@ -1102,6 +1148,9 @@ mod tests {
             "max_portfolio_heat_pct",
             "chop_exit_cooldown_sec",
             "carry_sl_pct",
+            "carry_pair_sl_pct",
+            "carry_leg_emergency_sl_pct",
+            "is_carry_pair_mode",
             "carry_max_hold_hours",
             "max_portfolio_sigma_pct",
             "partial_tp_1r_enabled",
@@ -1119,6 +1168,9 @@ mod tests {
         assert!((parsed.max_portfolio_heat_pct - 0.08).abs() < 1e-12);
         assert_eq!(parsed.chop_exit_cooldown_sec, 1800);
         assert!((parsed.carry_sl_pct - 0.018).abs() < 1e-12);
+        assert!((parsed.carry_pair_sl_pct - 0.030).abs() < 1e-12);
+        assert!((parsed.carry_leg_emergency_sl_pct - 0.060).abs() < 1e-12);
+        assert!(!parsed.is_carry_pair_mode);
         assert!((parsed.carry_max_hold_hours - 120.0).abs() < 1e-12);
         assert!((parsed.max_portfolio_sigma_pct - 0.55).abs() < 1e-12);
         assert!(parsed.partial_tp_1r_enabled);
@@ -1136,63 +1188,88 @@ mod tests {
         let mut prod = ConfigMap::new();
         prod.insert("max_protective_stop_pct", "0.055");
         prod.insert("max_take_profit_pct", "0.085");
+        prod.insert("breakeven_trigger_max_pct", "0.018");
+        prod.insert("breakeven_min_lock_pct", "0.0035");
         prod.insert("profit_lock_tier2_trigger_pct", "0.025");
         prod.insert("profit_lock_tier2_floor_pct", "0.010");
         prod.insert("profit_lock_tier3_trigger_pct", "0.036");
         prod.insert("profit_lock_tier3_floor_pct", "0.020");
         prod.insert("stagnation_time_stop_hours", "12.0");
         prod.insert("carry_sl_pct", "0.022");
+        prod.insert("carry_pair_sl_pct", "0.035");
+        prod.insert("carry_leg_emergency_sl_pct", "0.080");
         let base = RiskLimitsConfig::from_config_map(&prod);
+        assert!(!base.is_carry_pair_mode);
         assert!(base.partial_tp_1r_enabled);
         assert!((base.profit_lock_tier2_trigger_pct - 0.025).abs() < 1e-12);
 
         let carry = base.for_carry_pair();
-        assert!((carry.protective_stop_default_pct - 0.022).abs() < 1e-12);
-        assert!((carry.max_protective_stop_pct - 0.022).abs() < 1e-12);
-        assert!((carry.protective_stop_atr_mult - 2.0).abs() < 1e-12);
+        assert!(carry.is_carry_pair_mode);
+        assert!((carry.protective_stop_default_pct - 0.080).abs() < 1e-12);
+        assert!((carry.max_protective_stop_pct - 0.080).abs() < 1e-12);
+        assert_eq!(carry.take_profit_default_pct, 0.0);
+        assert_eq!(carry.max_take_profit_pct, 0.0);
         assert_eq!(carry.stagnation_time_stop_hours, 0.0);
         assert!(!carry.partial_tp_1r_enabled);
+        assert_eq!(carry.breakeven_trigger_max_pct, 0.0);
+        assert_eq!(carry.breakeven_min_lock_pct, 0.0);
         assert_eq!(carry.profit_lock_tier2_trigger_pct, 0.0);
         assert_eq!(carry.profit_lock_tier2_floor_pct, 0.0);
         assert_eq!(carry.profit_lock_tier3_trigger_pct, 0.0);
         assert_eq!(carry.profit_lock_tier3_floor_pct, 0.0);
 
-        // Everything else is inherited unchanged (incl. v2.2.1 defaults)
+        // Everything else is inherited unchanged (incl. v2.2.1 defaults and carry_pair_sl_pct)
         assert!(!carry.allow_sub_1r_tp);
         assert!((carry.take_profit_atr_mult - 3.8).abs() < 1e-12);
         assert!((carry.breakeven_trigger_r - 0.80).abs() < 1e-12);
-        assert!((carry.max_take_profit_pct - 0.085).abs() < 1e-12);
-        assert!((carry.take_profit_default_pct - base.take_profit_default_pct).abs() < 1e-12);
         assert!((carry.carry_sl_pct - 0.022).abs() < 1e-12);
+        assert!((carry.carry_pair_sl_pct - 0.035).abs() < 1e-12);
+        assert!((carry.carry_leg_emergency_sl_pct - 0.080).abs() < 1e-12);
         assert!((carry.carry_max_hold_hours - base.carry_max_hold_hours).abs() < 1e-12);
         assert!((carry.max_portfolio_sigma_pct - base.max_portfolio_sigma_pct).abs() < 1e-12);
         assert_eq!(carry.stop_out_cooldown_sec, base.stop_out_cooldown_sec);
         assert_eq!(carry.risk_tier, base.risk_tier);
 
         // Base limits are not mutated by scoping
+        assert!(!base.is_carry_pair_mode);
         assert!(base.partial_tp_1r_enabled);
         assert!((base.protective_stop_atr_mult - 2.2).abs() < 1e-12);
         assert!((base.stagnation_time_stop_hours - 12.0).abs() < 1e-12);
+        assert!((base.take_profit_default_pct - 0.070).abs() < 1e-12);
+        assert!((base.max_take_profit_pct - 0.085).abs() < 1e-12);
 
-        // Default carry_sl_pct (1.8%) and non-finite / out-of-range fallbacks
+        // Default carry_leg_emergency_sl_pct (6.0%) and non-finite / out-of-range clamps [0.02, 0.25]
         let default_carry = RiskLimitsConfig::default().for_carry_pair();
-        assert!((default_carry.protective_stop_default_pct - 0.018).abs() < 1e-12);
-        assert!((default_carry.max_protective_stop_pct - 0.018).abs() < 1e-12);
+        assert!(default_carry.is_carry_pair_mode);
+        assert!((default_carry.protective_stop_default_pct - 0.060).abs() < 1e-12);
+        assert!((default_carry.max_protective_stop_pct - 0.060).abs() < 1e-12);
+        assert!((default_carry.carry_pair_sl_pct - 0.030).abs() < 1e-12);
+        assert_eq!(default_carry.take_profit_default_pct, 0.0);
+        assert_eq!(default_carry.max_take_profit_pct, 0.0);
 
         let nan_carry = RiskLimitsConfig {
-            carry_sl_pct: f64::NAN,
+            carry_leg_emergency_sl_pct: f64::NAN,
             ..RiskLimitsConfig::default()
         }
         .for_carry_pair();
-        assert!((nan_carry.protective_stop_default_pct - 0.018).abs() < 1e-12);
-        assert!((nan_carry.max_protective_stop_pct - 0.018).abs() < 1e-12);
+        assert!((nan_carry.protective_stop_default_pct - 0.060).abs() < 1e-12);
+        assert!((nan_carry.max_protective_stop_pct - 0.060).abs() < 1e-12);
+
+        let tight_carry = RiskLimitsConfig {
+            carry_leg_emergency_sl_pct: 0.005,
+            ..RiskLimitsConfig::default()
+        }
+        .for_carry_pair();
+        assert!((tight_carry.protective_stop_default_pct - 0.02).abs() < 1e-12);
+        assert!((tight_carry.max_protective_stop_pct - 0.02).abs() < 1e-12);
 
         let wide_carry = RiskLimitsConfig {
-            carry_sl_pct: 0.50,
+            carry_leg_emergency_sl_pct: 0.50,
             ..RiskLimitsConfig::default()
         }
         .for_carry_pair();
-        assert!((wide_carry.protective_stop_default_pct - 0.10).abs() < 1e-12);
+        assert!((wide_carry.protective_stop_default_pct - 0.25).abs() < 1e-12);
+        assert!((wide_carry.max_protective_stop_pct - 0.25).abs() < 1e-12);
     }
 
     #[test]
