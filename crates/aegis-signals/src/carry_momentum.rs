@@ -16,7 +16,40 @@ use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Sleeve 1 scoring parameters (`s1_residual_momentum_enabled`, `s1_momentum_weight`, `s1_carry_weight`).
+/// Sleeve 1 momentum lookback horizon profile (`s1_momentum_horizon_mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum S1HorizonMode {
+    /// Legacy v2.2 short horizons: `1d / 3d / 7d` (`6 / 18 / 42` 4h-eq bars, weights `0.45 / 0.35 / 0.20`).
+    #[default]
+    Fast,
+    /// Medium trend horizons: `7d / 14d / 21d` (`42 / 84 / 126` 4h-eq bars, weights `0.40 / 0.35 / 0.25`)
+    /// with horizon-scaled volatility normalization (`vol * sqrt(horizon_hours / 8760)`).
+    Medium,
+    /// Blended horizons: `3d / 7d / 21d` (`18 / 42 / 126` 4h-eq bars, weights `0.25 / 0.40 / 0.35`)
+    /// with horizon-scaled volatility normalization.
+    Blend,
+}
+
+impl S1HorizonMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "medium" | "med" => Self::Medium,
+            "blend" | "balanced" => Self::Blend,
+            _ => Self::Fast,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Medium => "medium",
+            Self::Blend => "blend",
+        }
+    }
+}
+
+/// Sleeve 1 scoring parameters (`s1_residual_momentum_enabled`, `s1_momentum_weight`, `s1_carry_weight`, `s1_momentum_horizon_mode`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct S1ScoringConfig {
     /// Score momentum on BTC-residual returns `r_asset - beta.clamp(0, 3) * r_btc` when BTC bars exist.
@@ -25,6 +58,9 @@ pub struct S1ScoringConfig {
     pub momentum_weight: f64,
     /// Composite weight on the orthogonal funding carry score.
     pub carry_weight: f64,
+    /// Lookback horizon profile (`Fast` legacy 1d/3d/7d, `Medium` 7d/14d/21d, or `Blend` 3d/7d/21d).
+    #[serde(default)]
+    pub horizon_mode: S1HorizonMode,
 }
 
 impl Default for S1ScoringConfig {
@@ -33,6 +69,7 @@ impl Default for S1ScoringConfig {
             residual_momentum_enabled: true,
             momentum_weight: 0.55,
             carry_weight: 0.45,
+            horizon_mode: S1HorizonMode::Fast,
         }
     }
 }
@@ -120,6 +157,7 @@ pub fn compute_s1_momentum_score(
         ShortBottomGuardMode::default(),
         false,
         None,
+        S1HorizonMode::Fast,
     )
     .0
 }
@@ -143,6 +181,7 @@ pub fn compute_s1_residual_momentum_score(
         ShortBottomGuardMode::default(),
         false,
         Some((btc_close_by_ts, market_beta)),
+        S1HorizonMode::Fast,
     )
     .0
 }
@@ -193,6 +232,7 @@ fn compute_s1_momentum_score_with_rsi(
     short_guard_mode: ShortBottomGuardMode,
     is_bear_contraction: bool,
     residual: Option<(&HashMap<i64, f64>, f64)>,
+    horizon_mode: S1HorizonMode,
 ) -> (f64, f64) {
     let vol_norm = annualized_vol.max(0.20);
     let residual = residual.filter(|(map, _)| !map.is_empty() && !is_btc_asset(asset));
@@ -204,35 +244,71 @@ fn compute_s1_momentum_score_with_rsi(
             bars[n - 1].close.max(1e-12)
         };
         let mult = norm_mult_opt.unwrap_or_else(|| (4.0 / infer_bar_hours(bars)).clamp(0.25, 16.0));
-        let fast_lookback = (6.0 * mult).round().max(1.0) as usize;
-        let mid_lookback = (18.0 * mult).round().max(1.0) as usize;
-        let slow_lookback = (42.0 * mult).round().max(1.0) as usize;
-        let fast_idx = n.saturating_sub(fast_lookback);
-        let mid_idx = n.saturating_sub(mid_lookback);
-        let slow_idx = n.saturating_sub(slow_lookback);
-
         let last_ts = bars[n - 1].timestamp_ms;
-        let r_fast = residualize_return(
-            (last_px / bars[fast_idx].close.max(1e-12)).ln(),
-            last_ts,
-            bars[fast_idx].timestamp_ms,
-            residual,
-        );
-        let r_mid = residualize_return(
-            (last_px / bars[mid_idx].close.max(1e-12)).ln(),
-            last_ts,
-            bars[mid_idx].timestamp_ms,
-            residual,
-        );
-        let r_slow = residualize_return(
-            (last_px / bars[slow_idx].close.max(1e-12)).ln(),
-            last_ts,
-            bars[slow_idx].timestamp_ms,
-            residual,
-        );
 
-        let composite_ret = 0.45 * r_fast + 0.35 * r_mid + 0.20 * r_slow;
-        let score = (composite_ret / (vol_norm * 0.18)).tanh().clamp(-1.0, 1.0);
+        let score = match horizon_mode {
+            S1HorizonMode::Fast => {
+                let fast_lookback = (6.0 * mult).round().max(1.0) as usize;
+                let mid_lookback = (18.0 * mult).round().max(1.0) as usize;
+                let slow_lookback = (42.0 * mult).round().max(1.0) as usize;
+                let fast_idx = n.saturating_sub(fast_lookback);
+                let mid_idx = n.saturating_sub(mid_lookback);
+                let slow_idx = n.saturating_sub(slow_lookback);
+
+                let r_fast = residualize_return(
+                    (last_px / bars[fast_idx].close.max(1e-12)).ln(),
+                    last_ts,
+                    bars[fast_idx].timestamp_ms,
+                    residual,
+                );
+                let r_mid = residualize_return(
+                    (last_px / bars[mid_idx].close.max(1e-12)).ln(),
+                    last_ts,
+                    bars[mid_idx].timestamp_ms,
+                    residual,
+                );
+                let r_slow = residualize_return(
+                    (last_px / bars[slow_idx].close.max(1e-12)).ln(),
+                    last_ts,
+                    bars[slow_idx].timestamp_ms,
+                    residual,
+                );
+
+                let composite_ret = 0.45 * r_fast + 0.35 * r_mid + 0.20 * r_slow;
+                (composite_ret / (vol_norm * 0.18)).tanh().clamp(-1.0, 1.0)
+            }
+            S1HorizonMode::Medium | S1HorizonMode::Blend => {
+                let specs: [(f64, f64); 3] = match horizon_mode {
+                    S1HorizonMode::Medium => [(42.0, 0.40), (84.0, 0.35), (126.0, 0.25)],
+                    S1HorizonMode::Blend => [(18.0, 0.25), (42.0, 0.40), (126.0, 0.35)],
+                    S1HorizonMode::Fast => unreachable!(),
+                };
+                let mut weighted_sum = 0.0;
+                let mut weight_tot = 0.0;
+                for (bars_4h_eq, w) in specs {
+                    let lb = (bars_4h_eq * mult).round().max(1.0) as usize;
+                    if n <= lb {
+                        continue;
+                    }
+                    let idx = n - 1 - lb;
+                    let r = residualize_return(
+                        (last_px / bars[idx].close.max(1e-12)).ln(),
+                        last_ts,
+                        bars[idx].timestamp_ms,
+                        residual,
+                    );
+                    let horizon_hours = bars_4h_eq * 4.0;
+                    let h_vol = (vol_norm * (horizon_hours / 8760.0).sqrt()).max(0.015);
+                    weighted_sum += w * (r / (h_vol * 1.20)).tanh();
+                    weight_tot += w;
+                }
+                if weight_tot > 1e-6 {
+                    (weighted_sum / weight_tot).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+        };
         let (rsi_14, range_pos, bouncing_from_low) =
             precomputed_rsi_range.unwrap_or_else(|| compute_rsi_and_range_position(bars, last_px));
         if score < 0.0
@@ -443,6 +519,7 @@ fn evaluate_sleeve_s1_inner<B: AsRef<[OhlcvBar]>>(
             short_guard_mode,
             is_bear_contraction,
             residual,
+            scoring.horizon_mode,
         );
         let blended_funding = expected_funding_override
             .and_then(|m| m.get(&asset.id).copied())
@@ -1300,7 +1377,93 @@ mod tests {
             residual_momentum_enabled: true,
             momentum_weight: 0.0,
             carry_weight: 1.0,
+            ..S1ScoringConfig::default()
         };
         assert!((carry_only.composite(0.8, -0.5) - (-0.5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_s1_horizon_mode_medium_and_blend_filter_short_pullback() {
+        assert_eq!(S1HorizonMode::parse("medium"), S1HorizonMode::Medium);
+        assert_eq!(S1HorizonMode::parse("BLEND"), S1HorizonMode::Blend);
+        assert_eq!(S1HorizonMode::parse("unknown"), S1HorizonMode::Fast);
+        assert_eq!(S1HorizonMode::Medium.as_str(), "medium");
+        assert_eq!(S1HorizonMode::Blend.as_str(), "blend");
+        assert_eq!(S1HorizonMode::Fast.as_str(), "fast");
+
+        // Build 140 4h bars (~23.3 days): steady uptrend for 132 bars, then sharp 1.3-day pullback.
+        let base_ts: i64 = 1_700_000_000_000;
+        let step: i64 = 4 * 3_600_000;
+        let mut px = 100.0;
+        let mut bars = Vec::with_capacity(140);
+        for i in 0..140_i64 {
+            let r: f64 = if i < 132 { 0.0045 } else { -0.014 };
+            let open = px;
+            px *= r.exp();
+            bars.push(OhlcvBar {
+                id: i + 1,
+                asset_id: 1,
+                timeframe: "4h".to_string(),
+                timestamp_ms: base_ts + i * step,
+                open,
+                high: open.max(px) * 1.002,
+                low: open.min(px) * 0.998,
+                close: px,
+                volume: 100_000.0,
+                funding_rate: 0.0000125,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+        }
+        let asset = test_asset(1, "SOL", px, 0.0000125);
+        let fast_score = compute_s1_momentum_score_with_rsi(
+            &bars,
+            &asset,
+            0.60,
+            None,
+            None,
+            ShortBottomGuardMode::default(),
+            false,
+            None,
+            S1HorizonMode::Fast,
+        )
+        .0;
+        let medium_score = compute_s1_momentum_score_with_rsi(
+            &bars,
+            &asset,
+            0.60,
+            None,
+            None,
+            ShortBottomGuardMode::default(),
+            false,
+            None,
+            S1HorizonMode::Medium,
+        )
+        .0;
+        let blend_score = compute_s1_momentum_score_with_rsi(
+            &bars,
+            &asset,
+            0.60,
+            None,
+            None,
+            ShortBottomGuardMode::default(),
+            false,
+            None,
+            S1HorizonMode::Blend,
+        )
+        .0;
+
+        assert!(
+            medium_score > 0.45,
+            "Medium 7d/14d/21d horizon should stay strongly positive through a 1d pullback, got {medium_score}"
+        );
+        assert!(
+            medium_score > fast_score + 0.25,
+            "Medium ({medium_score}) should materially exceed Fast ({fast_score}) after short pullback"
+        );
+        assert!(
+            blend_score > fast_score,
+            "Blend ({blend_score}) should exceed Fast ({fast_score}) after short pullback"
+        );
     }
 }

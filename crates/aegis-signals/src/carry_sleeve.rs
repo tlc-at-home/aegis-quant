@@ -13,6 +13,7 @@
 //! require a schema migration; the `CARRY_PAIR` trigger preserves attribution.
 
 use crate::allocator::HeldPositionContext;
+use crate::correlation::lookup_pairwise_corr;
 use aegis_core::{round_dp, ConfigMap, ExchangeAsset};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -63,6 +64,9 @@ pub struct CarrySleeveConfig {
     /// Maximum age (hours) for a carry leg left without a hedge partner (`0.0` disables eviction).
     #[serde(default = "default_unhedged_max_hold_hours")]
     pub unhedged_max_hold_hours: f64,
+    /// Minimum trailing empirical pairwise return correlation required between long and short legs (`0.0` disables).
+    #[serde(default)]
+    pub min_pair_correlation: f64,
 }
 
 fn default_true() -> bool {
@@ -143,6 +147,7 @@ impl Default for CarrySleeveConfig {
             pair_sl_pct: default_pair_sl_pct(),
             leg_emergency_sl_pct: default_leg_emergency_sl_pct(),
             unhedged_max_hold_hours: default_unhedged_max_hold_hours(),
+            min_pair_correlation: 0.0,
         }
     }
 }
@@ -179,6 +184,9 @@ impl CarrySleeveConfig {
             unhedged_max_hold_hours: cfg
                 .get_f64("carry_unhedged_max_hold_hours", 2.0)
                 .clamp(0.0, 72.0),
+            min_pair_correlation: cfg
+                .get_f64("carry_min_pair_correlation", 0.0)
+                .clamp(0.0, 0.95),
         }
     }
 }
@@ -239,12 +247,13 @@ struct HeldLeg {
     age_hours: f64,
 }
 
-/// Returns the pair spread (bps) when `(long, short)` passes the spread, hold-edge, and beta gates.
+/// Returns the pair spread (bps) when `(long, short)` passes the spread, hold-edge, beta, and optional correlation gates.
 fn passes_entry_gates(
     long: &Candidate,
     short: &Candidate,
     cfg: &CarrySleeveConfig,
     round_trip_cost_bps: f64,
+    corr_map_opt: Option<&HashMap<(i64, i64), f64>>,
 ) -> Option<f64> {
     if long.asset_id == short.asset_id {
         return None;
@@ -259,6 +268,16 @@ fn passes_entry_gates(
     }
     if (short.beta - long.beta).abs() > cfg.max_pair_beta_gap {
         return None;
+    }
+    if cfg.min_pair_correlation.is_finite() && cfg.min_pair_correlation > 1e-6 {
+        if let Some(corr_map) = corr_map_opt {
+            if !corr_map.is_empty() {
+                let rho = lookup_pairwise_corr(corr_map, long.asset_id, short.asset_id);
+                if rho < cfg.min_pair_correlation {
+                    return None;
+                }
+            }
+        }
     }
     Some(spread_bps)
 }
@@ -288,6 +307,7 @@ fn best_partner(
     used: &HashSet<i64>,
     cfg: &CarrySleeveConfig,
     round_trip_cost_bps: f64,
+    corr_map_opt: Option<&HashMap<(i64, i64), f64>>,
 ) -> Option<(usize, f64)> {
     let mut best: Option<(usize, f64, f64)> = None;
     for (idx, cand) in pool.iter().enumerate() {
@@ -295,9 +315,9 @@ fn best_partner(
             continue;
         }
         let gated = if anchor_is_long {
-            passes_entry_gates(anchor, cand, cfg, round_trip_cost_bps)
+            passes_entry_gates(anchor, cand, cfg, round_trip_cost_bps, corr_map_opt)
         } else {
-            passes_entry_gates(cand, anchor, cfg, round_trip_cost_bps)
+            passes_entry_gates(cand, anchor, cfg, round_trip_cost_bps, corr_map_opt)
         };
         let Some(spread_bps) = gated else {
             continue;
@@ -429,6 +449,33 @@ pub fn evaluate_carry_sleeve_legs_with_expected_and_blocked(
     now_ms: i64,
     round_trip_cost_bps: f64,
     blocked_fresh_ids: &HashSet<i64>,
+) -> Vec<CarryLeg> {
+    evaluate_carry_sleeve_legs_with_corr(
+        assets,
+        held_contexts,
+        cfg,
+        beta_by_asset,
+        expected_funding_by_asset,
+        now_ms,
+        round_trip_cost_bps,
+        blocked_fresh_ids,
+        None,
+    )
+}
+
+/// Full Sleeve 4 evaluation accepting an optional causal pairwise correlation map so delta-neutral
+/// carry pairs can require `corr(long, short) >= cfg.min_pair_correlation` (same-sector basis hedging).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_carry_sleeve_legs_with_corr(
+    assets: &[ExchangeAsset],
+    held_contexts: &HashMap<i64, HeldPositionContext>,
+    cfg: &CarrySleeveConfig,
+    beta_by_asset: &HashMap<i64, f64>,
+    expected_funding_by_asset: &HashMap<i64, f64>,
+    now_ms: i64,
+    round_trip_cost_bps: f64,
+    blocked_fresh_ids: &HashSet<i64>,
+    corr_map_opt: Option<&HashMap<(i64, i64), f64>>,
 ) -> Vec<CarryLeg> {
     if !cfg.enabled || cfg.budget <= 1e-6 || cfg.max_pairs == 0 {
         return Vec::new();
@@ -574,7 +621,7 @@ pub fn evaluate_carry_sleeve_legs_with_expected_and_blocked(
             &longs_sorted
         };
         if let Some((idx, spread_bps)) =
-            best_partner(&leg.cand, is_long, pool, &used, cfg, cost_bps)
+            best_partner(&leg.cand, is_long, pool, &used, cfg, cost_bps, corr_map_opt)
         {
             if spread_still_alive(spread_bps, leg.entry_spread_bps, cfg) {
                 let partner = pool[idx];
@@ -624,9 +671,15 @@ pub fn evaluate_carry_sleeve_legs_with_expected_and_blocked(
         if used.contains(&long.asset_id) {
             continue;
         }
-        let Some((idx, spread_bps)) =
-            best_partner(long, true, &shorts_sorted, &used, cfg, cost_bps)
-        else {
+        let Some((idx, spread_bps)) = best_partner(
+            long,
+            true,
+            &shorts_sorted,
+            &used,
+            cfg,
+            cost_bps,
+            corr_map_opt,
+        ) else {
             continue;
         };
         let short = shorts_sorted[idx];
@@ -1185,5 +1238,58 @@ mod tests {
             &blocked,
         );
         assert!(expired_out.is_empty());
+    }
+
+    #[test]
+    fn test_carry_sleeve_min_pair_correlation_gate() {
+        // Asset 1 (-6 bps/hr) could pair with Asset 2 (+10 bps/hr, uncorrelated rho=0.15)
+        // or Asset 3 (+6 bps/hr, correlated rho=0.80).
+        let assets = vec![liquid(1, -0.00060), liquid(2, 0.00100), liquid(3, 0.00060)];
+        let mut corr = HashMap::new();
+        corr.insert(crate::correlation::corr_pair_key(1, 2), 0.15);
+        corr.insert(crate::correlation::corr_pair_key(1, 3), 0.80);
+        corr.insert(crate::correlation::corr_pair_key(2, 3), 0.20);
+
+        // Disabled (min_pair_correlation = 0.0): picks widest spread pair (1, 2).
+        let mut cfg_off = v22_cfg();
+        cfg_off.min_pair_correlation = 0.0;
+        let legs_off = evaluate_carry_sleeve_legs_with_corr(
+            &assets,
+            &HashMap::new(),
+            &cfg_off,
+            &HashMap::new(),
+            &HashMap::new(),
+            NOW,
+            DEFAULT_CARRY_ROUND_TRIP_COST_BPS,
+            &HashSet::new(),
+            Some(&corr),
+        );
+        let pairs_off = carry_legs_to_pairs(&legs_off);
+        assert_eq!(pairs_off.len(), 1);
+        assert_eq!(
+            (pairs_off[0].long_asset_id, pairs_off[0].short_asset_id),
+            (1, 2)
+        );
+
+        // Enabled (min_pair_correlation = 0.65): rejects uncorrelated (1, 2) and pairs correlated (1, 3).
+        let mut cfg_on = v22_cfg();
+        cfg_on.min_pair_correlation = 0.65;
+        let legs_on = evaluate_carry_sleeve_legs_with_corr(
+            &assets,
+            &HashMap::new(),
+            &cfg_on,
+            &HashMap::new(),
+            &HashMap::new(),
+            NOW,
+            DEFAULT_CARRY_ROUND_TRIP_COST_BPS,
+            &HashSet::new(),
+            Some(&corr),
+        );
+        let pairs_on = carry_legs_to_pairs(&legs_on);
+        assert_eq!(pairs_on.len(), 1);
+        assert_eq!(
+            (pairs_on[0].long_asset_id, pairs_on[0].short_asset_id),
+            (1, 3)
+        );
     }
 }

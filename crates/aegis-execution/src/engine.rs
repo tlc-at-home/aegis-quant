@@ -14,7 +14,8 @@ use crate::close_ladder::{
     PendingPassiveClose, ReduceOnlyCloseLadderRequest, DEFAULT_PASSIVE_CLOSE_REST_SEC,
 };
 use crate::http_client::{
-    endpoints_are_loopback, HyperliquidHttpClient, L2BookDepthSnapshot, OpenOrdersSnapshot,
+    endpoints_are_loopback, market_data_endpoint_is_loopback, HyperliquidHttpClient,
+    L2BookDepthSnapshot, OpenOrdersSnapshot,
 };
 use crate::lock_guard::acquire_execution_lock;
 use crate::market_watcher::{MarketScanReport, MarketWatcher};
@@ -36,8 +37,9 @@ use aegis_alerts::{
 };
 use aegis_core::{
     compute_atr, extract_hl_oid, normalize_hyperliquid_symbol, now_ms, parse_hl_f64, round_dp,
-    timeframe_to_ms, AegisError, ConfigMap, ExchangeAsset, HeldAssetView, OhlcvBar, OrderSide,
-    OrderedAssetView, PortfolioSnapshot, PositionRecord, PositionStatus, Result, TradingRunMode,
+    timeframe_to_ms, AegisError, ConfigMap, ExchangeAsset, ExecutionMode, HeldAssetView, OhlcvBar,
+    OrderSide, OrderedAssetView, PortfolioSnapshot, PositionRecord, PositionStatus, Result,
+    TradingRunMode,
 };
 use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput, WorkingOrderInput};
 use aegis_risk::{
@@ -71,6 +73,51 @@ pub(crate) fn is_live_exchange_active(db: &DatabaseManager, cfg: &ConfigMap) -> 
         && (!db.is_ephemeral_test_db()
             || endpoints_are_loopback(cfg)
             || has_explicit_loopback_ws_url(cfg))
+}
+
+/// Returns `true` when public read-only live market data (Hyperliquid `/info` & Market WS)
+/// should be polled: `LIVE`/`TESTNET`, plus `PAPER` when `paper_market_data_source` is live,
+/// gated by the ephemeral-test-DB loopback guard.
+pub fn is_live_market_data_active(db: &DatabaseManager, cfg: &ConfigMap) -> bool {
+    let feed_enabled = match cfg.execution_mode() {
+        ExecutionMode::Live | ExecutionMode::Testnet => true,
+        ExecutionMode::Paper => cfg.paper_market_data_source().is_live_feed(),
+    };
+    feed_enabled
+        && (!db.is_ephemeral_test_db()
+            || market_data_endpoint_is_loopback(cfg)
+            || has_explicit_loopback_ws_url(cfg))
+}
+
+/// Resolves required `(fetch_limit, query_limit)` for `4h` OHLCV bars based on active strategy horizons.
+///
+/// Preserves legacy `(72, 96)` when running fast S1 with no correlation-cluster or HIP-3 TradFi
+/// features enabled; otherwise scales dynamically (`>= (200, 224)`, `(204, 228)` at 30d lookback,
+/// clamped safely up to 180d).
+pub fn required_4h_candle_limits(cfg: &ConfigMap) -> (usize, usize) {
+    let horizon_mode = cfg
+        .get_str("s1_momentum_horizon_mode", "fast")
+        .trim()
+        .to_ascii_lowercase();
+    let is_fast_s1 = horizon_mode.is_empty() || horizon_mode == "fast";
+    let corr_div = cfg.get_bool("enable_correlation_cluster_diversification", false);
+    let corr_cap = cfg.get_f64("corr_cluster_max_corr_threshold", 0.0);
+    let carry_corr = cfg.get_f64("carry_min_pair_correlation", 0.0);
+    let hip3_tradfi = cfg.get_bool("enable_hip3_xyz_tradfi", false);
+
+    if is_fast_s1
+        && !corr_div
+        && (!corr_cap.is_finite() || corr_cap <= 0.0)
+        && (!carry_corr.is_finite() || carry_corr <= 0.0)
+        && !hip3_tradfi
+    {
+        return (72, 96);
+    }
+
+    let corr_days = cfg.get_i64("corr_cluster_lookback_days", 30).clamp(5, 180) as usize;
+    let fetch = 200usize.max(corr_days * 6 + 24).min(1_120);
+    let query = (fetch + 24).min(1_152);
+    (fetch, query)
 }
 
 pub(crate) fn normalize_signal_timeframe(raw: &str) -> String {
@@ -176,13 +223,18 @@ pub(crate) fn resolve_signal_matched_atr_unlocked(
                 fetch_asset.mark_price = ref_px;
             }
             if fetch_asset.mark_price > 0.0 {
-                let use_live_candles = is_live_exchange_active(db, cfg);
+                let use_live_candles = is_live_market_data_active(db, cfg);
+                let min_fetch = if atr_tf == "4h" {
+                    required_4h_candle_limits(cfg).0
+                } else {
+                    72
+                };
                 let bar_inputs = MarketWatcher::fetch_or_synthesize_bars_for_db(
                     db,
                     http,
                     &fetch_asset,
                     &atr_tf,
-                    query_limit.max(72),
+                    query_limit.max(min_fetch),
                     use_live_candles,
                     cfg,
                 );
@@ -2052,9 +2104,10 @@ impl ExecutionEngine {
     ) -> Result<CutoverFullReport> {
         let cfg = self.db.load_config()?;
         let market_scan = self.watcher.run_3s_exchange_scan()?;
+        let (fetch_4h, _) = required_4h_candle_limits(&cfg);
         let _ = self.watcher.refresh_bars_for_eligible_assets(
             35,
-            72,
+            fetch_4h,
             market_scan.live_exchange_connected,
             &cfg,
         );
@@ -2152,9 +2205,11 @@ impl ExecutionEngine {
 
         let signal_tf = normalize_signal_timeframe(&cfg.get_str("signal_timeframe", "4h"));
         let is_1h_tf = signal_tf == "1h";
-        let query_limit = if is_1h_tf { 320 } else { 96 };
-        let fetch_limit = if is_1h_tf { 320 } else { 72 };
-        let use_live_candles = is_live_exchange_active(&self.db, &cfg);
+        let (fetch_4h, query_4h) = required_4h_candle_limits(&cfg);
+        let query_limit = if is_1h_tf { 320 } else { query_4h };
+        let fetch_limit = if is_1h_tf { 320 } else { fetch_4h };
+        let use_live_candles = is_live_market_data_active(&self.db, &cfg);
+        let warmup_now = now_ms();
         let mut bars_by_asset: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
         for asset in &assets {
             if !(asset.is_core_eligible || asset.is_event_eligible || asset.is_priority_watched) {
@@ -2164,7 +2219,16 @@ impl ExecutionEngine {
                 .db
                 .get_ohlcv_bars(asset.id, &signal_tf, query_limit)
                 .unwrap_or_default();
-            let needs_fetch = bars.len() < 16 || (is_1h_tf && use_live_candles && bars.len() < 320);
+            let needs_extended_4h_warmup = !is_1h_tf
+                && fetch_4h > 72
+                && bars.len() < fetch_4h
+                && (!use_live_candles
+                    || self
+                        .watcher
+                        .is_candle_sync_due_for_asset(asset.id, &signal_tf, warmup_now));
+            let needs_fetch = bars.len() < 16
+                || (is_1h_tf && use_live_candles && bars.len() < 320)
+                || needs_extended_4h_warmup;
             if needs_fetch && asset.mark_price > 0.0 {
                 let bar_inputs = self.watcher.fetch_or_synthesize_bars(
                     asset,
@@ -2175,6 +2239,10 @@ impl ExecutionEngine {
                 );
                 if !bar_inputs.is_empty() {
                     let _ = self.db.upsert_ohlcv_bars(&bar_inputs);
+                }
+                if use_live_candles {
+                    self.watcher
+                        .mark_candle_synced(asset.id, &signal_tf, warmup_now);
                 }
                 let refreshed = self
                     .db
@@ -4249,6 +4317,7 @@ impl ExecutionEngine {
         });
 
         let is_live_exchange = is_live_exchange_active(&self.db, &cfg);
+        let is_live_market_data = is_live_market_data_active(&self.db, &cfg);
         if is_live_exchange && cfg.get_str("private_key", "").trim().is_empty() {
             tracing::error!(
                 "private_key is empty/missing in live mode; refusing to place new rebalance orders"
@@ -4804,7 +4873,7 @@ impl ExecutionEngine {
             };
 
             let mut live_book_opt: Option<L2BookDepthSnapshot> = None;
-            if is_live_exchange {
+            if is_live_market_data {
                 let thresholds = EntryGateThresholds {
                     max_spread_bps: max_entry_spread_bps,
                     max_oracle_deviation_pct: max_entry_oracle_deviation_pct,
@@ -4854,17 +4923,19 @@ impl ExecutionEngine {
                 let pk = cfg.get_str("private_key", "");
                 let wallet = cfg.get_str("wallet_address", "");
 
-                if should_route_twap_entry(
-                    enable_twap_execution,
-                    should_use_twap,
-                    plan.target_notional_usdc,
-                    twap_min_notional_usdc,
-                    entry_urgency,
-                    is_high_urgency_entry,
-                    is_chop_sig,
-                    is_carry_sig,
-                    !pk.trim().is_empty(),
-                ) {
+                if is_live_exchange
+                    && should_route_twap_entry(
+                        enable_twap_execution,
+                        should_use_twap,
+                        plan.target_notional_usdc,
+                        twap_min_notional_usdc,
+                        entry_urgency,
+                        is_high_urgency_entry,
+                        is_chop_sig,
+                        is_carry_sig,
+                        !pk.trim().is_empty(),
+                    )
+                {
                     let cross_ok = is_scale_in_action
                         || !cfg.get_bool("enforce_cross_margin_before_entry", true)
                         || self
@@ -5014,15 +5085,17 @@ impl ExecutionEngine {
                 }
 
                 // Passive laddered ALO scale-order routing on low-urgency trend entries when enabled
-                if should_route_scale_order_entry(
-                    enable_scale_order_entries,
-                    is_high_urgency_entry,
-                    is_chop_sig,
-                    is_carry_sig,
-                    sig.w_s2_trend_breakout,
-                    plan.target_notional_usdc,
-                    eff_risk.limits.min_order_notional_usdc,
-                ) && !pk.trim().is_empty()
+                if is_live_exchange
+                    && should_route_scale_order_entry(
+                        enable_scale_order_entries,
+                        is_high_urgency_entry,
+                        is_chop_sig,
+                        is_carry_sig,
+                        sig.w_s2_trend_breakout,
+                        plan.target_notional_usdc,
+                        eff_risk.limits.min_order_notional_usdc,
+                    )
+                    && !pk.trim().is_empty()
                 {
                     let cross_ok = is_scale_in_action
                         || !cfg.get_bool("enforce_cross_margin_before_entry", true)
@@ -8264,6 +8337,7 @@ mod tests {
                 s2_gross_weight: 0.0,
                 s3_gross_weight: 0.0,
                 s4_gross_weight: 0.15,
+                s5_gross_weight: 0.0,
                 total_gross_weight: 0.15,
                 total_net_weight: 0.0,
                 carry_partner_by_asset: partners,
@@ -8372,5 +8446,58 @@ mod tests {
             .execute_signal_rebalance_at(&ok_cycle, 10_000.0, Some(t_timeout + 15_000))
             .unwrap();
         assert_eq!(rep_ok.working_orders_placed, 1);
+    }
+
+    #[test]
+    fn test_v3_required_4h_candle_limits_scaling_and_clamping() {
+        // Legacy defaults: fast S1, no correlation cluster / carry corr / HIP-3 TradFi -> (72, 96)
+        let legacy = ConfigMap::from_defaults();
+        assert_eq!(required_4h_candle_limits(&legacy), (72, 96));
+
+        // Medium S1 horizon at default 30d -> (204, 228)
+        let mut med = ConfigMap::from_defaults();
+        med.insert("s1_momentum_horizon_mode", "medium");
+        assert_eq!(required_4h_candle_limits(&med), (204, 228));
+
+        // Blend S1 horizon at default 30d -> (204, 228)
+        let mut blend = ConfigMap::from_defaults();
+        blend.insert("s1_momentum_horizon_mode", "blend");
+        assert_eq!(required_4h_candle_limits(&blend), (204, 228));
+
+        // Fast S1 + correlation cluster diversification -> (204, 228)
+        let mut corr_div = ConfigMap::from_defaults();
+        corr_div.insert("enable_correlation_cluster_diversification", "true");
+        assert_eq!(required_4h_candle_limits(&corr_div), (204, 228));
+
+        // Fast S1 + pairwise correlation cap -> (204, 228)
+        let mut corr_cap = ConfigMap::from_defaults();
+        corr_cap.insert("corr_cluster_max_corr_threshold", "0.75");
+        assert_eq!(required_4h_candle_limits(&corr_cap), (204, 228));
+
+        // Fast S1 + S4 carry min pair correlation -> (204, 228)
+        let mut carry_corr = ConfigMap::from_defaults();
+        carry_corr.insert("carry_min_pair_correlation", "0.65");
+        assert_eq!(required_4h_candle_limits(&carry_corr), (204, 228));
+
+        // Fast S1 + HIP-3 xyz TradFi enabled -> (204, 228)
+        let mut hip3 = ConfigMap::from_defaults();
+        hip3.insert("enable_hip3_xyz_tradfi", "true");
+        assert_eq!(required_4h_candle_limits(&hip3), (204, 228));
+
+        // Lower clamp (5d -> floor 200 fetch, 224 query; 1d clamps to 5d)
+        let mut short_lb = ConfigMap::from_defaults();
+        short_lb.insert("s1_momentum_horizon_mode", "medium");
+        short_lb.insert("corr_cluster_lookback_days", "5");
+        assert_eq!(required_4h_candle_limits(&short_lb), (200, 224));
+        short_lb.insert("corr_cluster_lookback_days", "1");
+        assert_eq!(required_4h_candle_limits(&short_lb), (200, 224));
+
+        // Upper clamp (180d -> 180*6+24 = 1104 fetch, 1128 query; 365d clamps safely to 180d)
+        let mut long_lb = ConfigMap::from_defaults();
+        long_lb.insert("s1_momentum_horizon_mode", "medium");
+        long_lb.insert("corr_cluster_lookback_days", "180");
+        assert_eq!(required_4h_candle_limits(&long_lb), (1_104, 1_128));
+        long_lb.insert("corr_cluster_lookback_days", "365");
+        assert_eq!(required_4h_candle_limits(&long_lb), (1_104, 1_128));
     }
 }

@@ -14,7 +14,7 @@ use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
     default_v2_system_config_seeds, is_immutable_security_config_key, is_sensitive_config_key,
     now_ms, resolve_project_root, AegisError, AlertQueueRecord, ConfigMap, HyperliquidFeeTier,
-    Result, RiskTier, PLATFORM_VERSION,
+    Result, RiskTier, StrategyProfile, PLATFORM_VERSION,
 };
 use aegis_db::{
     create_mariadb_backup, generate_fernet_key, master_key_file_for_db, validate_fernet_key,
@@ -89,7 +89,7 @@ impl BacktestBetaMode {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ConfigCommand {
-    /// Compare or sync non-secret strategy keys in `system_config` against v2.2 defaults (defaults to --dry-run)
+    /// Compare or sync non-secret strategy keys in `system_config` against v3.0 defaults (defaults to --dry-run)
     SyncRoadmap {
         /// Show diff of changed strategy keys without writing to MariaDB (default when neither flag is passed)
         #[arg(long)]
@@ -99,13 +99,27 @@ enum ConfigCommand {
         #[arg(long)]
         apply: bool,
     },
+
+    /// Apply a canonical v3.0 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
+    ApplyProfile {
+        /// Strategy profile name (e.g. `v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
+        profile: String,
+
+        /// Show diff of changed profile strategy keys without writing to MariaDB (default when neither flag is passed)
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Apply changed non-secret profile strategy keys to MariaDB `system_config`
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Parser, Debug)]
 #[command(
     name = "aegis-quant",
     version = PLATFORM_VERSION,
-    about = "Aegis Quant v2.2 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
+    about = "Aegis Quant v3.0 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
 )]
 struct Cli {
     /// Path anchor for .aegis_master_key and optional legacy SQLite migration; MariaDB DSN is configured via AEGIS_DB_URL
@@ -196,13 +210,13 @@ enum Commands {
         test: bool,
     },
 
-    /// Inspect or sync non-secret v2.2 strategy configuration defaults in MariaDB `system_config`
+    /// Inspect, sync, or apply non-secret v3.0 strategy presets in MariaDB `system_config`
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
     },
 
-    /// Run Multi-Sleeve (S1 Carry-Mom, S2 Trend-Breakout, S3 Event-Reversion, S4 Carry) walk-forward backtest
+    /// Run Multi-Sleeve (S1 Carry-Mom, S2 Trend-Breakout, S3 Event-Reversion, S4 Carry, S5 TradFi) walk-forward backtest
     Backtest {
         /// Historical simulation window in days (1-1460)
         #[arg(long, default_value_t = 730)]
@@ -363,6 +377,34 @@ enum Commands {
         /// Optional 14-day maker volume share percentage for backtest rebate tier resolution (0.0-100.0)
         #[arg(long)]
         maker_volume_share_pct: Option<f64>,
+
+        /// Optional Sleeve 1 momentum lookback horizon profile (`fast`, `medium`, or `blend`)
+        #[arg(long)]
+        s1_horizon_mode: Option<String>,
+
+        /// Optional pairwise correlation threshold capping same-direction correlated entries (`0.0..=0.99`; 0 disables)
+        #[arg(long)]
+        corr_cluster_threshold: Option<f64>,
+
+        /// Optional max concurrent same-direction assets allowed per correlated cluster (`1..=20`)
+        #[arg(long)]
+        corr_cluster_max_same_side: Option<usize>,
+
+        /// Optional minimum trailing pairwise correlation required for Sleeve 4 carry pairs (`0.0..=0.95`; 0 disables)
+        #[arg(long)]
+        carry_min_pair_corr: Option<f64>,
+
+        /// Optional smooth inverse-correlation-cluster weight scaling toggle (`true` or `false`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        enable_corr_cluster_div: Option<bool>,
+
+        /// Optional v3.0 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
+        #[arg(long)]
+        profile: Option<String>,
+
+        /// Optional HIP-3 `xyz` TradFi Sleeve S5 toggle (`true` or `false`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        enable_hip3_xyz: Option<bool>,
     },
 
     /// Print live MariaDB 13.0 health, 7 SQL Views summary, risk tier, and portfolio snapshot status
@@ -719,7 +761,7 @@ struct SyncRoadmapReport {
 }
 
 /// Strictly protects secrets, credentials, operator routing/vault/cap/mode controls,
-/// and live exchange/runtime telemetry keys from `config sync-roadmap` overwrites (`v2.2`).
+/// and live exchange/runtime telemetry keys from `config sync-roadmap` and `config apply-profile` overwrites (`v3.0`).
 fn is_sync_roadmap_protected_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     if is_sensitive_config_key(&k) || is_immutable_security_config_key(&k) {
@@ -730,6 +772,7 @@ fn is_sync_roadmap_protected_key(key: &str) -> bool {
         "wallet_address"
             | "private_key"
             | "execution_mode"
+            | "paper_market_data_source"
             | "web_api_token"
             | "alert_provider"
             | "drawdown_high_watermark_usdc"
@@ -922,6 +965,181 @@ fn print_sync_roadmap_report(report: &SyncRoadmapReport, json_mode: bool) -> any
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct ApplyProfileReport {
+    profile: StrategyProfile,
+    dry_run: bool,
+    applied: bool,
+    total_profile_keys: usize,
+    protected_keys_skipped: usize,
+    unchanged_keys: usize,
+    changes: Vec<SyncRoadmapDiffItem>,
+    applied_count: usize,
+}
+
+fn compute_apply_profile_diff(
+    profile: StrategyProfile,
+    current: &ConfigMap,
+    apply: bool,
+) -> ApplyProfileReport {
+    let seed_meta: BTreeMap<&'static str, (&'static str, &'static str)> =
+        default_v2_system_config_seeds()
+            .into_iter()
+            .map(|(k, _, value_type, desc)| (k, (value_type, desc)))
+            .collect();
+    let overrides = profile.config_overrides();
+    let total_profile_keys = overrides.len();
+    let mut protected_keys_skipped = 0usize;
+    let mut unchanged_keys = 0usize;
+    let mut changes = Vec::new();
+
+    for (key, target_val) in overrides {
+        if is_sync_roadmap_protected_key(key) {
+            protected_keys_skipped += 1;
+            continue;
+        }
+        let (value_type, description) = seed_meta.get(key).copied().unwrap_or(("string", ""));
+        match current.get(key) {
+            Some(cur_val) if values_semantically_equal(value_type, cur_val, target_val) => {
+                unchanged_keys += 1;
+            }
+            Some(cur_val) => {
+                changes.push(SyncRoadmapDiffItem {
+                    key: key.to_string(),
+                    value_type: value_type.to_string(),
+                    current_value: Some(cur_val.trim().to_string()),
+                    target_value: target_val.to_string(),
+                    description: description.to_string(),
+                    action: "UPDATE",
+                });
+            }
+            None => {
+                changes.push(SyncRoadmapDiffItem {
+                    key: key.to_string(),
+                    value_type: value_type.to_string(),
+                    current_value: None,
+                    target_value: target_val.to_string(),
+                    description: description.to_string(),
+                    action: "ADD",
+                });
+            }
+        }
+    }
+
+    ApplyProfileReport {
+        profile,
+        dry_run: !apply,
+        applied: apply,
+        total_profile_keys,
+        protected_keys_skipped,
+        unchanged_keys,
+        changes,
+        applied_count: 0,
+    }
+}
+
+fn execute_apply_profile_command(
+    db: &DatabaseManager,
+    profile_raw: &str,
+    dry_run: bool,
+    apply: bool,
+) -> Result<ApplyProfileReport> {
+    let do_apply = validate_sync_roadmap_flags(dry_run, apply)?;
+    let profile = StrategyProfile::parse_strict(profile_raw)?;
+    let current = db.load_config()?;
+    let mut report = compute_apply_profile_diff(profile, &current, do_apply);
+    if do_apply {
+        for item in &report.changes {
+            if is_sync_roadmap_protected_key(&item.key) {
+                continue;
+            }
+            let desc = (!item.description.is_empty()).then_some(item.description.as_str());
+            db.set_config_value(&item.key, &item.target_value, desc)?;
+            report.applied_count += 1;
+        }
+    }
+    Ok(report)
+}
+
+fn print_apply_profile_report(report: &ApplyProfileReport, json_mode: bool) -> anyhow::Result<()> {
+    if json_mode {
+        let diff_rows: Vec<serde_json::Value> = report
+            .changes
+            .iter()
+            .map(|c| {
+                json!({
+                    "action": c.action,
+                    "key": c.key,
+                    "value_type": c.value_type,
+                    "current_value": c.current_value,
+                    "target_value": c.target_value,
+                    "description": c.description,
+                })
+            })
+            .collect();
+        let out = json!({
+            "status": "ok",
+            "command": "config apply-profile",
+            "platform_version": PLATFORM_VERSION,
+            "profile": report.profile.as_str(),
+            "profile_description": report.profile.description(),
+            "dry_run": report.dry_run,
+            "applied": report.applied,
+            "total_profile_keys": report.total_profile_keys,
+            "protected_keys_skipped": report.protected_keys_skipped,
+            "unchanged_keys": report.unchanged_keys,
+            "changed_count": report.changes.len(),
+            "applied_count": report.applied_count,
+            "changes": diff_rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    let mode_label = if report.applied { "APPLIED" } else { "DRY-RUN" };
+    println!(
+        "AEGIS QUANT v{} // CONFIG APPLY-PROFILE '{}' ({} | changes={} | unchanged={} | protected_skipped={})",
+        PLATFORM_VERSION,
+        report.profile.as_str(),
+        mode_label,
+        report.changes.len(),
+        report.unchanged_keys,
+        report.protected_keys_skipped
+    );
+    println!("Profile : {}", report.profile.description());
+    if report.changes.is_empty() {
+        println!(
+            "All non-secret strategy keys already match profile '{}'.",
+            report.profile.as_str()
+        );
+        return Ok(());
+    }
+    println!(
+        "  {:<6} | {:<40} | {:<22} | {:<22}",
+        "Action", "Key", "Current", "Target"
+    );
+    for item in &report.changes {
+        let cur_disp = item.current_value.as_deref().unwrap_or("<missing>");
+        println!(
+            "  {:<6} | {:<40} | {:<22} | {:<22}",
+            item.action, item.key, cur_disp, item.target_value
+        );
+    }
+    if report.applied {
+        println!(
+            "Applied {} profile '{}' strategy key updates to MariaDB `system_config`.",
+            report.applied_count,
+            report.profile.as_str()
+        );
+    } else {
+        println!(
+            "Dry-run only (0 keys written). Re-run with `aegis-quant config apply-profile {} --apply` to update.",
+            report.profile.as_str()
+        );
+    }
+    Ok(())
+}
+
 struct BacktestRunOptions {
     days: usize,
     source: BacktestSource,
@@ -963,6 +1181,13 @@ struct BacktestRunOptions {
     fee_tier: Option<String>,
     maker_rebate_bps: Option<f64>,
     maker_volume_share_pct: Option<f64>,
+    s1_horizon_mode: Option<String>,
+    corr_cluster_threshold: Option<f64>,
+    corr_cluster_max_same_side: Option<usize>,
+    carry_min_pair_corr: Option<f64>,
+    enable_corr_cluster_div: Option<bool>,
+    profile: Option<String>,
+    enable_hip3_xyz: Option<bool>,
 }
 
 enum BacktestCommandOutcome {
@@ -1034,6 +1259,10 @@ fn apply_backtest_config_overrides(cfg: &mut ConfigMap, opts: &BacktestRunOption
     }
     cfg.insert("backtest_warmup_bars", opts.warmup_bars.to_string());
     cfg.insert("signal_timeframe", opts.timeframe.as_str());
+
+    if let Some(ref profile_raw) = opts.profile {
+        StrategyProfile::parse_strict(profile_raw)?.apply_to(cfg);
+    }
 
     if let Some(ref tier_raw) = opts.risk_tier {
         let normalized = tier_raw.trim().to_ascii_lowercase();
@@ -1214,6 +1443,48 @@ fn apply_backtest_config_overrides(cfg: &mut ConfigMap, opts: &BacktestRunOption
             )));
         }
         cfg.insert("backtest_maker_volume_share_pct", format!("{v}"));
+    }
+    if let Some(ref mode_raw) = opts.s1_horizon_mode {
+        let normalized = mode_raw.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "fast" | "medium" | "blend") {
+            return Err(AegisError::Validation(format!(
+                "Invalid --s1-horizon-mode '{mode_raw}': expected fast, medium, or blend"
+            )));
+        }
+        cfg.insert("s1_momentum_horizon_mode", normalized);
+    }
+    if let Some(v) = opts.corr_cluster_threshold {
+        if !v.is_finite() || !(0.0..=0.99).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --corr-cluster-threshold '{v}': must be finite and within 0.0..=0.99"
+            )));
+        }
+        cfg.insert("corr_cluster_max_corr_threshold", format!("{v}"));
+    }
+    if let Some(v) = opts.corr_cluster_max_same_side {
+        if !(1..=20).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --corr-cluster-max-same-side '{v}': must be within 1..=20"
+            )));
+        }
+        cfg.insert("corr_cluster_max_same_side", v.to_string());
+    }
+    if let Some(v) = opts.carry_min_pair_corr {
+        if !v.is_finite() || !(0.0..=0.95).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --carry-min-pair-corr '{v}': must be finite and within 0.0..=0.95"
+            )));
+        }
+        cfg.insert("carry_min_pair_correlation", format!("{v}"));
+    }
+    if let Some(v) = opts.enable_corr_cluster_div {
+        cfg.insert(
+            "enable_correlation_cluster_diversification",
+            if v { "true" } else { "false" },
+        );
+    }
+    if let Some(v) = opts.enable_hip3_xyz {
+        cfg.insert("enable_hip3_xyz_tradfi", if v { "true" } else { "false" });
     }
     Ok(())
 }
@@ -1439,8 +1710,36 @@ fn run_backtest_blocking(
             fee_tier: None,
             maker_rebate_bps: None,
             maker_volume_share_pct: None,
+            s1_horizon_mode: None,
+            corr_cluster_threshold: None,
+            corr_cluster_max_same_side: None,
+            carry_min_pair_corr: None,
+            enable_corr_cluster_div: None,
+            profile: None,
+            enable_hip3_xyz: None,
         },
     )
+}
+
+fn format_backtest_sleeves_summary(report: &BacktestReport) -> String {
+    if report.s5_attribution_usdc.abs() > 1e-6 || report.sleeve_breakdown.contains_key("S5") {
+        format!(
+            "Sleeves : S1 Carry-Mom ${:+.2} | S2 Trend ${:+.2} | S3 Event ${:+.2} | S4 Carry ${:+.2} | S5 TradFi ${:+.2}",
+            report.s1_attribution_usdc,
+            report.s2_attribution_usdc,
+            report.s3_attribution_usdc,
+            report.s4_attribution_usdc,
+            report.s5_attribution_usdc
+        )
+    } else {
+        format!(
+            "Sleeves : S1 Carry-Mom ${:+.2} | S2 Trend ${:+.2} | S3 Event ${:+.2} | S4 Carry ${:+.2}",
+            report.s1_attribution_usdc,
+            report.s2_attribution_usdc,
+            report.s3_attribution_usdc,
+            report.s4_attribution_usdc
+        )
+    }
 }
 
 fn print_db_outcome(outcome: &DbCommandOutcome, json_mode: bool) -> anyhow::Result<()> {
@@ -1977,6 +2276,13 @@ async fn main() -> anyhow::Result<()> {
         fee_tier,
         maker_rebate_bps,
         maker_volume_share_pct,
+        s1_horizon_mode,
+        corr_cluster_threshold,
+        corr_cluster_max_same_side,
+        carry_min_pair_corr,
+        enable_corr_cluster_div,
+        profile,
+        enable_hip3_xyz,
     }) = cli.command.clone()
     {
         let anchor_clone = cli.db.clone();
@@ -2034,6 +2340,13 @@ async fn main() -> anyhow::Result<()> {
                         fee_tier,
                         maker_rebate_bps,
                         maker_volume_share_pct,
+                        s1_horizon_mode,
+                        corr_cluster_threshold,
+                        corr_cluster_max_same_side,
+                        carry_min_pair_corr,
+                        enable_corr_cluster_div,
+                        profile,
+                        enable_hip3_xyz,
                     },
                 )?;
                 Ok(outcome)
@@ -2080,13 +2393,7 @@ async fn main() -> anyhow::Result<()> {
                         report.short_win_rate,
                         report.short_pnl_usdc
                     );
-                    println!(
-                        "Sleeves : S1 Carry-Mom ${:+.2} | S2 Trend ${:+.2} | S3 Event ${:+.2} | S4 Carry ${:+.2}",
-                        report.s1_attribution_usdc,
-                        report.s2_attribution_usdc,
-                        report.s3_attribution_usdc,
-                        report.s4_attribution_usdc
-                    );
+                    println!("{}", format_backtest_sleeves_summary(&report));
                     println!(
                         "Costs   : Fees ${:.2} | Rebates ${:+.2} | Funding ${:+.2} | AvgWalk {:.2}bps | PartialFills {} | Stops {} | Stag {} | Assets {} | Bars {}",
                         report.total_fees_usdc,
@@ -2358,6 +2665,22 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(Commands::Config { ref action }) = cli.command {
+        match action {
+            ConfigCommand::SyncRoadmap { dry_run, apply } => {
+                validate_sync_roadmap_flags(*dry_run, *apply)?;
+            }
+            ConfigCommand::ApplyProfile {
+                profile,
+                dry_run,
+                apply,
+            } => {
+                validate_sync_roadmap_flags(*dry_run, *apply)?;
+                StrategyProfile::parse_strict(profile)?;
+            }
+        }
+    }
+
     let anchor_clone = cli.db.clone();
     let db = tokio::task::spawn_blocking(move || {
         DatabaseManager::connect(anchor_clone.as_deref(), None)
@@ -2376,6 +2699,20 @@ async fn main() -> anyhow::Result<()> {
                 })
                 .await??;
                 print_sync_roadmap_report(&report, cli.json)
+            }
+            ConfigCommand::ApplyProfile {
+                profile,
+                dry_run,
+                apply,
+            } => {
+                validate_sync_roadmap_flags(dry_run, apply)?;
+                StrategyProfile::parse_strict(&profile)?;
+                let db_clone = db.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    execute_apply_profile_command(&db_clone, &profile, dry_run, apply)
+                })
+                .await??;
+                print_apply_profile_report(&report, cli.json)
             }
         },
 
@@ -2595,6 +2932,13 @@ mod tests {
                 fee_tier: None,
                 maker_rebate_bps: None,
                 maker_volume_share_pct: None,
+                s1_horizon_mode: None,
+                corr_cluster_threshold: None,
+                corr_cluster_max_same_side: None,
+                carry_min_pair_corr: None,
+                enable_corr_cluster_div: None,
+                profile: None,
+                enable_hip3_xyz: None,
             })
         ));
 
@@ -2679,6 +3023,18 @@ mod tests {
             "0.25",
             "--maker-volume-share-pct",
             "3.0",
+            "--s1-horizon-mode",
+            "medium",
+            "--corr-cluster-threshold",
+            "0.75",
+            "--corr-cluster-max-same-side",
+            "2",
+            "--carry-min-pair-corr",
+            "0.65",
+            "--enable-corr-cluster-div",
+            "--profile",
+            "v3-meds1-with-xyz",
+            "--enable-hip3-xyz",
         ])
         .unwrap();
         match cli_bt_mainnet.command {
@@ -2723,7 +3079,21 @@ mod tests {
                 fee_tier,
                 maker_rebate_bps,
                 maker_volume_share_pct,
+                s1_horizon_mode,
+                corr_cluster_threshold,
+                corr_cluster_max_same_side,
+                carry_min_pair_corr,
+                enable_corr_cluster_div,
+                profile,
+                enable_hip3_xyz,
             }) => {
+                assert_eq!(s1_horizon_mode.as_deref(), Some("medium"));
+                assert_eq!(corr_cluster_threshold, Some(0.75));
+                assert_eq!(corr_cluster_max_same_side, Some(2));
+                assert_eq!(carry_min_pair_corr, Some(0.65));
+                assert_eq!(enable_corr_cluster_div, Some(true));
+                assert_eq!(profile.as_deref(), Some("v3-meds1-with-xyz"));
+                assert_eq!(enable_hip3_xyz, Some(true));
                 assert_eq!(days, 7);
                 assert_eq!(source, BacktestSource::Mainnet);
                 assert_eq!(timeframe, BacktestTimeframe::H4);
@@ -2764,6 +3134,8 @@ mod tests {
             "--sensitivity-grid",
             "--regime-budget-mult",
             "false",
+            "--enable-hip3-xyz",
+            "false",
         ])
         .unwrap();
         assert!(matches!(
@@ -2771,6 +3143,7 @@ mod tests {
             Some(Commands::Backtest {
                 sensitivity_grid: true,
                 regime_budget_mult: Some(false),
+                enable_hip3_xyz: Some(false),
                 ..
             })
         ));
@@ -2833,6 +3206,13 @@ mod tests {
             fee_tier: None,
             maker_rebate_bps: None,
             maker_volume_share_pct: None,
+            s1_horizon_mode: None,
+            corr_cluster_threshold: None,
+            corr_cluster_max_same_side: None,
+            carry_min_pair_corr: None,
+            enable_corr_cluster_div: None,
+            profile: None,
+            enable_hip3_xyz: None,
         };
 
         let mut cfg = ConfigMap::from_defaults();
@@ -2856,7 +3236,19 @@ mod tests {
         valid_opts.fee_tier = Some("GOLD".to_string());
         valid_opts.maker_rebate_bps = Some(0.2);
         valid_opts.maker_volume_share_pct = Some(1.5);
+        valid_opts.s1_horizon_mode = Some("MEDIUM".to_string());
+        valid_opts.corr_cluster_threshold = Some(0.75);
+        valid_opts.corr_cluster_max_same_side = Some(2);
+        valid_opts.carry_min_pair_corr = Some(0.65);
+        valid_opts.enable_corr_cluster_div = Some(true);
+        valid_opts.enable_hip3_xyz = Some(true);
         apply_backtest_config_overrides(&mut cfg, &valid_opts).unwrap();
+        assert_eq!(cfg.get_str("s1_momentum_horizon_mode", ""), "medium");
+        assert!((cfg.get_f64("corr_cluster_max_corr_threshold", -1.0) - 0.75).abs() < 1e-9);
+        assert_eq!(cfg.get_usize("corr_cluster_max_same_side", 0), 2);
+        assert!((cfg.get_f64("carry_min_pair_correlation", -1.0) - 0.65).abs() < 1e-9);
+        assert!(cfg.get_bool("enable_correlation_cluster_diversification", false));
+        assert!(cfg.get_bool("enable_hip3_xyz_tradfi", false));
         assert_eq!(cfg.get_str("fee_tier", ""), "gold");
         assert!((cfg.get_f64("maker_fee_bps", -1.0) - 0.4).abs() < 1e-9);
         assert!((cfg.get_f64("taker_fee_bps", -1.0) - 3.0).abs() < 1e-9);
@@ -3133,6 +3525,26 @@ mod tests {
             },
             BacktestRunOptions {
                 maker_volume_share_pct: Some(f64::INFINITY),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                s1_horizon_mode: Some("invalid".to_string()),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                corr_cluster_threshold: Some(1.0),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                corr_cluster_max_same_side: Some(0),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                carry_min_pair_corr: Some(0.96),
+                ..base_opts()
+            },
+            BacktestRunOptions {
+                profile: Some("nonexistent-profile".to_string()),
                 ..base_opts()
             },
         ];
@@ -3669,6 +4081,13 @@ mod tests {
             fee_tier: None,
             maker_rebate_bps: None,
             maker_volume_share_pct: None,
+            s1_horizon_mode: None,
+            corr_cluster_threshold: None,
+            corr_cluster_max_same_side: None,
+            carry_min_pair_corr: None,
+            enable_corr_cluster_div: None,
+            profile: None,
+            enable_hip3_xyz: None,
         };
 
         let mut cfg_ok = ConfigMap::from_defaults();
@@ -3780,6 +4199,7 @@ mod tests {
             "telegram_api_base_url",
             "discord_webhook_url",
             "execution_mode",
+            "paper_market_data_source",
             "hyperliquid_testnet",
             "hyperliquid_mainnet_url",
             "hyperliquid_testnet_url",
@@ -3826,6 +4246,7 @@ mod tests {
             "https://discord.com/api/webhooks/1/2",
         );
         db_cfg.insert("execution_mode", "LIVE");
+        db_cfg.insert("paper_market_data_source", "mainnet");
         db_cfg.insert("hyperliquid_testnet", "false");
         db_cfg.insert("vault_role", "operator");
         db_cfg.insert("risk_capital_cap_usdc", "2500.0");
@@ -3888,5 +4309,300 @@ mod tests {
         assert_eq!(app_map["take_profit_atr_mult"], "3.8");
         assert_eq!(app_map["breakeven_trigger_r"], "0.80");
         assert_eq!(app_map["enable_scale_order_entries"], "true");
+    }
+
+    #[test]
+    fn test_v30_config_apply_profile_parsing_diff_and_safety() {
+        // 1. CLI parsing for config apply-profile (dry-run default, --dry-run, --apply, --json)
+        let cli_default = Cli::try_parse_from([
+            "aegis-quant",
+            "config",
+            "apply-profile",
+            "v3-meds1-diversified",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_default.command,
+            Some(Commands::Config {
+                action: ConfigCommand::ApplyProfile {
+                    ref profile,
+                    dry_run: false,
+                    apply: false,
+                }
+            }) if profile == "v3-meds1-diversified"
+        ));
+
+        let cli_dry = Cli::try_parse_from([
+            "aegis-quant",
+            "config",
+            "apply-profile",
+            "MedS1_pos6_cap75_k2",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli_dry.json);
+        assert!(matches!(
+            cli_dry.command,
+            Some(Commands::Config {
+                action: ConfigCommand::ApplyProfile {
+                    ref profile,
+                    dry_run: true,
+                    apply: false,
+                }
+            }) if profile == "MedS1_pos6_cap75_k2"
+        ));
+
+        let cli_apply = Cli::try_parse_from([
+            "aegis-quant",
+            "config",
+            "apply-profile",
+            "v3-meds1-with-xyz",
+            "--apply",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_apply.command,
+            Some(Commands::Config {
+                action: ConfigCommand::ApplyProfile {
+                    ref profile,
+                    dry_run: false,
+                    apply: true,
+                }
+            }) if profile == "v3-meds1-with-xyz"
+        ));
+
+        // Missing profile positional argument must fail CLI parsing
+        assert!(Cli::try_parse_from(["aegis-quant", "config", "apply-profile"]).is_err());
+
+        // Reject invalid profile names and --dry-run + --apply together
+        assert!(matches!(
+            StrategyProfile::parse_strict("invalid-profile"),
+            Err(AegisError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_sync_roadmap_flags(true, true),
+            Err(AegisError::Validation(_))
+        ));
+
+        // 2. Diff calculation and strict protection of secrets / execution_mode / paper_market_data_source
+        let mut db_cfg = ConfigMap::from_defaults();
+        db_cfg.insert(
+            "wallet_address",
+            "0x1111111111111111111111111111111111111111",
+        );
+        db_cfg.insert("private_key", "super_secret_pk");
+        db_cfg.insert("web_api_token", "prod_bearer_token");
+        db_cfg.insert("execution_mode", "LIVE");
+        db_cfg.insert("paper_market_data_source", "mainnet");
+        db_cfg.insert("corr_cluster_max_corr_threshold", "0.7500"); // semantically equal to 0.75
+        db_cfg.0.remove("s1_momentum_horizon_mode"); // missing key -> ADD
+
+        for profile in [
+            StrategyProfile::V2Legacy,
+            StrategyProfile::V3MedS1Diversified,
+            StrategyProfile::V3MedS1MultiSleeve,
+            StrategyProfile::V3MedS1WithXyz,
+        ] {
+            let report = compute_apply_profile_diff(profile, &db_cfg, false);
+            assert!(report.dry_run && !report.applied);
+            assert_eq!(report.applied_count, 0);
+            assert_eq!(report.protected_keys_skipped, 0);
+            assert_eq!(
+                report.total_profile_keys,
+                report.unchanged_keys + report.changes.len()
+            );
+            for item in &report.changes {
+                assert!(
+                    !is_sync_roadmap_protected_key(&item.key),
+                    "Protected key '{}' leaked into apply-profile diff for '{}'",
+                    item.key,
+                    profile.as_str()
+                );
+            }
+        }
+
+        // Verify V3MedS1Diversified diff semantics (ADD vs UPDATE vs semantically unchanged float)
+        let div_diff =
+            compute_apply_profile_diff(StrategyProfile::V3MedS1Diversified, &db_cfg, false);
+        let div_by_key: BTreeMap<&str, &SyncRoadmapDiffItem> = div_diff
+            .changes
+            .iter()
+            .map(|c| (c.key.as_str(), c))
+            .collect();
+        assert_eq!(div_by_key["s1_momentum_horizon_mode"].action, "ADD");
+        assert_eq!(
+            div_by_key["s1_momentum_horizon_mode"].target_value,
+            "medium"
+        );
+        assert_eq!(div_by_key["s1_carry_mom_budget"].action, "UPDATE");
+        assert_eq!(div_by_key["s1_carry_mom_budget"].target_value, "1.00");
+        assert_eq!(div_by_key["max_single_asset_weight"].target_value, "0.18");
+        assert!(!div_by_key.contains_key("corr_cluster_max_corr_threshold"));
+        assert!(!div_by_key.contains_key("execution_mode"));
+        assert!(!div_by_key.contains_key("paper_market_data_source"));
+
+        // Verify V3MedS1WithXyz enables HIP-3 xyz and raises position slots to 10
+        let xyz_diff = compute_apply_profile_diff(StrategyProfile::V3MedS1WithXyz, &db_cfg, false);
+        let xyz_by_key: BTreeMap<&str, &SyncRoadmapDiffItem> = xyz_diff
+            .changes
+            .iter()
+            .map(|c| (c.key.as_str(), c))
+            .collect();
+        assert_eq!(xyz_by_key["enable_hip3_xyz_tradfi"].action, "UPDATE");
+        assert_eq!(xyz_by_key["enable_hip3_xyz_tradfi"].target_value, "true");
+        assert_eq!(xyz_by_key["max_open_positions"].target_value, "10");
+
+        // Idempotence after applying profile in-memory: 0 diffs and protected keys stay intact
+        StrategyProfile::V3MedS1WithXyz.apply_to(&mut db_cfg);
+        let after = compute_apply_profile_diff(StrategyProfile::V3MedS1WithXyz, &db_cfg, false);
+        assert!(after.changes.is_empty());
+        assert_eq!(after.unchanged_keys, after.total_profile_keys);
+        assert_eq!(db_cfg.get_str("execution_mode", ""), "LIVE");
+        assert_eq!(db_cfg.get_str("paper_market_data_source", ""), "mainnet");
+        assert_eq!(db_cfg.get_str("private_key", ""), "super_secret_pk");
+    }
+
+    #[test]
+    fn test_v30_backtest_profile_and_enable_hip3_xyz_precedence() {
+        let base = || BacktestRunOptions {
+            days: 14,
+            source: BacktestSource::Synthetic,
+            timeframe: BacktestTimeframe::H4,
+            max_assets: 30,
+            warmup_bars: 72,
+            risk_tier: None,
+            equity: None,
+            profit_gate: None,
+            max_open_positions: None,
+            min_entry_interval_sec: None,
+            stagnation_hours: None,
+            risk_per_trade_pct: None,
+            save_dataset: None,
+            load_dataset: None,
+            eval_start_ms: None,
+            eval_end_ms: None,
+            walk_forward_folds: None,
+            train_days: 14,
+            test_days: 7,
+            sensitivity_grid: false,
+            regime_budget_mult: None,
+            exit_confirm_bars: None,
+            suppress_flips: None,
+            net_exposure_cap: None,
+            maker_first_entries: None,
+            funding_timing: None,
+            max_entries_per_bar: None,
+            chop_exit_counter_breadth: None,
+            chop_short_exit_breadth: None,
+            regime_confirm_bars: None,
+            max_entry_72h_ext: None,
+            cost_stress_suite: false,
+            capacity_curve: false,
+            compare_carry: false,
+            beta_mode: None,
+            compare_beta_modes: false,
+            trials: 1,
+            fee_tier: None,
+            maker_rebate_bps: None,
+            maker_volume_share_pct: None,
+            s1_horizon_mode: None,
+            corr_cluster_threshold: None,
+            corr_cluster_max_same_side: None,
+            carry_min_pair_corr: None,
+            enable_corr_cluster_div: None,
+            profile: None,
+            enable_hip3_xyz: None,
+        };
+
+        // 1. Profile alone applies canonical MedS1_pos6_cap75_k2 settings
+        let mut cfg_profile_only = ConfigMap::from_defaults();
+        let opts_profile_only = BacktestRunOptions {
+            profile: Some("MedS1_pos6_cap75_k2".to_string()),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_profile_only, &opts_profile_only).unwrap();
+        assert_eq!(
+            cfg_profile_only.get_str("s1_momentum_horizon_mode", ""),
+            "medium"
+        );
+        assert_eq!(cfg_profile_only.get_usize("max_open_positions", 0), 6);
+        assert!(
+            (cfg_profile_only.get_f64("corr_cluster_max_corr_threshold", -1.0) - 0.75).abs() < 1e-9
+        );
+        assert_eq!(
+            cfg_profile_only.get_usize("corr_cluster_max_same_side", 0),
+            2
+        );
+        assert!((cfg_profile_only.get_f64("max_single_asset_weight", -1.0) - 0.18).abs() < 1e-9);
+        assert!(!cfg_profile_only.get_bool("enable_hip3_xyz_tradfi", true));
+
+        // 2. Explicit CLI flags override profile values (profile runs BEFORE explicit flags)
+        let mut cfg_overridden = ConfigMap::from_defaults();
+        let opts_overridden = BacktestRunOptions {
+            profile: Some("v3-meds1-diversified".to_string()),
+            max_open_positions: Some(9),
+            corr_cluster_threshold: Some(0.85),
+            corr_cluster_max_same_side: Some(3),
+            enable_hip3_xyz: Some(true),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_overridden, &opts_overridden).unwrap();
+        // Profile-only key preserved:
+        assert_eq!(
+            cfg_overridden.get_str("s1_momentum_horizon_mode", ""),
+            "medium"
+        );
+        assert!((cfg_overridden.get_f64("s1_carry_mom_budget", -1.0) - 1.00).abs() < 1e-9);
+        // Explicit flags win over profile:
+        assert_eq!(cfg_overridden.get_usize("max_open_positions", 0), 9);
+        assert!(
+            (cfg_overridden.get_f64("corr_cluster_max_corr_threshold", -1.0) - 0.85).abs() < 1e-9
+        );
+        assert_eq!(cfg_overridden.get_usize("corr_cluster_max_same_side", 0), 3);
+        assert!(cfg_overridden.get_bool("enable_hip3_xyz_tradfi", false));
+
+        // 3. Explicit --enable-hip3-xyz false overrides v3-meds1-with-xyz profile's true
+        let mut cfg_xyz_disabled = ConfigMap::from_defaults();
+        let opts_xyz_disabled = BacktestRunOptions {
+            profile: Some("v3-meds1-with-xyz".to_string()),
+            enable_hip3_xyz: Some(false),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_xyz_disabled, &opts_xyz_disabled).unwrap();
+        assert_eq!(cfg_xyz_disabled.get_usize("max_open_positions", 0), 10);
+        assert!(!cfg_xyz_disabled.get_bool("enable_hip3_xyz_tradfi", true));
+    }
+
+    #[test]
+    fn test_v30_backtest_sleeves_summary_includes_s5_tradfi_when_active() {
+        let mut rep = BacktestEngine::from_config_map(&ConfigMap::from_defaults(), 5)
+            .run_default_simulation()
+            .unwrap();
+        rep.s1_attribution_usdc = 100.0;
+        rep.s2_attribution_usdc = -12.5;
+        rep.s3_attribution_usdc = 4.25;
+        rep.s4_attribution_usdc = 7.75;
+        rep.s5_attribution_usdc = 0.0;
+        rep.sleeve_breakdown.remove("S5");
+
+        let without_s5 = format_backtest_sleeves_summary(&rep);
+        assert_eq!(
+            without_s5,
+            "Sleeves : S1 Carry-Mom $+100.00 | S2 Trend $-12.50 | S3 Event $+4.25 | S4 Carry $+7.75"
+        );
+
+        rep.s5_attribution_usdc = 42.5;
+        let with_s5_pnl = format_backtest_sleeves_summary(&rep);
+        assert_eq!(
+            with_s5_pnl,
+            "Sleeves : S1 Carry-Mom $+100.00 | S2 Trend $-12.50 | S3 Event $+4.25 | S4 Carry $+7.75 | S5 TradFi $+42.50"
+        );
+
+        rep.s5_attribution_usdc = 0.0;
+        rep.sleeve_breakdown
+            .insert("S5".to_string(), Default::default());
+        let with_s5_breakdown = format_backtest_sleeves_summary(&rep);
+        assert!(with_s5_breakdown.ends_with("| S5 TradFi $+0.00"));
     }
 }

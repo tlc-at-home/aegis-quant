@@ -459,7 +459,7 @@ WHERE a.is_core_eligible = 1 OR ABS(s.w_s2_trend_breakout) > 0.000001
 ORDER BY ABS(s.w_s2_trend_breakout) DESC, s.s2_vol_surge_ratio DESC;
 
 -- View 6: v_assets_sleeve_s3 (Sleeve 3: Live Capitulation Flush & Funding Dislocation Harvester)
--- Excludes Sleeve 4 CARRY_PAIR weights/triggers so Sleeve 3 and Sleeve 4 never double-count.
+-- Excludes Sleeve 4 CARRY_PAIR and Sleeve 5 TRADFI_REV_CARRY weights/triggers so S3/S4/S5 never double-count.
 CREATE OR REPLACE VIEW v_assets_sleeve_s3 AS
 SELECT
     a.id AS asset_id,
@@ -472,11 +472,11 @@ SELECT
     s.s3_funding_zscore,
     s.s3_flush_atr_mult,
     CASE
-        WHEN COALESCE(s.event_trigger, '') = 'CARRY_PAIR' THEN 0.00000000
+        WHEN COALESCE(s.event_trigger, '') IN ('CARRY_PAIR', 'TRADFI_REV_CARRY') THEN 0.00000000
         ELSE s.w_s3_event_reversion
     END AS w_s3_event_reversion,
     CASE
-        WHEN COALESCE(s.event_trigger, '') = 'CARRY_PAIR' THEN NULL
+        WHEN COALESCE(s.event_trigger, '') IN ('CARRY_PAIR', 'TRADFI_REV_CARRY') THEN NULL
         ELSE s.event_trigger
     END AS event_trigger,
     s.target_weight,
@@ -485,10 +485,13 @@ SELECT
 FROM sleeve_signals s
 INNER JOIN exchange_assets a ON a.id = s.asset_id
 WHERE a.is_event_eligible = 1
-   OR (ABS(s.w_s3_event_reversion) > 0.000001 AND COALESCE(s.event_trigger, '') != 'CARRY_PAIR')
+   OR (
+       ABS(s.w_s3_event_reversion) > 0.000001
+       AND COALESCE(s.event_trigger, '') NOT IN ('CARRY_PAIR', 'TRADFI_REV_CARRY')
+   )
 ORDER BY ABS(
     CASE
-        WHEN COALESCE(s.event_trigger, '') = 'CARRY_PAIR' THEN 0.00000000
+        WHEN COALESCE(s.event_trigger, '') IN ('CARRY_PAIR', 'TRADFI_REV_CARRY') THEN 0.00000000
         ELSE s.w_s3_event_reversion
     END
 ) DESC, s.s3_funding_zscore ASC;

@@ -505,7 +505,14 @@ impl PriorityMonitor {
 
         // Phase 1: Short lock snapshot of config, watchlist, and working orders
         let mut initial_ordered_err: Option<String> = None;
-        let (cfg, watchlist, initial_ordered, initial_has_held, is_live_exchange) = {
+        let (
+            cfg,
+            watchlist,
+            initial_ordered,
+            initial_has_held,
+            is_live_exchange,
+            is_live_market_data,
+        ) = {
             let _guard = acquire_execution_lock();
             let cfg = self.db.load_config()?;
             let watchlist = self.db.get_priority_watchlist()?;
@@ -523,16 +530,43 @@ impl PriorityMonitor {
                 .map(|v| !v.is_empty())
                 .unwrap_or(true);
             let is_live_exchange = crate::engine::is_live_exchange_active(&self.db, &cfg);
-            (cfg, watchlist, ordered, has_held, is_live_exchange)
+            let is_live_market_data = crate::engine::is_live_market_data_active(&self.db, &cfg);
+            (
+                cfg,
+                watchlist,
+                ordered,
+                has_held,
+                is_live_exchange,
+                is_live_market_data,
+            )
         };
 
         // Phase 2: Unlocked surveillance reads (`allMids` + single shared `clearinghouseState`)
         // Prefer fresh WsStateCache frames, falling back transparently to REST when stale/disconnected.
-        let mids_opt = if !watchlist.is_empty() && is_live_exchange {
-            self.ws_cache
-                .as_ref()
-                .and_then(|c| c.get_fresh_all_mids())
-                .or_else(|| self.http.fetch_all_mids(&cfg).ok())
+        let mids_opt = if !watchlist.is_empty() && is_live_market_data {
+            if let Some(ws_mids) = self.ws_cache.as_ref().and_then(|c| c.get_fresh_all_mids()) {
+                Some(ws_mids)
+            } else {
+                let mut rest_mids = self.http.fetch_all_mids(&cfg).ok();
+                if cfg.get_bool("enable_hip3_xyz_tradfi", false)
+                    && !crate::http_client::is_market_data_testnet(&cfg)
+                {
+                    let dex_raw = cfg.get_str("hip3_tradfi_dex_name", "xyz");
+                    let dex = if dex_raw.trim().is_empty() {
+                        "xyz"
+                    } else {
+                        dex_raw.trim()
+                    };
+                    if let Ok(dex_mids) = self.http.fetch_all_mids_for_dex(dex, &cfg) {
+                        if !dex_mids.is_empty() {
+                            rest_mids
+                                .get_or_insert_with(std::collections::HashMap::new)
+                                .extend(dex_mids);
+                        }
+                    }
+                }
+                rest_mids
+            }
         } else {
             None
         };
@@ -565,12 +599,15 @@ impl PriorityMonitor {
                 let mid_updates: Vec<(i64, f64)> = watchlist
                     .iter()
                     .filter_map(|item| {
-                        mids.get(&item.coin).copied().and_then(|live_mid| {
-                            (live_mid.is_finite()
-                                && live_mid > 0.0
-                                && (live_mid - item.mid_price).abs() > 1e-12)
-                                .then_some((item.asset_id, live_mid))
-                        })
+                        mids.get(&item.coin)
+                            .or_else(|| mids.get(&item.coin.to_ascii_uppercase()))
+                            .copied()
+                            .and_then(|live_mid| {
+                                (live_mid.is_finite()
+                                    && live_mid > 0.0
+                                    && (live_mid - item.mid_price).abs() > 1e-12)
+                                    .then_some((item.asset_id, live_mid))
+                            })
                     })
                     .collect();
                 if let Err(e) = self.db.update_assets_live_mid_batch(&mid_updates) {

@@ -173,6 +173,27 @@ pub struct SleeveS4AssetView {
     pub updated_at_ms: i64,
 }
 
+/// Derived Sleeve 5 View (`v_assets_sleeve_s5`): HIP-3 TradFi Reversion, Carry & 7d Trend
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleeveS5AssetView {
+    pub asset_id: i64,
+    pub symbol: String,
+    pub coin: String,
+    pub mark_price: f64,
+    pub day_volume_usdc: f64,
+    pub open_interest_usdc: f64,
+    pub max_leverage: f64,
+    pub funding_rate_hourly: f64,
+    pub funding_apr_pct: f64,
+    pub annualized_vol: f64,
+    pub market_beta: f64,
+    pub w_s5_tradfi: f64,
+    pub event_trigger: Option<String>,
+    pub target_weight: f64,
+    pub current_weight: f64,
+    pub updated_at_ms: i64,
+}
+
 /// View 7: `v_priority_watchlist` (All assets under 1-Second High-Frequency Surveillance)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriorityWatchView {

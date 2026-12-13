@@ -12,13 +12,13 @@ use crate::breadth::{
     effective_breadth_anchor_price, MarketBreadthSnapshot, RegimeGateConfig, RegimeGateState,
 };
 use crate::liquidity::{
-    count_trailing_active_bars, evaluate_asset_liquidity_quality_with_bar_stats,
-    AssetLiquidityQuality, ATR_LOOKBACK_PERIOD,
+    count_trailing_active_bars, evaluate_asset_liquidity_quality_with_bar_stats_and_floor,
+    AssetLiquidityQuality, ATR_LOOKBACK_PERIOD, DEFAULT_TRADFI_MIN_RAW_ATR_BPS,
 };
 use aegis_core::indicators::{
     compute_annualized_vol_from_bars, compute_unfloored_atr, infer_bar_hours, timeframe_to_ms,
 };
-use aegis_core::{round_dp, ExchangeAsset, OhlcvBar};
+use aegis_core::{is_hip3_tradfi_coin, round_dp, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -598,6 +598,15 @@ pub struct BarCloseCache {
     /// In-memory Sleeve 4 carry leg state (entry spread, adverse-spread clock) keyed by asset id.
     #[serde(default)]
     pub carry_pair_state: HashMap<i64, CarryLegState>,
+    /// Cached trailing pairwise return correlations (refreshed causally at most once per 24h bar advance).
+    #[serde(skip)]
+    pub(crate) corr_cache_ts_ms: i64,
+    #[serde(skip)]
+    pub(crate) corr_cache_lookback_days: u32,
+    #[serde(skip)]
+    pub(crate) corr_cache_asset_ids: Vec<i64>,
+    #[serde(skip)]
+    pub(crate) corr_map: HashMap<(i64, i64), f64>,
 }
 
 /// Per-leg Sleeve 4 carry state tracked across cycles so held legs can be recognised and exited
@@ -940,7 +949,13 @@ pub(crate) fn compute_market_beta_from_map(
                 var_b += db * db;
             }
             if var_b > 1e-10 {
-                let beta = (cov / var_b).clamp(0.15, 2.80);
+                let min_beta =
+                    if is_hip3_tradfi_coin(&asset.coin) || is_hip3_tradfi_coin(&asset.symbol) {
+                        -2.00
+                    } else {
+                        0.15
+                    };
+                let beta = (cov / var_b).clamp(min_beta, 2.80);
                 return Some(round_dp(beta, 4));
             }
         }
@@ -950,6 +965,9 @@ pub(crate) fn compute_market_beta_from_map(
 
 #[inline]
 pub(crate) fn fallback_beta(asset: &ExchangeAsset) -> f64 {
+    if is_hip3_tradfi_coin(&asset.coin) || is_hip3_tradfi_coin(&asset.symbol) {
+        return 0.25;
+    }
     let default_beta = match asset.coin.as_str() {
         "ETH" => 1.12,
         "SOL" | "HYPE" | "SUI" | "AVAX" | "INJ" | "TAO" => 1.35,
@@ -1052,6 +1070,25 @@ impl CycleFeatureCache {
         bar_cache: &mut BarCloseCache,
         wall_clock_normalize_indicators: bool,
     ) -> Self {
+        Self::build_with_tradfi_options(
+            assets,
+            bars_by_asset,
+            bar_cache,
+            wall_clock_normalize_indicators,
+            DEFAULT_TRADFI_MIN_RAW_ATR_BPS,
+        )
+    }
+
+    /// Builds all shared per-cycle features with an explicit HIP-3 TradFi 4h ATR quality floor
+    /// (`tradfi_min_raw_atr_bps`) while keeping crypto breadth, funding, and efficiency ratio
+    /// isolated from HIP-3 TradFi instruments.
+    pub fn build_with_tradfi_options<B: AsRef<[OhlcvBar]>>(
+        assets: &[ExchangeAsset],
+        bars_by_asset: &HashMap<i64, B>,
+        bar_cache: &mut BarCloseCache,
+        wall_clock_normalize_indicators: bool,
+        tradfi_min_raw_atr_bps: f64,
+    ) -> Self {
         let btc_bars: &[OhlcvBar] = assets
             .iter()
             .find(|a| {
@@ -1097,7 +1134,7 @@ impl CycleFeatureCache {
                     .unwrap_or(0.0)
             };
 
-            let quality = evaluate_asset_liquidity_quality_with_bar_stats(
+            let quality = evaluate_asset_liquidity_quality_with_bar_stats_and_floor(
                 asset,
                 cached.bars_len,
                 cached.last_bar_close,
@@ -1105,6 +1142,7 @@ impl CycleFeatureCache {
                 cached.active_bars,
                 cached.window_bars,
                 cached.bar_hours,
+                tradfi_min_raw_atr_bps,
             );
 
             let safe_ref = if live_px.is_finite() && live_px > 0.0 {
@@ -1173,7 +1211,9 @@ impl CycleFeatureCache {
                 12,
             );
 
-            if (asset.is_core_eligible || asset.is_event_eligible)
+            let is_tradfi = is_hip3_tradfi_coin(&asset.coin) || is_hip3_tradfi_coin(&asset.symbol);
+            if !is_tradfi
+                && (asset.is_core_eligible || asset.is_event_eligible)
                 && asset.day_volume_usdc.is_finite()
                 && asset.day_volume_usdc > 0.0
             {
@@ -1729,5 +1769,104 @@ mod tests {
         cache.clear();
         assert!(cache.oi_history(7).is_none());
         assert!(cache.carry_pair_state.is_empty());
+    }
+
+    #[test]
+    fn test_hip3_tradfi_negative_btc_beta_fallback_and_crypto_breadth_isolation() {
+        // BTC oscillates +/- 2% per 4h bar; xyz:BRENTOIL moves at -0.25x BTC (negative beta),
+        // while a native crypto token with the same negative series stays clamped to +0.15.
+        let mut btc_closes = vec![100_000.0];
+        let mut oil_closes = vec![75.0];
+        let mut neg_crypto_closes = vec![50.0];
+        let rets: [f64; 20] = [
+            0.02, -0.015, 0.025, -0.02, 0.018, -0.022, 0.03, -0.01, 0.015, -0.025, 0.02, 0.01,
+            -0.018, 0.024, -0.012, 0.021, 0.015, 0.012, 0.014, 0.016,
+        ];
+        for &r in &rets {
+            btc_closes.push(*btc_closes.last().unwrap() * r.exp());
+            oil_closes.push(*oil_closes.last().unwrap() * (-0.25 * r).exp());
+            neg_crypto_closes.push(*neg_crypto_closes.last().unwrap() * (-0.25 * r).exp());
+        }
+
+        let btc = mk_asset(1, "BTC", *btc_closes.last().unwrap(), 100_000_000.0, 40.0);
+        let mut eth = mk_asset(2, "ETH", 3_100.0, 50_000_000.0, 25.0);
+        eth.funding_rate_hourly = 0.00004;
+        let mut sol = mk_asset(3, "SOL", 160.0, 30_000_000.0, 20.0);
+        sol.funding_rate_hourly = 0.00002;
+        let neg_crypto = mk_asset(
+            4,
+            "NEGALT",
+            *neg_crypto_closes.last().unwrap(),
+            10_000_000.0,
+            20.0,
+        );
+        let mut oil = mk_asset(
+            101,
+            "xyz:BRENTOIL",
+            *oil_closes.last().unwrap(),
+            20_000_000.0,
+            20.0,
+        );
+        oil.funding_rate_hourly = -0.00050; // extreme funding must NOT contaminate crypto avg_eligible_funding
+        let mut nvda = mk_asset(102, "xyz:NVDA", 120.0, 25_000_000.0, 20.0);
+        nvda.funding_rate_hourly = 0.00090;
+
+        let eth_closes: Vec<f64> = (0..21).map(|i| 3_000.0 + i as f64 * 5.0).collect();
+        let sol_closes: Vec<f64> = (0..21).map(|i| 150.0 + i as f64 * 0.5).collect();
+        // Steeply falling xyz:NVDA series that would pull crypto breadth down if not isolated
+        let nvda_bear_closes: Vec<f64> = (0..21).map(|i| 150.0 - i as f64 * 1.5).collect();
+
+        let mut bars_crypto = HashMap::new();
+        bars_crypto.insert(1, mk_series(1, "4h", 14_400_000, &btc_closes));
+        bars_crypto.insert(2, mk_series(2, "4h", 14_400_000, &eth_closes));
+        bars_crypto.insert(3, mk_series(3, "4h", 14_400_000, &sol_closes));
+        bars_crypto.insert(4, mk_series(4, "4h", 14_400_000, &neg_crypto_closes));
+
+        let mut bars_combined = bars_crypto.clone();
+        bars_combined.insert(101, mk_series(101, "4h", 14_400_000, &oil_closes));
+        bars_combined.insert(102, mk_series(102, "4h", 14_400_000, &nvda_bear_closes));
+
+        let mut cache_crypto = BarCloseCache::new();
+        let fc_crypto = CycleFeatureCache::build_with_tradfi_options(
+            &[btc.clone(), eth.clone(), sol.clone(), neg_crypto.clone()],
+            &bars_crypto,
+            &mut cache_crypto,
+            true,
+            12.0,
+        );
+
+        let mut cache_combined = BarCloseCache::new();
+        let fc_combined = CycleFeatureCache::build_with_tradfi_options(
+            &[btc, eth, sol, neg_crypto, oil.clone(), nvda.clone()],
+            &bars_combined,
+            &mut cache_combined,
+            true,
+            12.0,
+        );
+
+        // 1. Negative BTC beta preserved on xyz:BRENTOIL (-0.25), clamped to +0.15 on native crypto
+        let oil_beta = fc_combined.per_asset[&101].market_beta;
+        let neg_crypto_beta = fc_combined.per_asset[&4].market_beta;
+        assert!(
+            (oil_beta - (-0.25)).abs() < 0.02,
+            "xyz:BRENTOIL should preserve negative BTC beta ~ -0.25, got {oil_beta}"
+        );
+        assert!(
+            (neg_crypto_beta - 0.15).abs() < 1e-6,
+            "Native crypto beta must remain clamped to [0.15, 2.80], got {neg_crypto_beta}"
+        );
+
+        // 2. Fallback beta defaults to 0.25 for HIP-3 TradFi vs 1.25 for generic native crypto
+        assert!((fallback_beta(&nvda) - 0.25).abs() < 1e-9);
+        assert!((fallback_beta(&mk_asset(99, "XYZALT", 10.0, 1e6, 20.0)) - 1.25).abs() < 1e-9);
+
+        // 3. Crypto breadth, eligible_coin_count, avg_eligible_funding, and univ_er_12h are completely isolated
+        assert_eq!(
+            fc_combined.eligible_coin_count,
+            fc_crypto.eligible_coin_count
+        );
+        assert!((fc_combined.prelim_breadth_bull - fc_crypto.prelim_breadth_bull).abs() < 1e-12);
+        assert!((fc_combined.avg_eligible_funding - fc_crypto.avg_eligible_funding).abs() < 1e-12);
+        assert_eq!(fc_combined.univ_er_12h, fc_crypto.univ_er_12h);
     }
 }

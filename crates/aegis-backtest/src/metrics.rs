@@ -416,6 +416,9 @@ pub fn compute_backtest_report(
     for label in ["S1", "S2", "S3", "S4"] {
         sleeve_breakdown.entry(label.to_string()).or_default();
     }
+    if config.allocator.tradfi_sleeve.enabled || state.s5_attribution_usdc.abs() > 1e-6 {
+        sleeve_breakdown.entry("S5".to_string()).or_default();
+    }
     for attr in sleeve_breakdown.values_mut() {
         attr.win_rate_pct = if attr.trade_count > 0 {
             round_dp(
@@ -459,6 +462,7 @@ pub fn compute_backtest_report(
         s2_attribution_usdc: round_dp(state.s2_attribution_usdc, 2),
         s3_attribution_usdc: round_dp(state.s3_attribution_usdc, 2),
         s4_attribution_usdc: round_dp(state.s4_attribution_usdc, 2),
+        s5_attribution_usdc: round_dp(state.s5_attribution_usdc, 2),
         sleeve_breakdown,
         deflated_sharpe_ratio,
         survivorship_bias_warning: Some(SURVIVORSHIP_BIAS_WARNING.to_string()),

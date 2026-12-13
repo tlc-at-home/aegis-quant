@@ -5,7 +5,7 @@
 //! `"<COIN>-USDC"`, updates `exchange_assets`, expires finished cooldowns in
 //! `asset_cooldowns`, and incrementally refreshes 1h/4h OHLCV bars (`R14-H4`, `P0-Liq`).
 
-use crate::http_client::{is_testnet_configured, HyperliquidHttpClient, RequestOptions};
+use crate::http_client::{is_market_data_testnet, HyperliquidHttpClient, RequestOptions};
 use crate::signing::infer_tick_size;
 use crate::ws_client::{
     build_ws_subscription_set_from_assets, WsActiveAssetCtx, WsStateCache, WsSubscriptionSet,
@@ -13,8 +13,8 @@ use crate::ws_client::{
 };
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
-    normalize_hyperliquid_symbol, now_ms, parse_hl_f64, parse_hl_f64_opt, parse_hl_i64_opt,
-    round_dp, ConfigMap, ExchangeAsset, Result,
+    hip3_dex_prefix, is_hip3_tradfi_coin, normalize_hyperliquid_symbol, now_ms, parse_hl_f64,
+    parse_hl_f64_opt, parse_hl_i64_opt, round_dp, ConfigMap, ExchangeAsset, Result,
 };
 use aegis_db::{AssetUpsertInput, BarUpsertInput, DatabaseManager};
 use parking_lot::Mutex;
@@ -36,6 +36,7 @@ const FUNDING_HISTORY_RETRY_MS: i64 = 60_000;
 const FUNDING_HISTORY_LOOKBACK_MS: i64 = 72 * 3_600_000;
 const MAX_FUNDING_HISTORY_ASSETS_PER_3S_TICK: usize = 2;
 const PREDICTED_FUNDINGS_TTL_MS: i64 = 60_000;
+const HIP3_PERP_DEX_INDEX_TTL_MS: i64 = 3_600_000;
 
 /// Resolves the hourly funding rate to store on an ingested candle bar:
 /// - Preserves any explicit non-zero `f` reported by the candle payload.
@@ -194,7 +195,7 @@ fn finalize_asset_upsert_inputs(
     prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
     active_symbols: Option<&HashSet<String>>,
 ) -> Vec<AssetUpsertInput> {
-    let is_testnet = is_testnet_configured(cfg);
+    let is_testnet = is_market_data_testnet(cfg);
     let (core_min_vol, event_min_vol, core_min_oi, event_min_oi) = if is_testnet {
         (
             cfg.get_f64("testnet_core_min_day_volume_usdc", 50_000.0)
@@ -217,6 +218,12 @@ fn finalize_asset_upsert_inputs(
                 .max(0.0),
         )
     };
+    let tradfi_min_vol = cfg
+        .get_f64("tradfi_min_day_volume_usdc", 500_000.0)
+        .max(0.0);
+    let tradfi_min_oi = cfg
+        .get_f64("tradfi_min_open_interest_usdc", 100_000.0)
+        .max(0.0);
     let exit_mult = cfg
         .get_f64("eligibility_exit_hysteresis_mult", 0.75)
         .clamp(0.50, 1.00);
@@ -230,6 +237,12 @@ fn finalize_asset_upsert_inputs(
             .map(|(sym, _)| sym)
             .unwrap_or_else(|_| format!("{}-USDC", p.coin.to_ascii_uppercase()));
         let sym_upper = sym_key.to_ascii_uppercase();
+        let (eff_core_min_vol, eff_event_min_vol, eff_core_min_oi, eff_event_min_oi) =
+            if is_hip3_tradfi_coin(&sym_key) {
+                (tradfi_min_vol, tradfi_min_vol, tradfi_min_oi, tradfi_min_oi)
+            } else {
+                (core_min_vol, event_min_vol, core_min_oi, event_min_oi)
+            };
         let (was_core, was_event) = prev_eligibility
             .and_then(|m| m.get(&sym_key).or_else(|| m.get(&sym_upper)))
             .copied()
@@ -243,21 +256,21 @@ fn finalize_asset_upsert_inputs(
 
         let passes_core_liquidity = if had_core {
             has_live_volume
-                && p.day_volume_usdc >= core_min_vol * exit_mult
-                && p.open_interest_usdc >= core_min_oi * exit_mult
+                && p.day_volume_usdc >= eff_core_min_vol * exit_mult
+                && p.open_interest_usdc >= eff_core_min_oi * exit_mult
         } else {
             has_live_volume
-                && p.day_volume_usdc >= core_min_vol
-                && p.open_interest_usdc >= core_min_oi
+                && p.day_volume_usdc >= eff_core_min_vol
+                && p.open_interest_usdc >= eff_core_min_oi
         };
         let passes_event_liquidity = if had_event {
             has_live_volume
-                && p.day_volume_usdc >= event_min_vol * exit_mult
-                && p.open_interest_usdc >= event_min_oi * exit_mult
+                && p.day_volume_usdc >= eff_event_min_vol * exit_mult
+                && p.open_interest_usdc >= eff_event_min_oi * exit_mult
         } else {
             has_live_volume
-                && p.day_volume_usdc >= event_min_vol
-                && p.open_interest_usdc >= event_min_oi
+                && p.day_volume_usdc >= eff_event_min_vol
+                && p.open_interest_usdc >= eff_event_min_oi
         };
         let is_core = passes_core_liquidity;
         let is_event = is_core || passes_event_liquidity;
@@ -325,6 +338,7 @@ pub struct MarketWatcher {
     last_funding_backfill_ms: Arc<Mutex<HashMap<i64, i64>>>,
     cached_predicted_fundings: Arc<Mutex<(i64, HashMap<String, f64>)>>,
     cached_asset_premiums: Arc<Mutex<HashMap<String, f64>>>,
+    cached_hip3_dex_indices: Arc<Mutex<HashMap<String, (u32, i64)>>>,
     ws_cache: Option<Arc<WsStateCache>>,
     ws_sub_tx: Option<Arc<tokio::sync::watch::Sender<WsSubscriptionSet>>>,
 }
@@ -339,8 +353,77 @@ impl MarketWatcher {
             last_funding_backfill_ms: Arc::new(Mutex::new(HashMap::new())),
             cached_predicted_fundings: Arc::new(Mutex::new((0, HashMap::new()))),
             cached_asset_premiums: Arc::new(Mutex::new(HashMap::new())),
+            cached_hip3_dex_indices: Arc::new(Mutex::new(HashMap::new())),
             ws_cache: None,
             ws_sub_tx: None,
+        }
+    }
+
+    /// Returns `true` when `(asset_id, timeframe)` is due for a candle REST refresh under
+    /// split TTLs (`1h` = 300s, `4h` = 900s) or 15s post-boundary triggers.
+    pub fn is_candle_sync_due_for_asset(&self, asset_id: i64, timeframe: &str, now: i64) -> bool {
+        let tf = timeframe.trim();
+        let tf_ms = timeframe_to_ms(tf).unwrap_or(14_400_000);
+        let ttl_ms = if tf == "1h" {
+            CANDLE_1H_TTL_MS
+        } else {
+            CANDLE_4H_TTL_MS
+        };
+        let last = self
+            .last_bar_sync_ms
+            .lock()
+            .get(&(asset_id, tf.to_string()))
+            .copied();
+        is_timeframe_sync_due(last, now, tf_ms, ttl_ms)
+    }
+
+    /// Marks `(asset_id, timeframe)` as synced at `ts_ms` so newly listed coins with fewer than
+    /// `fetch_limit` bars do not hammer REST every 3s during extended 4h warmup.
+    pub fn mark_candle_synced(&self, asset_id: i64, timeframe: &str, ts_ms: i64) {
+        self.last_bar_sync_ms
+            .lock()
+            .insert((asset_id, timeframe.trim().to_string()), ts_ms);
+    }
+
+    fn resolve_hip3_dex_index(&self, dex: &str, now: i64, cfg: &ConfigMap) -> Option<u32> {
+        let dex_key = dex.trim().to_ascii_lowercase();
+        if dex_key.is_empty() {
+            return None;
+        }
+        {
+            let guard = self.cached_hip3_dex_indices.lock();
+            if let Some(&(idx, fetched_at)) = guard.get(&dex_key) {
+                if now >= fetched_at && now.saturating_sub(fetched_at) < HIP3_PERP_DEX_INDEX_TTL_MS
+                {
+                    return Some(idx);
+                }
+            }
+        }
+        match self.http.fetch_perp_dex_index(&dex_key, cfg) {
+            Ok(Some(idx)) => {
+                self.cached_hip3_dex_indices
+                    .lock()
+                    .insert(dex_key, (idx, now));
+                Some(idx)
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    dex = %dex_key,
+                    "HIP-3 builder DEX not found in Hyperliquid perpDexs response"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::debug!(
+                    dex = %dex_key,
+                    error = %err,
+                    "Failed fetching Hyperliquid perpDexs for HIP-3 asset index offset"
+                );
+                self.cached_hip3_dex_indices
+                    .lock()
+                    .get(&dex_key)
+                    .map(|&(idx, _)| idx)
+            }
         }
     }
 
@@ -381,7 +464,7 @@ impl MarketWatcher {
         live_connected: bool,
         cfg: &ConfigMap,
     ) -> usize {
-        if !live_connected || !crate::engine::is_live_exchange_active(&self.db, cfg) {
+        if !live_connected || !crate::engine::is_live_market_data_active(&self.db, cfg) {
             return 0;
         }
         {
@@ -585,10 +668,11 @@ impl MarketWatcher {
             }
         }
 
+        let (fetch_4h, _) = crate::engine::required_4h_candle_limits(&cfg);
         let bars_refreshed = self
             .refresh_bars_for_eligible_assets(
                 MAX_CANDLE_ASSETS_PER_3S_TICK,
-                72,
+                fetch_4h,
                 live_connected,
                 &cfg,
             )
@@ -630,7 +714,7 @@ impl MarketWatcher {
         prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
         active_symbols: Option<&HashSet<String>>,
     ) -> Option<Vec<AssetUpsertInput>> {
-        if !crate::engine::is_live_exchange_active(&self.db, cfg) {
+        if !crate::engine::is_live_market_data_active(&self.db, cfg) {
             return None;
         }
         let now = now_ms();
@@ -649,9 +733,14 @@ impl MarketWatcher {
             && (ws_mids.is_some() || ws_ctxs.is_some());
 
         let existing_assets = self.db.list_exchange_assets().unwrap_or_default();
+        let hip3_enabled =
+            cfg.get_bool("enable_hip3_xyz_tradfi", false) && !is_market_data_testnet(cfg);
+        let missing_hip3_assets =
+            hip3_enabled && !existing_assets.iter().any(|a| is_hip3_tradfi_coin(&a.coin));
         let last_meta_ms = *self.last_meta_rest_poll_ms.lock();
         if ws_market_fresh
             && !existing_assets.is_empty()
+            && !missing_hip3_assets
             && last_meta_ms > 0
             && now.saturating_sub(last_meta_ms) < META_UNIVERSE_DISCOVERY_INTERVAL_MS
         {
@@ -686,10 +775,7 @@ impl MarketWatcher {
         };
         *self.last_meta_rest_poll_ms.lock() = now;
 
-        let premiums = parse_asset_premiums_from_meta(&meta_ctxs);
-        if !premiums.is_empty() {
-            *self.cached_asset_premiums.lock() = premiums;
-        }
+        let mut premiums = parse_asset_premiums_from_meta(&meta_ctxs);
 
         let has_ctx_mids = meta_ctxs
             .as_array()
@@ -699,21 +785,74 @@ impl MarketWatcher {
                 ctxs.iter()
                     .any(|c| parse_hl_f64_opt(c.get("midPx")).is_some_and(|p| p > 0.0))
             });
-        let mids = if let Some(m) = ws_mids {
-            m
+        let mids = if let Some(ref m) = ws_mids {
+            m.clone()
         } else if has_ctx_mids {
             HashMap::new()
         } else {
             self.http.fetch_all_mids(cfg).unwrap_or_default()
         };
-        Self::parse_live_asset_inputs_with_ws_ctx(
-            &meta_ctxs,
-            &mids,
-            ws_ctxs.as_ref(),
+        let mut parsed =
+            Self::parse_raw_assets_from_meta_ctxs(&meta_ctxs, &mids, ws_ctxs.as_ref(), 0, None);
+
+        if hip3_enabled {
+            let dex_raw = cfg.get_str("hip3_tradfi_dex_name", "xyz");
+            let dex_name = if dex_raw.trim().is_empty() {
+                "xyz".to_string()
+            } else {
+                dex_raw.trim().to_ascii_lowercase()
+            };
+            if let Some(dex_idx) = self.resolve_hip3_dex_index(&dex_name, now, cfg) {
+                if let Ok(dex_meta_ctxs) =
+                    self.http.fetch_meta_and_asset_ctxs_for_dex(&dex_name, cfg)
+                {
+                    premiums.extend(parse_asset_premiums_from_meta(&dex_meta_ctxs));
+                    let dex_mids = if let Some(ref wm) = ws_mids {
+                        if wm.keys().any(|k| {
+                            hip3_dex_prefix(k).is_some_and(|p| p.eq_ignore_ascii_case(&dex_name))
+                        }) {
+                            wm.clone()
+                        } else {
+                            self.http
+                                .fetch_all_mids_for_dex(&dex_name, cfg)
+                                .unwrap_or_default()
+                        }
+                    } else {
+                        self.http
+                            .fetch_all_mids_for_dex(&dex_name, cfg)
+                            .unwrap_or_default()
+                    };
+                    let offset = 100_000u32.saturating_add(dex_idx.saturating_mul(10_000));
+                    let dex_parsed = Self::parse_raw_assets_from_meta_ctxs(
+                        &dex_meta_ctxs,
+                        &dex_mids,
+                        ws_ctxs.as_ref(),
+                        offset,
+                        Some(&dex_name),
+                    );
+                    let mut seen_coins: HashSet<String> =
+                        parsed.iter().map(|p| p.coin.to_ascii_uppercase()).collect();
+                    for item in dex_parsed {
+                        if seen_coins.insert(item.coin.to_ascii_uppercase()) {
+                            parsed.push(item);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !premiums.is_empty() {
+            *self.cached_asset_premiums.lock() = premiums;
+        }
+        if parsed.is_empty() {
+            return None;
+        }
+        Some(finalize_asset_upsert_inputs(
+            parsed,
             cfg,
             prev_eligibility,
             active_symbols,
-        )
+        ))
     }
 
     fn build_asset_inputs_from_ws_overlay(
@@ -800,20 +939,25 @@ impl MarketWatcher {
         Self::parse_live_asset_inputs_with_ws_ctx(meta_ctxs, mids, None, cfg, None, None)
     }
 
-    fn parse_live_asset_inputs_with_ws_ctx(
+    fn parse_raw_assets_from_meta_ctxs(
         meta_ctxs: &Value,
         mids: &HashMap<String, f64>,
         ws_ctxs: Option<&HashMap<String, WsActiveAssetCtx>>,
-        cfg: &ConfigMap,
-        prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
-        active_symbols: Option<&HashSet<String>>,
-    ) -> Option<Vec<AssetUpsertInput>> {
-        let arr = meta_ctxs.as_array()?;
+        asset_index_offset: u32,
+        dex_prefix: Option<&str>,
+    ) -> Vec<RawParsedAsset> {
+        let Some(arr) = meta_ctxs.as_array() else {
+            return Vec::new();
+        };
         if arr.len() < 2 {
-            return None;
+            return Vec::new();
         }
-        let universe = arr[0].get("universe")?.as_array()?;
-        let ctxs = arr[1].as_array()?;
+        let Some(universe) = arr[0].get("universe").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let Some(ctxs) = arr[1].as_array() else {
+            return Vec::new();
+        };
 
         let mut parsed = Vec::with_capacity(universe.len());
         for (idx, (u, c)) in universe.iter().zip(ctxs.iter()).enumerate() {
@@ -827,7 +971,11 @@ impl MarketWatcher {
             if raw_name.is_empty() {
                 continue;
             }
-            let Ok((_, coin)) = normalize_hyperliquid_symbol(raw_name) else {
+            let qualified_name = match dex_prefix {
+                Some(dex) if !raw_name.contains(':') => format!("{dex}:{raw_name}"),
+                _ => raw_name.to_string(),
+            };
+            let Ok((_, coin)) = normalize_hyperliquid_symbol(&qualified_name) else {
                 continue;
             };
             let coin_upper = coin.to_ascii_uppercase();
@@ -855,7 +1003,9 @@ impl MarketWatcher {
             let live_mid = mids
                 .get(raw_name)
                 .copied()
+                .or_else(|| mids.get(&qualified_name).copied())
                 .or_else(|| mids.get(&coin).copied())
+                .or_else(|| mids.get(&coin_upper).copied())
                 .filter(|v| *v > 0.0)
                 .unwrap_or(if ctx_mid_px > 0.0 {
                     ctx_mid_px
@@ -903,7 +1053,7 @@ impl MarketWatcher {
 
             parsed.push(RawParsedAsset {
                 coin,
-                asset_index: idx as u32,
+                asset_index: asset_index_offset.saturating_add(idx as u32),
                 sz_decimals,
                 max_leverage,
                 mark_price: eff_mark,
@@ -915,11 +1065,21 @@ impl MarketWatcher {
                 prev_day_price: prev_day_px,
             });
         }
+        parsed
+    }
 
+    fn parse_live_asset_inputs_with_ws_ctx(
+        meta_ctxs: &Value,
+        mids: &HashMap<String, f64>,
+        ws_ctxs: Option<&HashMap<String, WsActiveAssetCtx>>,
+        cfg: &ConfigMap,
+        prev_eligibility: Option<&HashMap<String, (bool, bool)>>,
+        active_symbols: Option<&HashSet<String>>,
+    ) -> Option<Vec<AssetUpsertInput>> {
+        let parsed = Self::parse_raw_assets_from_meta_ctxs(meta_ctxs, mids, ws_ctxs, 0, None);
         if parsed.is_empty() {
             return None;
         }
-
         Some(finalize_asset_upsert_inputs(
             parsed,
             cfg,
@@ -1002,6 +1162,17 @@ impl MarketWatcher {
         let mut refresh_set = priority_or_active;
         refresh_set.extend(volume_eligible);
 
+        let (cfg_fetch_4h, _) = crate::engine::required_4h_candle_limits(cfg);
+        let lookback_1h = lookback_bars.max(CANDLE_INCREMENTAL_DB_MIN_BARS);
+        let lookback_4h = lookback_bars
+            .max(cfg_fetch_4h)
+            .max(CANDLE_INCREMENTAL_DB_MIN_BARS);
+        let ws_min_bars_4h = if cfg_fetch_4h > 72 {
+            cfg_fetch_4h
+        } else {
+            CANDLE_INCREMENTAL_DB_MIN_BARS
+        };
+
         let mut due_candidates: Vec<(ExchangeAsset, bool, bool, i64)> = Vec::new();
         let mut ws_refreshed_asset_ids: HashSet<i64> = HashSet::new();
         let mut ws_sync_timestamps: Vec<((i64, String), i64)> = Vec::new();
@@ -1016,9 +1187,15 @@ impl MarketWatcher {
 
                 if let Some(ref ws_cache) = self.ws_cache {
                     if ws_cache.is_market_ws_connected() {
-                        for (tf, tf_ms, last_sync, needs_flag) in [
-                            ("1h", 3_600_000i64, last_1h, &mut needs_1h),
-                            ("4h", 14_400_000i64, last_4h, &mut needs_4h),
+                        for (tf, tf_ms, last_sync, needs_flag, min_bars_req) in [
+                            (
+                                "1h",
+                                3_600_000i64,
+                                last_1h,
+                                &mut needs_1h,
+                                CANDLE_INCREMENTAL_DB_MIN_BARS,
+                            ),
+                            ("4h", 14_400_000i64, last_4h, &mut needs_4h, ws_min_bars_4h),
                         ] {
                             if let Some((ws_bars, ws_ts)) = ws_cache.get_fresh_candles_at(
                                 &asset.coin,
@@ -1028,11 +1205,10 @@ impl MarketWatcher {
                             ) {
                                 let existing_bars = self
                                     .db
-                                    .get_ohlcv_bars(asset.id, tf, CANDLE_INCREMENTAL_DB_MIN_BARS)
+                                    .get_ohlcv_bars(asset.id, tf, min_bars_req)
                                     .unwrap_or_default();
-                                let has_enough = existing_bars.len()
-                                    >= CANDLE_INCREMENTAL_DB_MIN_BARS
-                                    || ws_bars.len() >= CANDLE_INCREMENTAL_DB_MIN_BARS;
+                                let has_enough = existing_bars.len() >= min_bars_req
+                                    || ws_bars.len() >= min_bars_req;
                                 let no_gap = existing_bars.last().is_none_or(|db_last| {
                                     ws_bars.first().is_none_or(|ws_first| {
                                         ws_first.timestamp_ms.saturating_sub(db_last.timestamp_ms)
@@ -1104,17 +1280,14 @@ impl MarketWatcher {
 
         let mut rest_refreshed_ids: HashSet<i64> = HashSet::new();
         for (asset, needs_1h, needs_4h, _) in due_candidates.into_iter().take(max_assets_per_tick) {
-            for (tf, due) in [("1h", needs_1h), ("4h", needs_4h)] {
+            for (tf, due, tf_lookback) in
+                [("1h", needs_1h, lookback_1h), ("4h", needs_4h, lookback_4h)]
+            {
                 if !due {
                     continue;
                 }
-                let bars = self.fetch_or_synthesize_bars(
-                    &asset,
-                    tf,
-                    lookback_bars.max(CANDLE_INCREMENTAL_DB_MIN_BARS),
-                    live_connected,
-                    cfg,
-                );
+                let bars =
+                    self.fetch_or_synthesize_bars(&asset, tf, tf_lookback, live_connected, cfg);
                 if !bars.is_empty() {
                     let _ = self.db.upsert_ohlcv_bars(&bars);
                 }
@@ -1154,7 +1327,7 @@ impl MarketWatcher {
     ) -> Result<usize> {
         if !live_connected
             || max_assets_per_tick == 0
-            || !crate::engine::is_live_exchange_active(&self.db, cfg)
+            || !crate::engine::is_live_market_data_active(&self.db, cfg)
         {
             return Ok(0);
         }
@@ -1191,7 +1364,7 @@ impl MarketWatcher {
             return Ok(0);
         }
 
-        let is_testnet = is_testnet_configured(cfg);
+        let is_testnet = is_market_data_testnet(cfg);
         let start_ms = now.saturating_sub(FUNDING_HISTORY_LOOKBACK_MS);
         let opts =
             RequestOptions::low_priority_sync().with_timeout_sec(self.http.timeout_sec.min(8));
@@ -1290,10 +1463,7 @@ impl MarketWatcher {
             full_start_ms
         };
 
-        let is_live_mode = cfg.execution_mode().is_live_or_testnet()
-            && (!db.is_ephemeral_test_db()
-                || crate::http_client::endpoints_are_loopback(cfg)
-                || crate::ws_client::has_explicit_loopback_ws_url(cfg));
+        let is_live_mode = crate::engine::is_live_market_data_active(db, cfg);
 
         if live_connected {
             if let Ok(raw_list) =
@@ -1337,7 +1507,7 @@ impl MarketWatcher {
             tracing::debug!(
                 symbol = %asset.symbol,
                 timeframe = timeframe,
-                "Skipping synthetic bar generation in LIVE/TESTNET mode on transient candle snapshot failure"
+                "Skipping synthetic bar generation in live market-data mode on transient candle snapshot failure"
             );
             return Vec::new();
         }
@@ -2656,5 +2826,131 @@ mod tests {
         );
         assert_eq!(due_later.len(), 1);
         assert_eq!(due_later[0].id, 1);
+    }
+
+    #[test]
+    fn test_v3_paper_mainnet_liquidity_floors_and_hip3_dex_parsing() {
+        let native_meta = json!([
+            {
+                "universe": [
+                    { "name": "BTC", "szDecimals": 5, "maxLeverage": 40 },
+                    { "name": "SMALL", "szDecimals": 2, "maxLeverage": 10 }
+                ]
+            },
+            [
+                {
+                    "markPx": "90000.0",
+                    "midPx": "90000.0",
+                    "oraclePx": "90000.0",
+                    "prevDayPx": "89000.0",
+                    "funding": "0.00001",
+                    "dayNtlVlm": "50000000.0",
+                    "openInterest": "1000.0"
+                },
+                {
+                    "markPx": "1.0",
+                    "midPx": "1.0",
+                    "oraclePx": "1.0",
+                    "prevDayPx": "1.0",
+                    "funding": "0.00001",
+                    "dayNtlVlm": "100000.0",
+                    "openInterest": "60000.0"
+                }
+            ]
+        ]);
+
+        // 1. PAPER + offline preserves Testnet $50k floors (SMALL passes)
+        let mut paper_offline = ConfigMap::from_defaults();
+        paper_offline.insert("execution_mode", "PAPER");
+        paper_offline.insert("paper_market_data_source", "offline");
+        let offline_parsed =
+            MarketWatcher::parse_live_asset_inputs(&native_meta, &HashMap::new(), &paper_offline)
+                .expect("offline parse succeeds");
+        let small_offline = offline_parsed
+            .iter()
+            .find(|a| a.raw_symbol_or_coin == "SMALL")
+            .unwrap();
+        assert!(small_offline.is_core_eligible);
+        assert!(small_offline.is_event_eligible);
+
+        // 2. PAPER + mainnet enforces Mainnet $2M/$500k liquidity floors (BTC passes, SMALL fails)
+        let mut paper_mainnet = ConfigMap::from_defaults();
+        paper_mainnet.insert("execution_mode", "PAPER");
+        paper_mainnet.insert("paper_market_data_source", "mainnet");
+        let mainnet_parsed =
+            MarketWatcher::parse_live_asset_inputs(&native_meta, &HashMap::new(), &paper_mainnet)
+                .expect("mainnet parse succeeds");
+        let btc_mainnet = mainnet_parsed
+            .iter()
+            .find(|a| a.raw_symbol_or_coin == "BTC")
+            .unwrap();
+        let small_mainnet = mainnet_parsed
+            .iter()
+            .find(|a| a.raw_symbol_or_coin == "SMALL")
+            .unwrap();
+        assert!(btc_mainnet.is_core_eligible);
+        assert!(btc_mainnet.is_event_eligible);
+        assert!(!small_mainnet.is_core_eligible);
+        assert!(!small_mainnet.is_event_eligible);
+
+        // 3. HIP-3 xyz DEX parsing: asset_index = 100_000 + dex_idx * 10_000 + local_idx + TradFi floors
+        let xyz_meta = json!([
+            {
+                "universe": [
+                    { "name": "xyz:EUR", "szDecimals": 1, "maxLeverage": 20 },
+                    { "name": "TINY", "szDecimals": 2, "maxLeverage": 10 }
+                ]
+            },
+            [
+                {
+                    "markPx": "1.08",
+                    "midPx": "1.08",
+                    "oraclePx": "1.08",
+                    "prevDayPx": "1.07",
+                    "funding": "0.00001",
+                    "dayNtlVlm": "600000.0",
+                    "openInterest": "150000.0"
+                },
+                {
+                    "markPx": "10.0",
+                    "midPx": "10.0",
+                    "oraclePx": "10.0",
+                    "prevDayPx": "10.0",
+                    "funding": "0.00001",
+                    "dayNtlVlm": "200000.0",
+                    "openInterest": "20000.0"
+                }
+            ]
+        ]);
+        let dex_mids = HashMap::from([("xyz:EUR".to_string(), 1.082)]);
+        let raw_xyz = MarketWatcher::parse_raw_assets_from_meta_ctxs(
+            &xyz_meta,
+            &dex_mids,
+            None,
+            110_000,
+            Some("xyz"),
+        );
+        assert_eq!(raw_xyz.len(), 2);
+        assert_eq!(raw_xyz[0].coin, "xyz:EUR");
+        assert_eq!(raw_xyz[0].asset_index, 110_000);
+        assert!((raw_xyz[0].mid_price - 1.082).abs() < 1e-9);
+        assert_eq!(raw_xyz[1].coin, "xyz:TINY");
+        assert_eq!(raw_xyz[1].asset_index, 110_001);
+
+        let finalized_xyz = finalize_asset_upsert_inputs(raw_xyz, &paper_mainnet, None, None);
+        let eur = finalized_xyz
+            .iter()
+            .find(|a| a.raw_symbol_or_coin == "xyz:EUR")
+            .unwrap();
+        let tiny = finalized_xyz
+            .iter()
+            .find(|a| a.raw_symbol_or_coin == "xyz:TINY")
+            .unwrap();
+        // $600k vol / $162k OI passes TradFi $500k/$100k floors under PAPER + mainnet
+        assert!(eur.is_core_eligible);
+        assert!(eur.is_event_eligible);
+        // $200k vol fails TradFi $500k floor
+        assert!(!tiny.is_core_eligible);
+        assert!(!tiny.is_event_eligible);
     }
 }

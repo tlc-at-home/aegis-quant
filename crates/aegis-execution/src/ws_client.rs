@@ -9,11 +9,12 @@
 //! Invariant: Network loops NEVER acquire `execution_lock()`.
 
 use crate::http_client::{
-    is_testnet_configured, parse_l2_book_depth, L2BookDepthSnapshot, OpenOrdersSnapshot,
+    is_market_data_testnet, parse_l2_book_depth, L2BookDepthSnapshot, OpenOrdersSnapshot,
 };
 use aegis_core::{
-    normalize_hyperliquid_symbol, now_ms, parse_hl_f64, parse_hl_f64_opt, parse_hl_i64_opt,
-    parse_hl_u64_opt, validate_evm_address, AegisError, ConfigMap, ExchangeAsset, OhlcvBar, Result,
+    hip3_dex_prefix, normalize_hyperliquid_symbol, now_ms, parse_hl_f64, parse_hl_f64_opt,
+    parse_hl_i64_opt, parse_hl_u64_opt, validate_evm_address, AegisError, ConfigMap, ExchangeAsset,
+    OhlcvBar, Result,
 };
 use aegis_db::DatabaseManager;
 use futures_util::{SinkExt, StreamExt};
@@ -152,6 +153,7 @@ pub struct WsSubscriptionSet {
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 enum MarketSubKey {
     AllMids,
+    AllMidsDex(String),
     ActiveAssetCtx(String),
     Candle {
         coin: String,
@@ -164,6 +166,7 @@ impl MarketSubKey {
     fn to_subscription_json(&self) -> Value {
         match self {
             Self::AllMids => json!({ "type": "allMids" }),
+            Self::AllMidsDex(dex) => json!({ "type": "allMids", "dex": dex }),
             Self::ActiveAssetCtx(coin) => json!({ "type": "activeAssetCtx", "coin": coin }),
             Self::Candle { coin, interval } => json!({
                 "type": "candle",
@@ -193,6 +196,27 @@ impl WsSubscriptionSet {
         let mut seen = HashSet::with_capacity(MAX_MARKET_WS_SUBSCRIPTIONS);
 
         push_market_key(&mut out, &mut seen, MarketSubKey::AllMids);
+
+        // Subscribe HIP-3 builder DEX allMids streams whenever any DEX-prefixed coin is present
+        let mut dex_prefixes: Vec<String> = Vec::new();
+        let mut seen_dex: HashSet<String> = HashSet::new();
+        for raw_coin in self
+            .l2_book_coins
+            .iter()
+            .chain(self.ctx_and_candle_coins.iter())
+        {
+            let norm = normalize_ws_coin_name(raw_coin);
+            if let Some(dex) = hip3_dex_prefix(&norm) {
+                let dex_lower = dex.to_ascii_lowercase();
+                if seen_dex.insert(dex_lower.clone()) {
+                    dex_prefixes.push(dex_lower);
+                }
+            }
+        }
+        dex_prefixes.sort();
+        for dex in dex_prefixes {
+            push_market_key(&mut out, &mut seen, MarketSubKey::AllMidsDex(dex));
+        }
 
         // Subscribe L2 books first for held/ordered/top-10 entry candidates
         for raw_coin in self.l2_book_coins.iter().take(MAX_L2_BOOK_WS_SUBSCRIPTIONS) {
@@ -523,7 +547,7 @@ pub fn canonical_hyperliquid_ws_url(is_testnet: bool) -> &'static str {
 /// 3. Network HTTP base (`hyperliquid_testnet_url` / `hyperliquid_mainnet_url`) derivation
 /// 4. Canonical Mainnet/Testnet WS fallback
 pub fn resolve_hyperliquid_ws_url(cfg: &ConfigMap) -> String {
-    let is_testnet = is_testnet_configured(cfg);
+    let is_testnet = is_market_data_testnet(cfg);
     let explicit_ws = cfg.get_str("hyperliquid_ws_url", "");
     if !explicit_ws.trim().is_empty() {
         if let Some(valid) = derive_hyperliquid_ws_url(&explicit_ws, cfg) {
@@ -571,12 +595,15 @@ pub fn has_explicit_loopback_ws_url(cfg: &ConfigMap) -> bool {
 
 /// Determines whether `ExecutionEngine::spawn_background_runtime` should start `HyperliquidWsManager`.
 ///
+/// Permits `LIVE`/`TESTNET`, plus `PAPER` when `paper_market_data_source` selects a live feed (`mainnet` or `testnet`).
 /// Disabled cleanly in HTTP-only ephemeral test DBs unless an explicit loopback WS URL is configured.
 pub fn should_enable_ws_manager(db: &DatabaseManager, cfg: &ConfigMap) -> bool {
     if !cfg.get_bool("hl_websocket_enabled", true) {
         return false;
     }
-    if !cfg.execution_mode().is_live_or_testnet() {
+    let mode_allows_ws =
+        cfg.execution_mode().is_live_or_testnet() || cfg.paper_market_data_source().is_live_feed();
+    if !mode_allows_ws {
         return false;
     }
     let ws_is_loopback = has_explicit_loopback_ws_url(cfg);
@@ -585,6 +612,21 @@ pub fn should_enable_ws_manager(db: &DatabaseManager, cfg: &ConfigMap) -> bool {
     }
     let ws_url = resolve_hyperliquid_ws_url(cfg);
     validate_hyperliquid_ws_url(&ws_url, cfg)
+}
+
+/// Returns `true` only when the authenticated User WebSocket stream is allowed (`LIVE`/`TESTNET`).
+/// Strictly `false` in `PAPER` mode even when `paper_market_data_source` is live.
+pub fn should_enable_user_ws(cfg: &ConfigMap) -> bool {
+    cfg.execution_mode().is_live_or_testnet()
+}
+
+/// Resolves the normalized User WS wallet address, forcing `""` in `PAPER` mode so User WS
+/// stays disconnected even if `wallet_address` is set in `system_config`.
+pub fn resolve_user_ws_wallet(cfg: &ConfigMap) -> String {
+    if !should_enable_user_ws(cfg) {
+        return String::new();
+    }
+    normalize_wallet_for_ws(&cfg.get_str("wallet_address", ""))
 }
 
 /// Computes reconnect backoff in milliseconds (`min_ms..=max_ms`) with optional `0.75..=1.25` jitter.
@@ -1094,11 +1136,28 @@ impl WsStateCache {
         else {
             return;
         };
+        let dex_prefix_opt = data
+            .get("dex")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let mut parsed_updates: Vec<(String, String, f64)> = Vec::with_capacity(mids_obj.len());
         for (raw_coin, v) in mids_obj {
             if let Some(px) = parse_hl_f64_opt(Some(v)).filter(|&p| p > 0.0) {
                 let raw_trimmed = raw_coin.trim();
-                let norm = normalize_ws_coin_name(raw_trimmed);
+                if raw_trimmed.is_empty() {
+                    continue;
+                }
+                let candidate = if let Some(ref dex) = dex_prefix_opt {
+                    if !raw_trimmed.contains(':') && !raw_trimmed.starts_with('@') {
+                        format!("{dex}:{raw_trimmed}")
+                    } else {
+                        raw_trimmed.to_string()
+                    }
+                } else {
+                    raw_trimmed.to_string()
+                };
+                let norm = normalize_ws_coin_name(&candidate);
                 if !norm.is_empty() {
                     parsed_updates.push((raw_trimmed.to_string(), norm, px));
                 }
@@ -1108,18 +1167,23 @@ impl WsStateCache {
             return;
         }
 
+        // Merge incoming DEX/native mids into the existing map so HIP-3 `dex: "xyz"` ticks
+        // never wipe native crypto mids (and vice versa).
         let mut guard = self.all_mids.write();
         let entry = guard.get_or_insert_with(|| Stamped {
             value: HashMap::with_capacity(parsed_updates.len()),
             updated_at_ms: ts_ms,
         });
         for (raw_key, norm_key, px) in parsed_updates {
-            if !raw_key.is_empty() && raw_key != norm_key {
+            if !raw_key.is_empty()
+                && raw_key != norm_key
+                && (dex_prefix_opt.is_none() || raw_key.contains(':'))
+            {
                 entry.value.insert(raw_key, px);
             }
             entry.value.insert(norm_key, px);
         }
-        entry.updated_at_ms = ts_ms;
+        entry.updated_at_ms = entry.updated_at_ms.max(ts_ms);
     }
 
     fn ingest_active_asset_ctx(&self, data: &Value, ts_ms: i64) {
@@ -1659,7 +1723,7 @@ impl HyperliquidWsManager {
             )));
         }
 
-        let initial_wallet = normalize_wallet_for_ws(&cfg.get_str("wallet_address", ""));
+        let initial_wallet = resolve_user_ws_wallet(cfg);
         cache.ws_enabled.store(true, Ordering::Release);
 
         std::thread::Builder::new()
@@ -2347,7 +2411,7 @@ async fn run_status_persister_loop(
                 persist_ws_status_blocking(&db, &cache, &ws_url, true).await;
                 let db_cfg = db.clone();
                 if let Ok(cfg) = tokio::task::spawn_blocking(move || db_cfg.load_config_or_default()).await {
-                    let next_wallet = normalize_wallet_for_ws(&cfg.get_str("wallet_address", ""));
+                    let next_wallet = resolve_user_ws_wallet(&cfg);
                     wallet_tx.send_if_modified(|cur| {
                         if *cur != next_wallet {
                             *cur = next_wallet;
@@ -3065,6 +3129,124 @@ mod tests {
         assert!(
             !stripped_snap.metadata_complete,
             "non-empty openOrders lacking frontend trigger metadata must mark metadata_complete = false"
+        );
+    }
+
+    #[test]
+    fn test_v3_paper_mainnet_ws_routing_user_ws_disabled_and_hip3_mids_merge() {
+        let valid_wallet = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23";
+
+        // 1. WS URL routing & User WS hard disable in PAPER even with wallet_address configured
+        let mut paper_mainnet = ConfigMap::from_defaults();
+        paper_mainnet.insert("execution_mode", "PAPER");
+        paper_mainnet.insert("paper_market_data_source", "mainnet");
+        paper_mainnet.insert("wallet_address", valid_wallet);
+        assert_eq!(
+            resolve_hyperliquid_ws_url(&paper_mainnet),
+            HYPERLIQUID_MAINNET_WS_URL
+        );
+        assert!(!should_enable_user_ws(&paper_mainnet));
+        assert_eq!(
+            resolve_user_ws_wallet(&paper_mainnet),
+            "",
+            "PAPER + mainnet must force empty User WS wallet even when wallet_address is set"
+        );
+
+        let mut paper_offline = ConfigMap::from_defaults();
+        paper_offline.insert("execution_mode", "PAPER");
+        paper_offline.insert("paper_market_data_source", "offline");
+        paper_offline.insert("wallet_address", valid_wallet);
+        assert_eq!(
+            resolve_hyperliquid_ws_url(&paper_offline),
+            HYPERLIQUID_TESTNET_WS_URL
+        );
+        assert!(!should_enable_user_ws(&paper_offline));
+        assert_eq!(resolve_user_ws_wallet(&paper_offline), "");
+
+        let mut testnet_cfg = ConfigMap::from_defaults();
+        testnet_cfg.insert("execution_mode", "TESTNET");
+        testnet_cfg.insert("wallet_address", valid_wallet);
+        assert_eq!(
+            resolve_hyperliquid_ws_url(&testnet_cfg),
+            HYPERLIQUID_TESTNET_WS_URL
+        );
+        assert!(should_enable_user_ws(&testnet_cfg));
+        assert_eq!(resolve_user_ws_wallet(&testnet_cfg), valid_wallet);
+
+        // 2. MarketSubKey::AllMidsDex subscription generation for HIP-3 DEX coins
+        let native_only = WsSubscriptionSet {
+            ctx_and_candle_coins: vec!["BTC".to_string(), "ETH".to_string()],
+            l2_book_coins: vec!["BTC".to_string()],
+        };
+        let native_keys = native_only.to_market_keys();
+        assert!(native_keys.contains(&MarketSubKey::AllMids));
+        assert!(
+            !native_keys
+                .iter()
+                .any(|k| matches!(k, MarketSubKey::AllMidsDex(_))),
+            "native-only subscription set must not subscribe HIP-3 allMids dex channels"
+        );
+
+        let with_xyz = WsSubscriptionSet {
+            ctx_and_candle_coins: vec!["BTC".to_string(), "xyz:NVDA".to_string()],
+            l2_book_coins: vec!["XYZ:GOLD".to_string()],
+        };
+        let xyz_keys = with_xyz.to_market_keys();
+        assert!(xyz_keys.contains(&MarketSubKey::AllMids));
+        assert!(xyz_keys.contains(&MarketSubKey::AllMidsDex("xyz".to_string())));
+        assert_eq!(
+            MarketSubKey::AllMidsDex("xyz".to_string()).to_subscription_json(),
+            json!({ "type": "allMids", "dex": "xyz" })
+        );
+
+        // 3. WsStateCache allMids merges native + HIP-3 DEX frames without wiping either namespace
+        let cache = WsStateCache::new();
+        cache.set_market_connected(true);
+        let t0 = 1_750_000_000_000i64;
+
+        cache.ingest_frame_value_at(
+            &json!({
+                "channel": "allMids",
+                "data": { "mids": { "BTC": "90000.0", "ETH": "3200.0" } }
+            }),
+            false,
+            t0,
+        );
+        cache.ingest_frame_value_at(
+            &json!({
+                "channel": "allMids",
+                "data": { "mids": { "xyz:NVDA": "135.5" } }
+            }),
+            false,
+            t0 + 250,
+        );
+        cache.ingest_frame_value_at(
+            &json!({
+                "channel": "allMids",
+                "data": { "dex": "xyz", "mids": { "SP500": "5800.25" } }
+            }),
+            false,
+            t0 + 500,
+        );
+        cache.ingest_frame_value_at(
+            &json!({
+                "channel": "allMids",
+                "data": { "mids": { "BTC": "90500.0" } }
+            }),
+            false,
+            t0 + 750,
+        );
+
+        let merged = cache
+            .get_fresh_all_mids_at(t0 + 1_000, WS_MIDS_FRESH_MS)
+            .expect("merged mids must be fresh");
+        assert_eq!(merged.get("BTC").copied(), Some(90_500.0));
+        assert_eq!(merged.get("ETH").copied(), Some(3_200.0));
+        assert_eq!(merged.get("xyz:NVDA").copied(), Some(135.5));
+        assert_eq!(merged.get("xyz:SP500").copied(), Some(5_800.25));
+        assert!(
+            !merged.contains_key("SP500"),
+            "explicit dex frame must not pollute native namespace with unprefixed key"
         );
     }
 }
