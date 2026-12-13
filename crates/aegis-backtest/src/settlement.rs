@@ -16,7 +16,7 @@ use aegis_signals::{
     effective_early_loser_threshold, SignalCycleOutput, SleeveSignalInput, ACTION_CLOSE,
     ACTION_COOLDOWN_BLOCKED, ACTION_FLIP, ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT,
     ACTION_OVEREXTENDED_BLOCKED, ACTION_RANGE_BOTTOM_BLOCKED, ACTION_REDUCE, ACTION_REGIME_BLOCKED,
-    TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR,
+    TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR, TRIGGER_TRADFI_REV_CARRY,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -30,6 +30,7 @@ pub struct SimulationState {
     pub maker_only_pids: HashSet<i64>,
     pub chop_position_pids: HashSet<i64>,
     pub carry_position_pids: HashSet<i64>,
+    pub tradfi_position_pids: HashSet<i64>,
     pub partial_tp_taken_pids: HashSet<i64>,
     pub entry_regime_by_pid: HashMap<i64, String>,
     pub closed_positions: Vec<PositionRecord>,
@@ -72,6 +73,7 @@ pub struct SimulationState {
     pub s2_attribution_usdc: f64,
     pub s3_attribution_usdc: f64,
     pub s4_attribution_usdc: f64,
+    pub s5_attribution_usdc: f64,
     pub sleeve_breakdown: BTreeMap<String, SleeveAttributionBreakdown>,
     pub bar_hours_sum: f64,
     pub bar_hours_samples: usize,
@@ -89,6 +91,7 @@ impl SimulationState {
             maker_only_pids: HashSet::new(),
             chop_position_pids: HashSet::new(),
             carry_position_pids: HashSet::new(),
+            tradfi_position_pids: HashSet::new(),
             partial_tp_taken_pids: HashSet::new(),
             entry_regime_by_pid: HashMap::new(),
             closed_positions: Vec::new(),
@@ -131,6 +134,7 @@ impl SimulationState {
             s2_attribution_usdc: 0.0,
             s3_attribution_usdc: 0.0,
             s4_attribution_usdc: 0.0,
+            s5_attribution_usdc: 0.0,
             sleeve_breakdown: BTreeMap::new(),
             bar_hours_sum: 0.0,
             bar_hours_samples: 0,
@@ -517,11 +521,12 @@ pub fn attribute_pnl_to_sleeves(
     *s3_attr += net_pnl * sh3;
 }
 
-/// Records net/gross PnL, fees, funding, and trade win counts into `s1..s4_attribution_usdc` and `sleeve_breakdown`.
+/// Records net/gross PnL, fees, funding, and trade win counts into `s1..s5_attribution_usdc` and `sleeve_breakdown`.
 #[allow(clippy::too_many_arguments)]
 fn record_sleeve_attribution(
     state: &mut SimulationState,
     is_carry: bool,
+    is_tradfi: bool,
     net_pnl: f64,
     gross_pnl: f64,
     fees: f64,
@@ -532,6 +537,21 @@ fn record_sleeve_attribution(
     w_s3: f64,
     count_trade: bool,
 ) {
+    if is_tradfi {
+        state.s5_attribution_usdc += net_pnl;
+        let entry = state.sleeve_breakdown.entry("S5".to_string()).or_default();
+        entry.net_pnl_usdc += net_pnl;
+        entry.gross_pnl_usdc += gross_pnl;
+        entry.fees_usdc += fees;
+        entry.funding_usdc += funding;
+        if count_trade {
+            entry.trade_count += 1;
+            if net_pnl > 0.0 {
+                entry.winning_trades += 1;
+            }
+        }
+        return;
+    }
     if is_carry {
         state.s4_attribution_usdc += net_pnl;
         let entry = state.sleeve_breakdown.entry("S4".to_string()).or_default();
@@ -585,6 +605,7 @@ fn record_sleeve_attribution(
 fn record_sleeve_maker_rebate(
     state: &mut SimulationState,
     is_carry: bool,
+    is_tradfi: bool,
     rebate_usdc: f64,
     side: OrderSide,
     w_s1: f64,
@@ -592,6 +613,14 @@ fn record_sleeve_maker_rebate(
     w_s3: f64,
 ) {
     if !rebate_usdc.is_finite() || rebate_usdc <= 0.0 {
+        return;
+    }
+    if is_tradfi {
+        state
+            .sleeve_breakdown
+            .entry("S5".to_string())
+            .or_default()
+            .maker_rebates_usdc += rebate_usdc;
         return;
     }
     if is_carry {
@@ -627,6 +656,7 @@ pub fn settle_full_close(
 ) -> Result<PositionRecord> {
     let side = OrderSide::parse(&pos.side)?;
     let is_carry = state.carry_position_pids.contains(&pos.id);
+    let is_tradfi = state.tradfi_position_pids.contains(&pos.id);
     let gross_pnl = round_dp(
         (exit_px - pos.entry_price) * pos.filled_quantity * side.sign(),
         4,
@@ -647,6 +677,7 @@ pub fn settle_full_close(
     record_sleeve_attribution(
         state,
         is_carry,
+        is_tradfi,
         total_pos_net,
         gross_pnl,
         total_fees,
@@ -762,6 +793,7 @@ pub fn settle_partial_reduce_with_reason(
 ) {
     let tick_floor = asset.tick_size.max(1e-8);
     let is_carry = state.carry_position_pids.contains(&pos.id);
+    let is_tradfi = state.tradfi_position_pids.contains(&pos.id);
     let frac = (trim_qty / pos.filled_quantity.max(1e-12)).clamp(0.0, 1.0);
     let alloc_entry_fee = round_dp(pos.fees_paid_usdc * frac, 4);
     let alloc_funding = round_dp(pos.funding_accrued_usdc * frac, 4);
@@ -778,6 +810,7 @@ pub fn settle_partial_reduce_with_reason(
     record_sleeve_attribution(
         state,
         is_carry,
+        is_tradfi,
         partial_net,
         gross_pnl,
         partial_fees,
@@ -893,6 +926,7 @@ pub fn fill_working_orders_with_config(
                 let side = OrderSide::parse(&pos.side)?;
                 let is_chop = state.chop_position_pids.contains(&pos.id);
                 let is_carry = state.carry_position_pids.contains(&pos.id);
+                let is_tradfi = state.tradfi_position_pids.contains(&pos.id);
                 let is_maker_only = state.maker_only_pids.contains(&pos.id);
 
                 // Queue-position partial fills on passive maker_only orders (`v2.2`)
@@ -997,7 +1031,16 @@ pub fn fill_working_orders_with_config(
                 if rebate_bps > 0.0 {
                     let rebate_usdc = round_dp(filled_notional * (rebate_bps / 10_000.0), 4);
                     state.total_maker_rebates_usdc += rebate_usdc;
-                    record_sleeve_maker_rebate(state, is_carry, rebate_usdc, side, w1, w2, w3);
+                    record_sleeve_maker_rebate(
+                        state,
+                        is_carry,
+                        is_tradfi,
+                        rebate_usdc,
+                        side,
+                        w1,
+                        w2,
+                        w3,
+                    );
                 }
                 if was_partial_fill {
                     state.partial_fill_count += 1;
@@ -1017,6 +1060,7 @@ pub fn fill_working_orders_with_config(
                 state.initial_limit_price_by_pid.remove(&inc.id);
                 let inc_is_chop = state.chop_position_pids.remove(&inc.id);
                 let inc_is_carry = state.carry_position_pids.remove(&inc.id);
+                let inc_is_tradfi = state.tradfi_position_pids.remove(&inc.id);
                 let inc_side = OrderSide::parse(&inc.side).ok();
                 let mut add_qty = inc.requested_quantity.max(0.0);
                 let mut inc_partial_scale = 1.0;
@@ -1044,6 +1088,9 @@ pub fn fill_working_orders_with_config(
                         }
                         if inc_is_carry {
                             state.carry_position_pids.insert(pos.id);
+                        }
+                        if inc_is_tradfi {
+                            state.tradfi_position_pids.insert(pos.id);
                         }
                         let old_qty = pos.filled_quantity.max(0.0);
                         let new_qty = round_dp(old_qty + add_qty, 8);
@@ -1101,6 +1148,7 @@ pub fn fill_working_orders_with_config(
                             record_sleeve_maker_rebate(
                                 state,
                                 inc_is_carry,
+                                inc_is_tradfi,
                                 rebate_usdc,
                                 side,
                                 inc.s1_weight_contrib * inc_partial_scale,
@@ -1477,6 +1525,7 @@ pub fn process_intrabar_stops_and_funding(
                     && rem_qty * asset.mark_price >= min_notional
                 {
                     let trim_notional = (asset.mark_price * trim_qty).abs();
+                    let is_tradfi = state.tradfi_position_pids.contains(&pos.id);
                     let (w1, w2, w3) = (
                         pos.s1_weight_contrib,
                         pos.s2_weight_contrib,
@@ -1501,7 +1550,16 @@ pub fn process_intrabar_stops_and_funding(
                     if rebate_bps > 0.0 {
                         let rebate_usdc = round_dp(trim_notional * (rebate_bps / 10_000.0), 4);
                         state.total_maker_rebates_usdc += rebate_usdc;
-                        record_sleeve_maker_rebate(state, false, rebate_usdc, side, w1, w2, w3);
+                        record_sleeve_maker_rebate(
+                            state,
+                            false,
+                            is_tradfi,
+                            rebate_usdc,
+                            side,
+                            w1,
+                            w2,
+                            w3,
+                        );
                     }
                     record_fill_microstructure(state, asset, trim_notional, None);
                 }
@@ -1792,6 +1850,7 @@ fn clear_pid_tracking(state: &mut SimulationState, pid: i64) {
     state.maker_only_pids.remove(&pid);
     state.chop_position_pids.remove(&pid);
     state.carry_position_pids.remove(&pid);
+    state.tradfi_position_pids.remove(&pid);
     state.partial_tp_taken_pids.remove(&pid);
 }
 
@@ -1920,10 +1979,13 @@ fn find_stale_unhedged_carry_asset_ids(
     stale.into_iter().map(|(_, _, aid)| aid).collect()
 }
 
-/// Returns the dominant sleeve label (`"S1"`, `"S2"`, `"S3"`, `"S4"`) for a candidate signal.
+/// Returns the dominant sleeve label (`"S1"`, `"S2"`, `"S3"`, `"S4"`, `"S5"`) for a candidate signal.
 fn signal_dominant_sleeve(sig: &SleeveSignalInput) -> &'static str {
     if sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR) {
         return "S4";
+    }
+    if sig.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY) {
+        return "S5";
     }
     let w1 = sig.w_s1_carry_mom.abs();
     let w2 = sig.w_s2_trend_breakout.abs();
@@ -2075,6 +2137,7 @@ pub fn execute_rebalance_actions_with_duration(
             ("S2", state.s2_attribution_usdc),
             ("S3", state.s3_attribution_usdc),
             ("S4", state.s4_attribution_usdc),
+            ("S5", state.s5_attribution_usdc),
         ]
         .into_iter()
         .filter(|(_, pnl)| pnl.is_finite() && *pnl < 0.0)
@@ -2668,6 +2731,7 @@ pub fn execute_rebalance_actions_with_duration(
                 sig.rebalance_action == ACTION_FLIP && flipped_assets.contains(&sig.asset_id);
             let is_chop_sig = sig.event_trigger.as_deref() == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
             let is_carry_sig = sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR);
+            let is_tradfi_sig = sig.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY);
             let is_chop_hedge_leg = is_chop_hedge_for_net(sig, active_chop_net_notional);
             let is_carry_hedge_leg = is_carry_hedge_for_net(sig, active_carry_net_notional);
             let is_increase = sig.rebalance_action == ACTION_INCREASE;
@@ -3037,6 +3101,9 @@ pub fn execute_rebalance_actions_with_duration(
             if is_carry_sig {
                 state.carry_position_pids.insert(pid);
             }
+            if is_tradfi_sig {
+                state.tradfi_position_pids.insert(pid);
+            }
             let is_high_urgency = is_flipped_entry
                 || is_chop_hedge_leg
                 || is_carry_hedge_leg
@@ -3286,19 +3353,21 @@ pub fn record_bar_snapshot(
     });
 }
 
-/// Attributes remaining end-of-run `OPEN` positions' net unrealized PnL across S1/S2/S3/S4.
+/// Attributes remaining end-of-run `OPEN` positions' net unrealized PnL across S1/S2/S3/S4/S5.
 pub fn finalize_open_attribution(state: &mut SimulationState) -> Result<()> {
     let mut attributions = Vec::new();
     for pos in state.active_positions.values() {
         if PositionStatus::parse(&pos.status) == PositionStatus::Open {
             let side = OrderSide::parse(&pos.side)?;
             let is_carry = state.carry_position_pids.contains(&pos.id);
+            let is_tradfi = state.tradfi_position_pids.contains(&pos.id);
             let open_net_pnl = round_dp(
                 pos.unrealized_pnl_usdc - pos.fees_paid_usdc + pos.funding_accrued_usdc,
                 4,
             );
             attributions.push((
                 is_carry,
+                is_tradfi,
                 open_net_pnl,
                 pos.unrealized_pnl_usdc,
                 pos.fees_paid_usdc,
@@ -3310,10 +3379,12 @@ pub fn finalize_open_attribution(state: &mut SimulationState) -> Result<()> {
             ));
         }
     }
-    for (is_carry, open_net_pnl, gross, fees, funding, side, w1, w2, w3) in attributions {
+    for (is_carry, is_tradfi, open_net_pnl, gross, fees, funding, side, w1, w2, w3) in attributions
+    {
         record_sleeve_attribution(
             state,
             is_carry,
+            is_tradfi,
             open_net_pnl,
             gross,
             fees,

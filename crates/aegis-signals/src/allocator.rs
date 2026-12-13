@@ -6,14 +6,19 @@
 //! enforces single-asset (`0.15`) and gross leverage caps, and classifies `rebalance_action`.
 
 use crate::breadth::{MarketRegime, RegimeGateConfig, RegimeGateState, MIN_REGIME_GATE_COINS};
-use crate::carry_momentum::{CarryMomentumMetrics, S1ScoringConfig};
+use crate::carry_momentum::{CarryMomentumMetrics, S1HorizonMode, S1ScoringConfig};
 use crate::carry_sleeve::{CarrySleeveConfig, TRIGGER_CARRY_PAIR};
 use crate::chop_carry_rv::{ChopCarryRvConfig, TRIGGER_CHOP_CARRY_RV_PAIR};
+use crate::correlation::{diversify_same_side_cluster_weights, lookup_pairwise_corr};
 use crate::event_reversion::EventReversionMetrics;
 use crate::features::ExitConfirmState;
 use crate::liquidity::{compute_one_tick_bps, MAX_ONE_TICK_BPS, MIN_FALLBACK_DAY_VOLUME_USDC};
+use crate::tradfi_sleeve::{TradFiSleeveConfig, TRIGGER_TRADFI_REV_CARRY};
 use crate::trend_breakout::TrendBreakoutMetrics;
-use aegis_core::{round_dp, ConfigMap, CooldownAssetView, ExchangeAsset, RiskTier, SleeveSignal};
+use aegis_core::{
+    is_hip3_tradfi_coin, round_dp, ConfigMap, CooldownAssetView, ExchangeAsset, RiskTier,
+    SleeveSignal,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -182,6 +187,8 @@ struct HeldHysteresisInput {
     chop_counter_breadth_exit: bool,
     is_chop_leg: bool,
     is_carry_leg: bool,
+    is_tradfi_leg: bool,
+    tradfi_composite_score: f64,
     s1_mom_score: f64,
     s1_carry_score: f64,
     s2_trend_alignment: i32,
@@ -563,6 +570,38 @@ pub struct AllocatorConfig {
     pub dynamic_sleeve_lookback_days: u32,
     #[serde(default = "default_dynamic_sleeve_shrinkage")]
     pub dynamic_sleeve_shrinkage: f64,
+    #[serde(default)]
+    pub enable_correlation_cluster_diversification: bool,
+    #[serde(default = "default_corr_cluster_strength")]
+    pub corr_cluster_strength: f64,
+    #[serde(default = "default_corr_cluster_power")]
+    pub corr_cluster_power: f64,
+    #[serde(default = "default_corr_cluster_lookback_days")]
+    pub corr_cluster_lookback_days: u32,
+    #[serde(default)]
+    pub corr_cluster_max_corr_threshold: f64,
+    #[serde(default = "default_corr_cluster_max_same_side")]
+    pub corr_cluster_max_same_side: usize,
+    #[serde(default)]
+    pub s1_momentum_horizon_mode: S1HorizonMode,
+    #[serde(default)]
+    pub tradfi_sleeve: TradFiSleeveConfig,
+}
+
+fn default_corr_cluster_max_same_side() -> usize {
+    2
+}
+
+fn default_corr_cluster_strength() -> f64 {
+    1.0
+}
+
+fn default_corr_cluster_power() -> f64 {
+    2.0
+}
+
+fn default_corr_cluster_lookback_days() -> u32 {
+    30
 }
 
 fn default_s1_momentum_weight() -> f64 {
@@ -687,6 +726,14 @@ impl Default for AllocatorConfig {
             enable_dynamic_sleeve_allocation: true,
             dynamic_sleeve_lookback_days: 90,
             dynamic_sleeve_shrinkage: 0.50,
+            enable_correlation_cluster_diversification: false,
+            corr_cluster_strength: 1.0,
+            corr_cluster_power: 2.0,
+            corr_cluster_lookback_days: 30,
+            corr_cluster_max_corr_threshold: 0.0,
+            corr_cluster_max_same_side: 2,
+            s1_momentum_horizon_mode: S1HorizonMode::Fast,
+            tradfi_sleeve: TradFiSleeveConfig::default(),
         }
     }
 }
@@ -800,6 +847,20 @@ impl AllocatorConfig {
             dynamic_sleeve_shrinkage: cfg
                 .get_f64("dynamic_sleeve_shrinkage", 0.50)
                 .clamp(0.0, 1.0),
+            enable_correlation_cluster_diversification: cfg
+                .get_bool("enable_correlation_cluster_diversification", false),
+            corr_cluster_strength: cfg.get_f64("corr_cluster_strength", 1.0).clamp(0.0, 5.0),
+            corr_cluster_power: cfg.get_f64("corr_cluster_power", 2.0).clamp(1.0, 4.0),
+            corr_cluster_lookback_days: cfg.get_i64("corr_cluster_lookback_days", 30).clamp(5, 180)
+                as u32,
+            corr_cluster_max_corr_threshold: cfg
+                .get_f64("corr_cluster_max_corr_threshold", 0.0)
+                .clamp(0.0, 0.99),
+            corr_cluster_max_same_side: cfg.get_usize("corr_cluster_max_same_side", 2).clamp(1, 20),
+            s1_momentum_horizon_mode: S1HorizonMode::parse(
+                &cfg.get_str("s1_momentum_horizon_mode", "fast"),
+            ),
+            tradfi_sleeve: TradFiSleeveConfig::from_config_map(cfg),
         }
     }
 
@@ -809,6 +870,7 @@ impl AllocatorConfig {
             residual_momentum_enabled: self.s1_residual_momentum_enabled,
             momentum_weight: self.s1_momentum_weight,
             carry_weight: self.s1_carry_weight,
+            horizon_mode: self.s1_momentum_horizon_mode,
         }
     }
 
@@ -1020,8 +1082,8 @@ fn apply_held_exit_hysteresis(
         return (0.0, false, true);
     }
 
-    let short_flush_emergency =
-        (input.cur_w < 0.0 && input.is_downward_flush) || input.s3_flush_atr_mult <= -3.5;
+    let short_flush_emergency = !input.is_tradfi_leg
+        && ((input.cur_w < 0.0 && input.is_downward_flush) || input.s3_flush_atr_mult <= -3.5);
     let base_emergency = input.counter_regime_held || short_flush_emergency;
 
     let min_delta = cfg.min_rebalance_delta_weight.max(1e-4);
@@ -1087,7 +1149,8 @@ fn apply_held_exit_hysteresis(
             let strong_reversal = input.unblocked_scaled_weight <= -min_hold_band
                 || input.w_s3 < 0.0
                 || input.s2_trend_alignment < 0
-                || input.s1_mom_score <= -winner_rev_thresh;
+                || input.s1_mom_score <= -winner_rev_thresh
+                || (input.is_tradfi_leg && input.tradfi_composite_score <= -winner_rev_thresh);
             return if strong_reversal {
                 (input.unblocked_scaled_weight, false, base_emergency)
             } else {
@@ -1100,6 +1163,7 @@ fn apply_held_exit_hysteresis(
             || input.w_s3 < 0.0
             || input.s2_trend_alignment < 0
             || input.s1_mom_score <= -rev_thresh
+            || (input.is_tradfi_leg && input.tradfi_composite_score <= -rev_thresh)
         {
             return (input.unblocked_scaled_weight, false, base_emergency);
         }
@@ -1109,8 +1173,9 @@ fn apply_held_exit_hysteresis(
                 || (input.s1_mom_score > 0.01 && s1_composite > 0.0)
                 || s1_composite > sup_thresh
                 || input.s2_trend_alignment > 0
-                || input.s3_flush_atr_mult <= -0.5
-                || input.s3_funding_zscore <= -0.8);
+                || (input.is_tradfi_leg && input.tradfi_composite_score > sup_thresh)
+                || (!input.is_tradfi_leg
+                    && (input.s3_flush_atr_mult <= -0.5 || input.s3_funding_zscore <= -0.8)));
 
         if has_mild_long_support {
             (input.cur_w, true, base_emergency)
@@ -1141,7 +1206,8 @@ fn apply_held_exit_hysteresis(
                 || input.w_s3 > 0.0
                 || input.unblocked_scaled_weight >= min_hold_band
                 || input.s2_trend_alignment > 0
-                || input.s1_mom_score >= winner_rev_thresh;
+                || input.s1_mom_score >= winner_rev_thresh
+                || (input.is_tradfi_leg && input.tradfi_composite_score >= winner_rev_thresh);
             return if strong_reversal {
                 (input.unblocked_scaled_weight, false, base_emergency)
             } else {
@@ -1155,6 +1221,7 @@ fn apply_held_exit_hysteresis(
             || input.unblocked_scaled_weight >= min_hold_band
             || input.s2_trend_alignment > 0
             || input.s1_mom_score >= rev_thresh
+            || (input.is_tradfi_leg && input.tradfi_composite_score >= rev_thresh)
         {
             return (input.unblocked_scaled_weight, false, base_emergency);
         }
@@ -1164,12 +1231,14 @@ fn apply_held_exit_hysteresis(
                 || (input.s1_mom_score < -0.01 && s1_composite < 0.0)
                 || s1_composite < -sup_thresh
                 || input.s2_trend_alignment < 0
-                || input.s3_flush_atr_mult >= 0.5
-                || input.s3_funding_zscore >= 0.8
-                || (input.s3_flush_atr_mult > -2.0
-                    && input.s3_flush_atr_mult < -0.1
-                    && input.s1_mom_score <= 0.0
-                    && input.s2_trend_alignment <= 0));
+                || (input.is_tradfi_leg && input.tradfi_composite_score < -sup_thresh)
+                || (!input.is_tradfi_leg
+                    && (input.s3_flush_atr_mult >= 0.5
+                        || input.s3_funding_zscore >= 0.8
+                        || (input.s3_flush_atr_mult > -2.0
+                            && input.s3_flush_atr_mult < -0.1
+                            && input.s1_mom_score <= 0.0
+                            && input.s2_trend_alignment <= 0))));
 
         if has_mild_short_support {
             (input.cur_w, true, base_emergency)
@@ -1373,6 +1442,90 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
     exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
     realized_portfolio_vol: Option<f64>,
 ) -> Vec<SleeveSignalInput> {
+    allocate_multi_sleeve_weights_full_with_vol_and_corr(
+        assets,
+        s1_map,
+        s2_map,
+        s3_map,
+        held_contexts,
+        active_cooldowns,
+        regime_gate,
+        cfg,
+        bar_ts_by_asset,
+        dev_24h_by_asset,
+        ext_72h_by_asset,
+        range_bottom_vetoed_ids,
+        unconfirmed_regime_bias,
+        exit_confirm_by_asset,
+        realized_portfolio_vol,
+        None,
+    )
+}
+
+/// Full internal allocator entrypoint supporting optional realized portfolio EWMA volatility and
+/// causal trailing pairwise correlation map for same-side cluster diversification.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_and_corr(
+    assets: &[ExchangeAsset],
+    s1_map: &HashMap<i64, CarryMomentumMetrics>,
+    s2_map: &HashMap<i64, TrendBreakoutMetrics>,
+    s3_map: &HashMap<i64, EventReversionMetrics>,
+    held_contexts: &HashMap<i64, HeldPositionContext>,
+    active_cooldowns: &[CooldownAssetView],
+    regime_gate: &RegimeGateState,
+    cfg: &AllocatorConfig,
+    bar_ts_by_asset: &HashMap<i64, i64>,
+    dev_24h_by_asset: &HashMap<i64, f64>,
+    ext_72h_by_asset: &HashMap<i64, (f64, f64, f64)>,
+    range_bottom_vetoed_ids: &HashSet<i64>,
+    unconfirmed_regime_bias: i8,
+    exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
+    realized_portfolio_vol: Option<f64>,
+    pairwise_corr_opt: Option<&HashMap<(i64, i64), f64>>,
+) -> Vec<SleeveSignalInput> {
+    allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+        assets,
+        s1_map,
+        s2_map,
+        s3_map,
+        held_contexts,
+        active_cooldowns,
+        regime_gate,
+        cfg,
+        bar_ts_by_asset,
+        dev_24h_by_asset,
+        ext_72h_by_asset,
+        range_bottom_vetoed_ids,
+        unconfirmed_regime_bias,
+        exit_confirm_by_asset,
+        realized_portfolio_vol,
+        pairwise_corr_opt,
+        None,
+    )
+}
+
+/// Full internal allocator entrypoint supporting Sleeve 5 TradFi continuous composite scores for
+/// held-position exit hysteresis without polluting S1 momentum/carry telemetry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+    assets: &[ExchangeAsset],
+    s1_map: &HashMap<i64, CarryMomentumMetrics>,
+    s2_map: &HashMap<i64, TrendBreakoutMetrics>,
+    s3_map: &HashMap<i64, EventReversionMetrics>,
+    held_contexts: &HashMap<i64, HeldPositionContext>,
+    active_cooldowns: &[CooldownAssetView],
+    regime_gate: &RegimeGateState,
+    cfg: &AllocatorConfig,
+    bar_ts_by_asset: &HashMap<i64, i64>,
+    dev_24h_by_asset: &HashMap<i64, f64>,
+    ext_72h_by_asset: &HashMap<i64, (f64, f64, f64)>,
+    range_bottom_vetoed_ids: &HashSet<i64>,
+    unconfirmed_regime_bias: i8,
+    exit_confirm_by_asset: &mut HashMap<i64, ExitConfirmState>,
+    realized_portfolio_vol: Option<f64>,
+    pairwise_corr_opt: Option<&HashMap<(i64, i64), f64>>,
+    s5_composite_by_asset: Option<&HashMap<i64, f64>>,
+) -> Vec<SleeveSignalInput> {
     let lev_mult = cfg.effective_leverage_multiplier();
     let max_single = cfg.max_single_asset_weight.max(0.01);
     let max_gross = cfg.max_gross_leverage_x.max(0.10);
@@ -1424,6 +1577,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
         quality_ok: bool,
         is_carry_pair: bool,
         is_chop_leg: bool,
+        is_tradfi_sig: bool,
         is_btc: bool,
         is_btc_hedge_leg: bool,
     }
@@ -1474,6 +1628,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
         };
         let is_carry_pair = s3_event_trigger == Some(TRIGGER_CARRY_PAIR);
         let is_chop_leg = ctx.is_chop_pair || s3_event_trigger == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
+        let is_tradfi_sig = s3_event_trigger == Some(TRIGGER_TRADFI_REV_CARRY);
         let is_btc =
             asset.coin.eq_ignore_ascii_case("BTC") || asset.symbol.eq_ignore_ascii_case("BTC-USDC");
         let beta = s1
@@ -1483,7 +1638,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
         let raw = w_s1 + w_s2 + w_s3;
         if raw.abs() > 1e-9 {
             let vol = s1.map(|x| x.annualized_vol).unwrap_or(0.65).max(0.05);
-            if !is_carry_pair && !is_chop_leg {
+            if !is_carry_pair && !is_chop_leg && !is_tradfi_sig {
                 beta_num += raw.abs() * beta;
                 beta_den += raw.abs();
             }
@@ -1499,6 +1654,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
             quality_ok,
             is_carry_pair,
             is_chop_leg,
+            is_tradfi_sig,
             is_btc,
             is_btc_hedge_leg: false,
         });
@@ -1524,7 +1680,52 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
         1.0
     };
 
-    // Switchable market-beta neutralization across directional drafts (never alters carry/chop legs).
+    // Causal same-side empirical correlation-cluster diversification (Grinold breadth / anti-clustering):
+    // smoothly down-weights crowded correlated clusters before beta neutralization so independent
+    // sectors share capital fairly while preserving pre-diversification directional gross weight.
+    if cfg.enable_correlation_cluster_diversification {
+        if let Some(corr_map) = pairwise_corr_opt.filter(|m| !m.is_empty()) {
+            let dir_indices: Vec<usize> = pre_drafts
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    p.quality_ok
+                        && p.asset_eligible
+                        && !p.is_carry_pair
+                        && !p.is_chop_leg
+                        && !p.is_tradfi_sig
+                        && (p.w_s1 + p.w_s2 + p.w_s3).abs() > 1e-9
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if dir_indices.len() >= 2 {
+                let weights_vec: Vec<f64> = dir_indices
+                    .iter()
+                    .map(|&i| pre_drafts[i].w_s1 + pre_drafts[i].w_s2 + pre_drafts[i].w_s3)
+                    .collect();
+                let ids_vec: Vec<i64> = dir_indices.iter().map(|&i| assets[i].id).collect();
+                let diversified = diversify_same_side_cluster_weights(
+                    &weights_vec,
+                    &ids_vec,
+                    corr_map,
+                    cfg.corr_cluster_strength,
+                    cfg.corr_cluster_power,
+                );
+                for (k, &idx) in dir_indices.iter().enumerate() {
+                    let w_old = weights_vec[k];
+                    let w_new = diversified[k];
+                    if w_old.abs() > 1e-9 && w_old * w_new > 0.0 {
+                        let scale = w_new / w_old;
+                        pre_drafts[idx].w_s1 *= scale;
+                        pre_drafts[idx].w_s2 *= scale;
+                        pre_drafts[idx].w_s3 *= scale;
+                    }
+                }
+            }
+        }
+    }
+
+    // Switchable market-beta neutralization across directional drafts (never alters carry/chop/tradfi legs).
     if cfg.enable_beta_neutralization {
         match cfg.beta_neutralization_mode {
             BetaNeutralizationMode::SubspaceProjection => {
@@ -1536,6 +1737,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
                             && p.asset_eligible
                             && !p.is_carry_pair
                             && !p.is_chop_leg
+                            && !p.is_tradfi_sig
                             && (p.w_s1 + p.w_s2 + p.w_s3).abs() > 1e-9
                             && p.beta.is_finite()
                             && p.beta > 1e-9
@@ -1573,6 +1775,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
                         && p.asset_eligible
                         && !p.is_carry_pair
                         && !p.is_chop_leg
+                        && !p.is_tradfi_sig
                 });
                 let net_beta: f64 = pre_drafts
                     .iter()
@@ -1582,6 +1785,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
                             && p.asset_eligible
                             && !p.is_carry_pair
                             && !p.is_chop_leg
+                            && !p.is_tradfi_sig
                     })
                     .map(|p| (p.w_s1 + p.w_s2 + p.w_s3) * p.beta)
                     .sum();
@@ -1601,6 +1805,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
                     let raw_pre = p.w_s1 + p.w_s2 + p.w_s3;
                     if !p.is_carry_pair
                         && !p.is_chop_leg
+                        && !p.is_tradfi_sig
                         && raw_pre.abs() > 1e-9
                         && p.beta > 1e-9
                         && avg_beta > 1e-9
@@ -1635,15 +1840,19 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
         let quality_ok = pre.quality_ok;
         let is_carry_pair = pre.is_carry_pair;
         let is_chop_leg = pre.is_chop_leg;
+        let is_tradfi_sig = pre.is_tradfi_sig;
+        let is_tradfi_asset =
+            is_tradfi_sig || is_hip3_tradfi_coin(&asset.coin) || is_hip3_tradfi_coin(&asset.symbol);
         let is_btc_hedge_leg = pre.is_btc_hedge_leg;
         let w_s1 = pre.w_s1;
         let w_s2 = pre.w_s2;
         let w_s3 = pre.w_s3;
 
-        let is_downward_flush = (w_s3 > 0.0
-            && s3_flush_atr_mult < 0.0
-            && (s1_mom_score >= 0.0 || s2_trend_alignment >= 0))
-            || (s3_flush_atr_mult <= -3.5 && s3_funding_zscore < 0.5);
+        let is_downward_flush = !is_tradfi_asset
+            && ((w_s3 > 0.0
+                && s3_flush_atr_mult < 0.0
+                && (s1_mom_score >= 0.0 || s2_trend_alignment >= 0))
+                || (s3_flush_atr_mult <= -3.5 && s3_funding_zscore < 0.5));
         let w_s1 = if is_downward_flush {
             w_s1.max(0.0)
         } else {
@@ -1740,7 +1949,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
         };
         let total_regime_mult = eff_side_mult * solo_s1_chop_mult;
 
-        let (w_s1, w_s2, w_s3) = if is_carry_pair {
+        let (w_s1, w_s2, w_s3) = if is_carry_pair || is_tradfi_asset {
             (w_s1, w_s2, w_s3)
         } else {
             (
@@ -1771,8 +1980,9 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
             || regime_gate.regime == MarketRegime::CapitulationShock
             || regime_gate.breadth_bull >= 0.80
             || regime_gate.breadth_bull <= 0.20;
-        let counter_regime_held = ((cur_w > 0.0 && regime_gate.block_new_longs)
-            || (cur_w < 0.0 && regime_gate.block_new_shorts))
+        let counter_regime_held = !is_tradfi_asset
+            && ((cur_w > 0.0 && regime_gate.block_new_longs)
+                || (cur_w < 0.0 && regime_gate.block_new_shorts))
             && allow_counter_regime_emergency;
 
         let in_rotational_chop = regime_gate.regime == MarketRegime::RotationalChop
@@ -1783,10 +1993,15 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
             && in_rotational_chop
             && regime_gate.eligible_coin_count >= MIN_REGIME_GATE_COINS
             && !is_chop_leg
+            && !is_tradfi_asset
             && w_s3.abs() < 1e-6
             && ((cur_w < 0.0 && regime_gate.breadth_bull >= short_exit_br)
                 || (cur_w > 0.0 && regime_gate.breadth_bull <= long_exit_br));
 
+        let tradfi_composite_score = s5_composite_by_asset
+            .and_then(|m| m.get(&asset.id).copied())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         let hyst_input = HeldHysteresisInput {
             cur_w,
             unblocked_scaled_weight,
@@ -1800,6 +2015,8 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
             chop_counter_breadth_exit,
             is_chop_leg,
             is_carry_leg,
+            is_tradfi_leg: is_tradfi_asset,
+            tradfi_composite_score,
             s1_mom_score,
             s1_carry_score,
             s2_trend_alignment,
@@ -1811,7 +2028,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
             apply_held_exit_hysteresis(&hyst_input, &hyst_cfg);
 
         // Defense-in-depth Breadth Regime Gate (`P1-Strat`) + unconfirmed macro regime flip gate:
-        // NEVER blocks CLOSE or REDUCE!
+        // NEVER blocks CLOSE or REDUCE! Bypassed by delta-neutral carry pairs and HIP-3 TradFi S5.
         let mut regime_blocked = false;
         let apply_side_block = |desired: f64, block_dir: f64, blocked_flag: &mut bool| -> f64 {
             if cur_w.abs() < 1e-4 && desired * block_dir > 0.0 {
@@ -1832,7 +2049,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
             }
         };
         let mut post_regime_weight = effective_desired_weight;
-        if !is_carry_pair {
+        if !is_carry_pair && !is_tradfi_asset {
             if regime_gate.block_new_shorts || (w_s3.abs() < 1e-6 && unconfirmed_regime_bias < 0) {
                 post_regime_weight =
                     apply_side_block(post_regime_weight, -1.0, &mut regime_blocked);
@@ -1871,6 +2088,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
 
         // Solo-S1 Weight Cap: cap unconfirmed solo-S1 entries below max_single_asset_weight
         if !is_btc_hedge_leg
+            && !is_tradfi_asset
             && cfg.solo_s1_max_weight.is_finite()
             && cfg.solo_s1_max_weight > 0.0
             && w_s1.abs() > 1e-6
@@ -1901,6 +2119,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
         };
         if cfg.require_s2_confirm_longs_outside_bull
             && !is_bull_regime
+            && !is_tradfi_asset
             && w_s3.abs() < 1e-6
             && s2_trend_alignment <= 0
         {
@@ -1915,7 +2134,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
 
         // Overextension / Post-Crash Exhaustion Entry Guard for fresh non-S3 entries and scale-ins
         let mut overextended_blocked = false;
-        if w_s3.abs() < 1e-6 && capped_single.abs() > 1e-6 {
+        if !is_tradfi_asset && w_s3.abs() < 1e-6 && capped_single.abs() > 1e-6 {
             let dir_sign = if capped_single > 0.0 { 1.0 } else { -1.0 };
             let ext_24h = cfg.max_entry_24h_extension_pct.is_finite()
                 && cfg.max_entry_24h_extension_pct > 0.0
@@ -2067,6 +2286,77 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol(
             range_bottom_blocked,
             event_trigger,
         });
+    }
+
+    // Optional greedy same-side correlation-cluster slot cap: prevents fresh directional candidates
+    // from clustering more than `corr_cluster_max_same_side` correlated assets (rho >= threshold)
+    // on the same side, while never forcing closes on already-held positions or carry/chop legs.
+    if cfg.corr_cluster_max_corr_threshold.is_finite() && cfg.corr_cluster_max_corr_threshold > 1e-6
+    {
+        if let Some(corr_map) = pairwise_corr_opt.filter(|m| !m.is_empty()) {
+            let thresh = cfg.corr_cluster_max_corr_threshold.clamp(0.10, 0.99);
+            let max_per = cfg.corr_cluster_max_same_side.max(1);
+            let mut accepted: Vec<(i64, f64)> = Vec::new();
+            for d in &drafts {
+                let is_special = matches!(
+                    d.event_trigger.as_deref(),
+                    Some(TRIGGER_CARRY_PAIR) | Some(TRIGGER_CHOP_CARRY_RV_PAIR)
+                );
+                if !is_special
+                    && d.current_weight.abs() >= 1e-4
+                    && d.capped_single_weight.abs() >= 1e-4
+                {
+                    accepted.push((d.asset.id, d.capped_single_weight));
+                }
+            }
+            let mut fresh_order: Vec<usize> = drafts
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    let is_special = matches!(
+                        d.event_trigger.as_deref(),
+                        Some(TRIGGER_CARRY_PAIR) | Some(TRIGGER_CHOP_CARRY_RV_PAIR)
+                    );
+                    !is_special
+                        && d.current_weight.abs() < 1e-4
+                        && d.capped_single_weight.abs() >= 1e-4
+                })
+                .map(|(i, _)| i)
+                .collect();
+            fresh_order.sort_by(|&a, &b| {
+                drafts[b]
+                    .capped_single_weight
+                    .abs()
+                    .total_cmp(&drafts[a].capped_single_weight.abs())
+                    .then_with(|| {
+                        drafts[b]
+                            .asset
+                            .day_volume_usdc
+                            .total_cmp(&drafts[a].asset.day_volume_usdc)
+                    })
+                    .then_with(|| drafts[a].asset.id.cmp(&drafts[b].asset.id))
+            });
+            for idx in fresh_order {
+                let aid = drafts[idx].asset.id;
+                let w = drafts[idx].capped_single_weight;
+                let close_cnt = accepted
+                    .iter()
+                    .filter(|&&(other_id, other_w)| {
+                        other_id != aid
+                            && w * other_w > 0.0
+                            && lookup_pairwise_corr(corr_map, aid, other_id) >= thresh
+                    })
+                    .count();
+                if close_cnt >= max_per {
+                    drafts[idx].capped_single_weight = 0.0;
+                    drafts[idx].w_s1 = 0.0;
+                    drafts[idx].w_s2 = 0.0;
+                    drafts[idx].w_s3 = 0.0;
+                } else {
+                    accepted.push((aid, w));
+                }
+            }
+        }
     }
 
     let prune_cap = cfg.max_open_positions.saturating_add(6).max(12);
@@ -5652,5 +5942,224 @@ mod tests {
         );
         assert_eq!(out[0].target_weight, 0.0);
         assert_eq!(out[0].rebalance_action, ACTION_CLOSE);
+    }
+
+    #[test]
+    fn test_correlation_cluster_cap_blocks_third_correlated_entry_and_preserves_held() {
+        let assets = vec![
+            test_asset(1, 50_000_000.0), // fresh high-conviction correlated L1
+            test_asset(2, 40_000_000.0), // fresh mid-conviction correlated L1 (should be capped)
+            test_asset(3, 30_000_000.0), // fresh low-conviction correlated L1 (should be capped)
+            test_asset(4, 25_000_000.0), // fresh uncorrelated independent sector (must pass)
+            test_asset(5, 60_000_000.0), // already-held correlated L1 (must be preserved)
+        ];
+        let mk_s1 = |id: i64, w: f64| CarryMomentumMetrics {
+            asset_id: id,
+            symbol: format!("A{id}-USDC"),
+            annualized_vol: 0.50,
+            market_beta: 1.0,
+            s1_mom_score: 0.70,
+            s1_carry_score: 0.10,
+            w_s1_carry_mom: w,
+            passes_quality: true,
+        };
+        let s1_map = HashMap::from([
+            (1, mk_s1(1, 0.14)),
+            (2, mk_s1(2, 0.12)),
+            (3, mk_s1(3, 0.10)),
+            (4, mk_s1(4, 0.09)),
+            (5, mk_s1(5, 0.13)),
+        ]);
+        let held = HashMap::from([(
+            5,
+            HeldPositionContext {
+                current_weight: 0.13,
+                unrealized_pnl_pct: 0.01,
+                ..Default::default()
+            },
+        )]);
+
+        let mut corr = HashMap::new();
+        for &(a, b) in &[(1, 2), (1, 3), (1, 5), (2, 3), (2, 5), (3, 5)] {
+            corr.insert(crate::correlation::corr_pair_key(a, b), 0.85);
+        }
+        for a in [1, 2, 3, 5] {
+            corr.insert(crate::correlation::corr_pair_key(a, 4), 0.10);
+        }
+
+        let cfg = AllocatorConfig {
+            corr_cluster_max_corr_threshold: 0.75,
+            corr_cluster_max_same_side: 2,
+            max_net_exposure_ratio_of_gross: 1.0,
+            enable_beta_neutralization: false,
+            enable_regime_budget_multipliers: false,
+            solo_s1_max_weight: 0.0,
+            ..Default::default()
+        };
+
+        let mut exit_confirm = HashMap::new();
+        let out = allocate_multi_sleeve_weights_full_with_vol_and_corr(
+            &assets,
+            &s1_map,
+            &HashMap::new(),
+            &HashMap::new(),
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut exit_confirm,
+            None,
+            Some(&corr),
+        );
+        let by_id: HashMap<i64, &SleeveSignalInput> = out.iter().map(|s| (s.asset_id, s)).collect();
+
+        // Held asset 5 preserved + highest-conviction fresh correlated asset 1 admitted (2 total in cluster)
+        assert!(
+            by_id[&5].target_weight > 0.05,
+            "held asset 5 must remain open"
+        );
+        assert!(
+            by_id[&1].target_weight > 0.05,
+            "top fresh correlated asset 1 must be admitted"
+        );
+        // 3rd and 4th correlated clones (ids 2 and 3) must be blocked by the cap of 2
+        assert_eq!(
+            by_id[&2].target_weight, 0.0,
+            "3rd correlated same-side asset 2 must be blocked"
+        );
+        assert_eq!(
+            by_id[&3].target_weight, 0.0,
+            "4th correlated same-side asset 3 must be blocked"
+        );
+        // Uncorrelated independent asset 4 must be admitted
+        assert!(
+            by_id[&4].target_weight > 0.05,
+            "independent sector asset 4 must be admitted"
+        );
+    }
+
+    #[test]
+    fn test_tradfi_s5_bypasses_crypto_regime_chop_solo_cap_while_obeying_caps_and_cooldown() {
+        let mut nvda = test_asset(101, 25_000_000.0);
+        nvda.coin = "xyz:NVDA".to_string();
+        nvda.symbol = "xyz:NVDA-USDC".to_string();
+        let mut amd = test_asset(102, 20_000_000.0);
+        amd.coin = "xyz:AMD".to_string();
+        amd.symbol = "xyz:AMD-USDC".to_string();
+        let mut gold = test_asset(103, 18_000_000.0);
+        gold.coin = "xyz:GOLD".to_string();
+        gold.symbol = "xyz:GOLD-USDC".to_string();
+        let btc = test_asset(1, 50_000_000.0);
+
+        let mut s1_map = HashMap::new();
+        s1_map.insert(
+            1,
+            CarryMomentumMetrics {
+                asset_id: 1,
+                symbol: btc.symbol.clone(),
+                annualized_vol: 0.50,
+                market_beta: 1.0,
+                s1_mom_score: 0.40,
+                s1_carry_score: 0.20,
+                w_s1_carry_mom: 0.14,
+                passes_quality: true,
+            },
+        );
+        let mut s3_map = HashMap::new();
+        for (aid, sym, w) in [
+            (101, "xyz:NVDA-USDC", 0.22), // exceeds max_single=0.15 so single-asset cap is tested
+            (102, "xyz:AMD-USDC", 0.10),  // on cooldown
+            (103, "xyz:GOLD-USDC", 0.12), // held long in RotationalChop
+        ] {
+            s3_map.insert(
+                aid,
+                EventReversionMetrics {
+                    asset_id: aid,
+                    symbol: sym.to_string(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: w,
+                    event_trigger: Some(TRIGGER_TRADFI_REV_CARRY.to_string()),
+                    passes_quality: true,
+                },
+            );
+        }
+
+        let mut held = HashMap::new();
+        held.insert(
+            103,
+            HeldPositionContext {
+                current_weight: 0.12,
+                unrealized_pnl_pct: 0.0,
+                ..Default::default()
+            },
+        );
+
+        let cooldowns = vec![CooldownAssetView {
+            cooldown_id: 1,
+            asset_id: 102,
+            symbol: "xyz:AMD-USDC".to_string(),
+            coin: "xyz:AMD".to_string(),
+            cooldown_type: "STOP_OUT".to_string(),
+            reason: "stop".to_string(),
+            triggered_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_003_600_000,
+            remaining_seconds: 3600,
+            updated_at_ms: 1_700_000_000_000,
+        }];
+
+        // Crypto regime blocks ALL longs (BearContraction) AND has low regime mults + solo_s1 cap
+        let bear_gate = RegimeGateState {
+            regime: MarketRegime::BearContraction,
+            regime_label: "BEAR_CONTRACTION".to_string(),
+            breadth_bull: 0.20,
+            eligible_coin_count: 10,
+            block_new_longs: true,
+            block_new_shorts: false,
+            long_weight_mult: 0.25,
+            short_weight_mult: 1.0,
+            ..RegimeGateState::default()
+        };
+        let cfg = AllocatorConfig {
+            max_single_asset_weight: 0.15,
+            max_gross_leverage_x: 1.00,
+            enable_regime_budget_multipliers: true,
+            solo_s1_max_weight: 0.04,
+            chop_exit_counter_breadth_directional: true,
+            ..AllocatorConfig::default()
+        };
+
+        let out = allocate_multi_sleeve_weights_with_context(
+            &[btc, nvda, amd, gold],
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &held,
+            &cooldowns,
+            &bear_gate,
+            &cfg,
+        );
+        let by_id: HashMap<i64, &SleeveSignalInput> = out.iter().map(|s| (s.asset_id, s)).collect();
+
+        // Native crypto BTC long is blocked by BearContraction
+        assert_eq!(by_id[&1].target_weight, 0.0);
+        assert_eq!(by_id[&1].rebalance_action, ACTION_REGIME_BLOCKED);
+
+        // xyz:NVDA bypasses BearContraction + regime mult + solo_s1_max_weight, capped cleanly at max_single=0.15
+        assert!((by_id[&101].target_weight - 0.15).abs() < 1e-6);
+        assert_eq!(by_id[&101].rebalance_action, ACTION_OPEN_LONG);
+
+        // xyz:AMD still respects active cooldown
+        assert_eq!(by_id[&102].target_weight, 0.0);
+        assert_eq!(by_id[&102].rebalance_action, ACTION_COOLDOWN_BLOCKED);
+
+        // Held xyz:GOLD is NOT forced closed by BearContraction
+        assert!((by_id[&103].target_weight - 0.12).abs() < 1e-6);
+        assert_eq!(by_id[&103].rebalance_action, ACTION_HOLD);
     }
 }

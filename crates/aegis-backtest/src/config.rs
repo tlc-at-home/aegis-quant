@@ -389,7 +389,7 @@ pub struct ExitReasonSummary {
     pub net_pnl_usdc: f64,
 }
 
-/// Per-sleeve (S1/S2/S3/S4) performance, fee, and funding attribution breakdown (`v2.2`).
+/// Per-sleeve (S1/S2/S3/S4/S5) performance, fee, and funding attribution breakdown (`v3.0`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SleeveAttributionBreakdown {
     pub net_pnl_usdc: f64,
@@ -443,6 +443,8 @@ pub struct BacktestReport {
     pub s3_attribution_usdc: f64,
     #[serde(default)]
     pub s4_attribution_usdc: f64,
+    #[serde(default)]
+    pub s5_attribution_usdc: f64,
     #[serde(default)]
     pub sleeve_breakdown: BTreeMap<String, SleeveAttributionBreakdown>,
     #[serde(default)]

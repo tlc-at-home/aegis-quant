@@ -894,7 +894,8 @@ mod tests {
         let sleeve_sum = report.s1_attribution_usdc
             + report.s2_attribution_usdc
             + report.s3_attribution_usdc
-            + report.s4_attribution_usdc;
+            + report.s4_attribution_usdc
+            + report.s5_attribution_usdc;
         let total_pnl = report.final_equity_usdc - report.initial_equity_usdc;
         assert!(
             (sleeve_sum - total_pnl).abs() < 0.25,
@@ -1412,6 +1413,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: target_w.abs(),
             total_net_weight: target_w,
             carry_partner_by_asset: HashMap::new(),
@@ -1742,6 +1744,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.25,
             total_net_weight: 0.25,
             carry_partner_by_asset: HashMap::new(),
@@ -1809,6 +1812,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.50,
             total_net_weight: 0.50,
             carry_partner_by_asset: HashMap::new(),
@@ -2141,6 +2145,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.05,
             total_net_weight: 0.05,
             carry_partner_by_asset: HashMap::new(),
@@ -2203,6 +2208,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.10,
             total_net_weight: 0.10,
             carry_partner_by_asset: HashMap::new(),
@@ -2752,6 +2758,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.60,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.60,
             total_net_weight: 0.20,
             carry_partner_by_asset: HashMap::new(),
@@ -3334,6 +3341,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.15,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.25,
             total_net_weight: -0.25,
             carry_partner_by_asset: HashMap::new(),
@@ -3930,6 +3938,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.0,
             total_net_weight: 0.0,
             carry_partner_by_asset: HashMap::new(),
@@ -4208,6 +4217,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.20,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.20,
             total_net_weight: 0.0,
             carry_partner_by_asset: HashMap::from([
@@ -4782,6 +4792,7 @@ mod tests {
             s2_gross_weight: 0.0,
             s3_gross_weight: 0.0,
             s4_gross_weight: 0.20,
+            s5_gross_weight: 0.0,
             total_gross_weight: 0.20,
             total_net_weight: 0.0,
             carry_partner_by_asset,
@@ -5949,5 +5960,129 @@ mod tests {
                 snap.created_at_ms
             );
         }
+    }
+
+    #[test]
+    fn test_v3_backtest_s5_tradfi_attribution_and_sleeve_breakdown_reconciliation() {
+        let (mut assets, mut bars_by_asset) = BacktestEngine::generate_canonical_dataset(20, 48);
+        let base_bars = bars_by_asset[&1].clone();
+
+        // Add 3 HIP-3 xyz TradFi assets (NVDA, EUR, BRENTOIL) with distinct oscillating paths & carry
+        let specs = [
+            (
+                10_001_i64,
+                "xyz:NVDA",
+                120.0_f64,
+                0.01_f64,
+                0.006_f64,
+                -0.00012_f64,
+            ),
+            (
+                10_002_i64,
+                "xyz:BRENTOIL",
+                75.0_f64,
+                0.01_f64,
+                0.006_f64,
+                -0.00009_f64,
+            ),
+            (
+                10_003_i64,
+                "xyz:EUR",
+                1.10_f64,
+                0.0001_f64,
+                0.0008_f64,
+                -0.00007_f64,
+            ),
+        ];
+        for (aid, coin, base_px, tick, half_range, fr) in specs {
+            let mut px = base_px;
+            let mut series = Vec::with_capacity(base_bars.len());
+            for (idx, b) in base_bars.iter().enumerate() {
+                let wave = ((idx as f64) * 0.35 + (aid as f64)).sin() * (half_range * 1.8);
+                let open = px;
+                px = (px * (1.0 + wave + 0.0003)).max(base_px * 0.5);
+                series.push(OhlcvBar {
+                    id: (idx + 1) as i64,
+                    asset_id: aid,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: b.timestamp_ms,
+                    open,
+                    high: open.max(px) * (1.0 + half_range),
+                    low: open.min(px) * (1.0 - half_range),
+                    close: px,
+                    volume: 150_000.0,
+                    funding_rate: fr,
+                    created_at_ms: b.timestamp_ms,
+                    updated_at_ms: b.timestamp_ms,
+                });
+            }
+            let last_close = series.last().unwrap().close;
+            assets.push(ExchangeAsset {
+                id: aid,
+                symbol: format!("{coin}-USDC"),
+                coin: coin.to_string(),
+                asset_index: 100_000 + (aid % 100) as u32,
+                sz_decimals: 3,
+                tick_size: tick,
+                lot_step_size: 0.001,
+                max_leverage: 20.0,
+                mark_price: last_close,
+                mid_price: last_close,
+                oracle_price: last_close,
+                funding_rate_hourly: fr,
+                day_volume_usdc: 30_000_000.0,
+                open_interest_usdc: 12_000_000.0,
+                prev_day_price: last_close,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: false,
+                created_at_ms: base_bars[0].timestamp_ms,
+                updated_at_ms: base_bars[0].timestamp_ms,
+            });
+            bars_by_asset.insert(aid, series);
+        }
+
+        // 1. With v3-meds1-with-xyz profile (S5 enabled): S5 attributes trades and reconciles total PnL
+        let mut cfg_xyz = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1WithXyz.apply_to(&mut cfg_xyz);
+        cfg_xyz.insert("backtest_warmup_bars", "48");
+        let bt_xyz = BacktestEngine::from_config_map(&cfg_xyz, 20);
+        let rep_xyz = bt_xyz.run_walk_forward(&assets, &bars_by_asset).unwrap();
+
+        assert!(
+            rep_xyz.sleeve_breakdown.contains_key("S5"),
+            "BacktestReport.sleeve_breakdown must include S5 when enable_hip3_xyz_tradfi=true"
+        );
+        let s5_bd = &rep_xyz.sleeve_breakdown["S5"];
+        assert!(
+            s5_bd.trade_count > 0 || rep_xyz.s5_attribution_usdc.abs() > 1e-6,
+            "Expected active S5 TradFi trades/attribution, got breakdown={s5_bd:?}, attr={}",
+            rep_xyz.s5_attribution_usdc
+        );
+        assert!(
+            (rep_xyz.s5_attribution_usdc - s5_bd.net_pnl_usdc).abs() <= 0.02,
+            "s5_attribution_usdc ({}) must match sleeve_breakdown[S5].net_pnl_usdc ({})",
+            rep_xyz.s5_attribution_usdc,
+            s5_bd.net_pnl_usdc
+        );
+        let sleeve_sum = rep_xyz.s1_attribution_usdc
+            + rep_xyz.s2_attribution_usdc
+            + rep_xyz.s3_attribution_usdc
+            + rep_xyz.s4_attribution_usdc
+            + rep_xyz.s5_attribution_usdc;
+        let total_pnl = rep_xyz.final_equity_usdc - rep_xyz.initial_equity_usdc;
+        assert!(
+            (sleeve_sum - total_pnl).abs() < 0.35,
+            "5-sleeve attribution sum ({sleeve_sum:.2}) must reconcile with total PnL ({total_pnl:.2})"
+        );
+
+        // 2. With pure crypto v3-meds1-diversified (enable_hip3_xyz_tradfi=false): zero S5 attribution & no S5 key
+        let mut cfg_crypto = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1Diversified.apply_to(&mut cfg_crypto);
+        cfg_crypto.insert("backtest_warmup_bars", "48");
+        let bt_crypto = BacktestEngine::from_config_map(&cfg_crypto, 20);
+        let rep_crypto = bt_crypto.run_walk_forward(&assets, &bars_by_asset).unwrap();
+        assert_eq!(rep_crypto.s5_attribution_usdc, 0.0);
+        assert!(!rep_crypto.sleeve_breakdown.contains_key("S5"));
     }
 }

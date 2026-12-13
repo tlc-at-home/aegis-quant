@@ -17,15 +17,33 @@ use aegis_core::{
     compute_position_pnl_pct, AegisError, ClosedPositionView, ConfigMap, CooldownAssetView,
     ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderedAssetView, PortfolioSnapshot,
     PriorityWatchView, Result, SleeveS1AssetView, SleeveS2AssetView, SleeveS3AssetView,
-    SleeveS4AssetView, SystemConfigRow, TelemetryLogRecord,
+    SleeveS4AssetView, SleeveS5AssetView, SystemConfigRow, TelemetryLogRecord,
 };
 use mysql::prelude::*;
 use mysql::{params, PooledConn};
 use std::collections::HashSet;
 
 const CARRY_PAIR_TRIGGER: &str = "CARRY_PAIR";
+const TRADFI_REV_CARRY_TRIGGER: &str = "TRADFI_REV_CARRY";
 const DEFAULT_CARRY_MIN_OI_USDC: f64 = 15_000_000.0;
 const DEFAULT_CARRY_MIN_DAY_VOLUME_USDC: f64 = 2_000_000.0;
+const DEFAULT_TRADFI_DEX_NAME: &str = "xyz";
+const DEFAULT_TRADFI_MIN_OI_USDC: f64 = 100_000.0;
+const DEFAULT_TRADFI_MIN_DAY_VOLUME_USDC: f64 = 500_000.0;
+
+fn sanitize_tradfi_dex_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if !lower.is_empty()
+        && lower.len() <= 16
+        && lower
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        lower
+    } else {
+        DEFAULT_TRADFI_DEX_NAME.to_string()
+    }
+}
 
 fn extract_carry_thresholds_from_rows(rows: &Result<Vec<SystemConfigRow>>) -> (f64, f64) {
     let mut min_oi = DEFAULT_CARRY_MIN_OI_USDC;
@@ -53,6 +71,38 @@ fn extract_carry_thresholds_from_rows(rows: &Result<Vec<SystemConfigRow>>) -> (f
     (min_oi, min_vol)
 }
 
+fn extract_tradfi_thresholds_from_rows(rows: &Result<Vec<SystemConfigRow>>) -> (String, f64, f64) {
+    let mut dex_name = DEFAULT_TRADFI_DEX_NAME.to_string();
+    let mut min_oi = DEFAULT_TRADFI_MIN_OI_USDC;
+    let mut min_vol = DEFAULT_TRADFI_MIN_DAY_VOLUME_USDC;
+    if let Ok(cfg_rows) = rows {
+        for r in cfg_rows {
+            if r.config_key.eq_ignore_ascii_case("hip3_tradfi_dex_name") {
+                dex_name = sanitize_tradfi_dex_name(&r.config_value);
+            } else if r
+                .config_key
+                .eq_ignore_ascii_case("tradfi_min_open_interest_usdc")
+            {
+                if let Ok(v) = r.config_value.trim().parse::<f64>() {
+                    if v.is_finite() {
+                        min_oi = v.clamp(1_000.0, 100_000_000.0);
+                    }
+                }
+            } else if r
+                .config_key
+                .eq_ignore_ascii_case("tradfi_min_day_volume_usdc")
+            {
+                if let Ok(v) = r.config_value.trim().parse::<f64>() {
+                    if v.is_finite() {
+                        min_vol = v.clamp(0.0, 10_000_000_000.0);
+                    }
+                }
+            }
+        }
+    }
+    (dex_name, min_oi, min_vol)
+}
+
 /// Per-section read bundle returned over a single pooled `START TRANSACTION READ ONLY` connection
 /// for `aegis-web` (`R14-M22`, `R14-M28`).
 pub struct DashboardReadBundle {
@@ -68,6 +118,7 @@ pub struct DashboardReadBundle {
     pub sleeve_s2: Result<Vec<SleeveS2AssetView>>,
     pub sleeve_s3: Result<Vec<SleeveS3AssetView>>,
     pub sleeve_s4: Result<Vec<SleeveS4AssetView>>,
+    pub sleeve_s5: Result<Vec<SleeveS5AssetView>>,
     pub priority_watchlist: Result<Vec<PriorityWatchView>>,
     pub exchange_assets: Result<Vec<ExchangeAsset>>,
     pub order_audit: Result<Vec<OrderAuditRecord>>,
@@ -107,6 +158,14 @@ impl DatabaseManager {
         let sleeve_s3 = Self::get_sleeve_s3_view_with_conn(&mut conn);
         let (carry_min_oi, carry_min_vol) = extract_carry_thresholds_from_rows(&system_config_rows);
         let sleeve_s4 = Self::get_sleeve_s4_view_with_conn(&mut conn, carry_min_oi, carry_min_vol);
+        let (tradfi_dex, tradfi_min_oi, tradfi_min_vol) =
+            extract_tradfi_thresholds_from_rows(&system_config_rows);
+        let sleeve_s5 = Self::get_sleeve_s5_view_with_conn(
+            &mut conn,
+            &tradfi_dex,
+            tradfi_min_oi,
+            tradfi_min_vol,
+        );
         let priority_watchlist = Self::get_priority_watchlist_with_conn(&mut conn);
         let exchange_assets = Self::list_exchange_assets_with_conn(&mut conn);
         let order_audit = Self::list_recent_order_audits_with_conn(&mut conn, 50);
@@ -142,6 +201,7 @@ impl DatabaseManager {
             sleeve_s2,
             sleeve_s3,
             sleeve_s4,
+            sleeve_s5,
             priority_watchlist,
             exchange_assets,
             order_audit,
@@ -467,14 +527,17 @@ impl DatabaseManager {
             )
             .map_err(|e| AegisError::Database(format!("get_sleeve_s3_view query failed: {e}")))?;
 
-        let mut scrubbed_carry = false;
+        let mut scrubbed_non_s3 = false;
         let mut items: Vec<SleeveS3AssetView> = rows
             .iter()
             .map(|r| {
                 let raw_trigger = row_get_opt_string(r, 10);
-                let is_carry_pair = raw_trigger.as_deref() == Some(CARRY_PAIR_TRIGGER);
-                if is_carry_pair {
-                    scrubbed_carry = true;
+                let is_non_s3_trigger = matches!(
+                    raw_trigger.as_deref(),
+                    Some(CARRY_PAIR_TRIGGER) | Some(TRADFI_REV_CARRY_TRIGGER)
+                );
+                if is_non_s3_trigger {
+                    scrubbed_non_s3 = true;
                 }
                 SleeveS3AssetView {
                     asset_id: row_get_i64(r, 0, 0),
@@ -486,19 +549,19 @@ impl DatabaseManager {
                     funding_apr_pct: row_get_f64(r, 6, 0.0),
                     s3_funding_zscore: row_get_f64(r, 7, 0.0),
                     s3_flush_atr_mult: row_get_f64(r, 8, 0.0),
-                    w_s3_event_reversion: if is_carry_pair {
+                    w_s3_event_reversion: if is_non_s3_trigger {
                         0.0
                     } else {
                         row_get_f64(r, 9, 0.0)
                     },
-                    event_trigger: if is_carry_pair { None } else { raw_trigger },
+                    event_trigger: if is_non_s3_trigger { None } else { raw_trigger },
                     target_weight: row_get_f64(r, 11, 0.0),
                     current_weight: row_get_f64(r, 12, 0.0),
                     updated_at_ms: row_get_i64(r, 13, 0),
                 }
             })
             .collect();
-        if scrubbed_carry {
+        if scrubbed_non_s3 {
             items.sort_by(|a, b| {
                 b.w_s3_event_reversion
                     .abs()
@@ -567,7 +630,8 @@ impl DatabaseManager {
                    FROM sleeve_signals s
                    INNER JOIN exchange_assets a ON a.id = s.asset_id
                    WHERE (
-                       (a.is_core_eligible = 1 OR a.is_event_eligible = 1)
+                       LOCATE(':', a.coin) = 0
+                       AND (a.is_core_eligible = 1 OR a.is_event_eligible = 1)
                        AND a.mark_price > 0
                        AND a.open_interest_usdc >= CAST(:min_oi AS DECIMAL(24,8))
                        AND a.day_volume_usdc >= CAST(:min_vol AS DECIMAL(24,8))
@@ -626,6 +690,134 @@ impl DatabaseManager {
             .collect())
     }
 
+    /// Queries derived Sleeve 5 view (`v_assets_sleeve_s5`: HIP-3 TradFi Reversion, Carry & 7d Trend)
+    /// directly over `sleeve_signals` + `exchange_assets` using live TradFi liquidity thresholds
+    /// without altering MariaDB's 11 tables or 7 canonical SQL views.
+    pub fn get_sleeve_s5_view(&self) -> Result<Vec<SleeveS5AssetView>> {
+        let cfg = self.load_config_or_default();
+        let dex_name =
+            sanitize_tradfi_dex_name(&cfg.get_str("hip3_tradfi_dex_name", DEFAULT_TRADFI_DEX_NAME));
+        let min_oi = cfg
+            .get_f64("tradfi_min_open_interest_usdc", DEFAULT_TRADFI_MIN_OI_USDC)
+            .clamp(1_000.0, 100_000_000.0);
+        let min_vol = cfg
+            .get_f64(
+                "tradfi_min_day_volume_usdc",
+                DEFAULT_TRADFI_MIN_DAY_VOLUME_USDC,
+            )
+            .clamp(0.0, 10_000_000_000.0);
+        let mut conn = self.get_conn()?;
+        Self::get_sleeve_s5_view_with_conn(&mut conn, &dex_name, min_oi, min_vol)
+    }
+
+    pub(crate) fn get_sleeve_s5_view_with_conn(
+        conn: &mut PooledConn,
+        dex_name: &str,
+        min_oi_usdc: f64,
+        min_day_volume_usdc: f64,
+    ) -> Result<Vec<SleeveS5AssetView>> {
+        let clean_dex = sanitize_tradfi_dex_name(dex_name);
+        let dex_prefix = format!("{clean_dex}:");
+        let min_oi_dec = decimal_param(
+            min_oi_usdc.clamp(1_000.0, 100_000_000.0),
+            8,
+            DEC_24_8_MAX_ABS,
+        )?;
+        let min_vol_dec = decimal_param(
+            min_day_volume_usdc.clamp(0.0, 10_000_000_000.0),
+            8,
+            DEC_24_8_MAX_ABS,
+        )?;
+        let rows: Vec<mysql::Row> = conn
+            .exec(
+                r#"SELECT a.id AS asset_id,
+                          a.symbol,
+                          a.coin,
+                          a.mark_price,
+                          a.day_volume_usdc,
+                          a.open_interest_usdc,
+                          a.max_leverage,
+                          a.funding_rate_hourly,
+                          ROUND(a.funding_rate_hourly * 24.0 * 365.0 * 100.0, 2) AS funding_apr_pct,
+                          s.annualized_vol,
+                          s.market_beta,
+                          CASE
+                              WHEN COALESCE(s.event_trigger, '') = 'TRADFI_REV_CARRY'
+                              THEN s.w_s3_event_reversion
+                              ELSE 0.00000000
+                          END AS w_s5_tradfi,
+                          CASE
+                              WHEN COALESCE(s.event_trigger, '') = 'TRADFI_REV_CARRY'
+                              THEN s.event_trigger
+                              ELSE NULL
+                          END AS event_trigger,
+                          s.target_weight,
+                          s.current_weight,
+                          s.updated_at_ms
+                   FROM sleeve_signals s
+                   INNER JOIN exchange_assets a ON a.id = s.asset_id
+                   WHERE (
+                       LEFT(LOWER(a.coin), CHAR_LENGTH(:dex_prefix)) = :dex_prefix
+                       AND (a.is_core_eligible = 1 OR a.is_event_eligible = 1)
+                       AND a.mark_price > 0
+                       AND a.open_interest_usdc >= CAST(:min_oi AS DECIMAL(24,8))
+                       AND a.day_volume_usdc >= CAST(:min_vol AS DECIMAL(24,8))
+                   )
+                      OR COALESCE(s.event_trigger, '') = 'TRADFI_REV_CARRY'
+                      OR EXISTS (
+                          SELECT 1
+                          FROM positions p
+                          WHERE p.asset_id = a.id
+                            AND p.status IN ('WORKING', 'OPEN')
+                            AND (
+                                SELECT oa.reason
+                                FROM order_audit oa
+                                WHERE oa.position_id = p.id
+                                  AND oa.from_state = 'NEW'
+                                ORDER BY oa.created_at_ms ASC, oa.id ASC
+                                LIMIT 1
+                            ) = 'TRADFI_REV_CARRY'
+                      )
+                   ORDER BY ABS(
+                       CASE
+                           WHEN COALESCE(s.event_trigger, '') = 'TRADFI_REV_CARRY'
+                           THEN s.w_s3_event_reversion
+                           ELSE 0.00000000
+                       END
+                   ) DESC,
+                   a.day_volume_usdc DESC,
+                   a.open_interest_usdc DESC"#,
+                params! {
+                    "dex_prefix" => &dex_prefix,
+                    "min_oi" => &min_oi_dec,
+                    "min_vol" => &min_vol_dec,
+                },
+            )
+            .map_err(|e| AegisError::Database(format!("get_sleeve_s5_view query failed: {e}")))?;
+
+        Ok(rows
+            .iter()
+            .map(|r| SleeveS5AssetView {
+                asset_id: row_get_i64(r, 0, 0),
+                symbol: row_get_string(r, 1, ""),
+                coin: row_get_string(r, 2, ""),
+                mark_price: row_get_f64(r, 3, 0.0),
+                day_volume_usdc: row_get_f64(r, 4, 0.0),
+                open_interest_usdc: row_get_f64(r, 5, 0.0),
+                max_leverage: row_get_f64(r, 6, 0.0),
+                funding_rate_hourly: row_get_f64(r, 7, 0.0),
+                funding_apr_pct: row_get_f64(r, 8, 0.0),
+                annualized_vol: row_get_f64(r, 9, 0.0),
+                market_beta: row_get_f64(r, 10, 0.25),
+                w_s5_tradfi: row_get_f64(r, 11, 0.0),
+                event_trigger: row_get_opt_string(r, 12),
+                target_weight: row_get_f64(r, 13, 0.0),
+                current_weight: row_get_f64(r, 14, 0.0),
+                updated_at_ms: row_get_i64(r, 15, 0),
+            })
+            .collect())
+    }
+
     /// Queries `v_priority_watchlist` (All assets under 1-Second High-Frequency Surveillance).
     pub fn get_priority_watchlist(&self) -> Result<Vec<PriorityWatchView>> {
         let mut conn = self.get_conn()?;
@@ -679,5 +871,68 @@ impl DatabaseManager {
                 updated_at_ms: row_get_i64(r, 22, 0),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::CANONICAL_V2_SCHEMA_SQL;
+
+    #[test]
+    fn test_tradfi_dex_sanitization_and_threshold_extraction() {
+        assert_eq!(sanitize_tradfi_dex_name("xyz"), "xyz");
+        assert_eq!(sanitize_tradfi_dex_name("  DEX_2 "), "dex_2");
+        assert_eq!(sanitize_tradfi_dex_name(""), "xyz");
+        assert_eq!(sanitize_tradfi_dex_name("bad-dex"), "xyz");
+        assert_eq!(sanitize_tradfi_dex_name("abcdefghijklmnopq"), "xyz");
+
+        let rows = Ok(vec![
+            SystemConfigRow {
+                id: 1,
+                config_key: "hip3_tradfi_dex_name".to_string(),
+                config_value: "flx".to_string(),
+                value_type: "string".to_string(),
+                description: String::new(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            SystemConfigRow {
+                id: 2,
+                config_key: "tradfi_min_open_interest_usdc".to_string(),
+                config_value: "250000.0".to_string(),
+                value_type: "float".to_string(),
+                description: String::new(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            SystemConfigRow {
+                id: 3,
+                config_key: "tradfi_min_day_volume_usdc".to_string(),
+                config_value: "750000.0".to_string(),
+                value_type: "float".to_string(),
+                description: String::new(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+        ]);
+        let (dex, oi, vol) = extract_tradfi_thresholds_from_rows(&rows);
+        assert_eq!(dex, "flx");
+        assert!((oi - 250_000.0).abs() < 1e-6);
+        assert!((vol - 750_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_canonical_schema_preserves_table_and_view_counts_and_excludes_s4_s5_from_s3() {
+        let table_count = CANONICAL_V2_SCHEMA_SQL
+            .matches("CREATE TABLE IF NOT EXISTS ")
+            .count();
+        let view_count = CANONICAL_V2_SCHEMA_SQL
+            .matches("CREATE OR REPLACE VIEW ")
+            .count();
+        assert_eq!(table_count, 11);
+        assert_eq!(view_count, 7);
+        assert!(CANONICAL_V2_SCHEMA_SQL.contains("IN ('CARRY_PAIR', 'TRADFI_REV_CARRY')"));
+        assert!(CANONICAL_V2_SCHEMA_SQL.contains("NOT IN ('CARRY_PAIR', 'TRADFI_REV_CARRY')"));
     }
 }

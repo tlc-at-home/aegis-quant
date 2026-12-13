@@ -8,7 +8,7 @@ use crate::signing::{
 };
 use aegis_core::{
     now_ms, parse_hl_f64_opt, parse_hl_i64_opt, parse_hl_u64_opt, round_dp, AegisError, ConfigMap,
-    ExchangeAsset, ExecutionMode, Result, L2_DEPTH_BAND_PCT,
+    ExchangeAsset, ExecutionMode, PaperMarketDataSource, Result, L2_DEPTH_BAND_PCT,
 };
 use aegis_db::DatabaseManager;
 use parking_lot::Mutex;
@@ -362,10 +362,11 @@ impl RestWeightGovernor {
             | "spotClearinghouseState"
             | "orderStatus"
             | "exchangeStatus" => 2,
-            "metaAndAssetCtxs" | "meta" | "frontendOpenOrders" | "openOrders" | "userFills"
-            | "userFillsByTime" | "userFunding" | "fundingHistory" | "userAbstraction"
-            | "portfolio" | "userVaultEquities" | "vaultDetails" | "candleSnapshot"
-            | "userFees" | "extraAgents" | "activeAssetData" | "predictedFundings" => 20,
+            "metaAndAssetCtxs" | "meta" | "perpDexs" | "frontendOpenOrders" | "openOrders"
+            | "userFills" | "userFillsByTime" | "userFunding" | "fundingHistory"
+            | "userAbstraction" | "portfolio" | "userVaultEquities" | "vaultDetails"
+            | "candleSnapshot" | "userFees" | "extraAgents" | "activeAssetData"
+            | "predictedFundings" => 20,
             _ => 20,
         }
     }
@@ -589,18 +590,41 @@ pub fn is_testnet_configured(cfg: &ConfigMap) -> bool {
     cfg.execution_mode() != ExecutionMode::Live
 }
 
+/// Returns `true` when public read-only market-data requests should route to Testnet:
+/// - `LIVE` -> `false` (Mainnet)
+/// - `TESTNET` -> `true` (Testnet)
+/// - `PAPER` -> `cfg.paper_market_data_source() != PaperMarketDataSource::Mainnet`
+pub fn is_market_data_testnet(cfg: &ConfigMap) -> bool {
+    match cfg.execution_mode() {
+        ExecutionMode::Live => false,
+        ExecutionMode::Testnet => true,
+        ExecutionMode::Paper => cfg.paper_market_data_source() != PaperMarketDataSource::Mainnet,
+    }
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]")
+}
+
 /// Returns `true` when both resolved `/info` and `/exchange` endpoints point to loopback (`127.0.0.1`, `localhost`, `[::1]`).
 pub(crate) fn endpoints_are_loopback(cfg: &ConfigMap) -> bool {
-    let is_lb = |u: &str| {
-        let lower = u.trim().to_ascii_lowercase();
-        lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("https://127.0.0.1")
-            || lower.starts_with("http://localhost")
-            || lower.starts_with("https://localhost")
-            || lower.starts_with("http://[::1]")
-            || lower.starts_with("https://[::1]")
-    };
-    is_lb(&resolve_info_url(cfg)) && is_lb(&resolve_exchange_url(cfg))
+    is_loopback_http_url(&resolve_info_url(cfg)) && is_loopback_http_url(&resolve_exchange_url(cfg))
+}
+
+/// Resolves and validates the public read-only market-data `/info` endpoint URL from `system_config`.
+pub fn resolve_market_data_info_url(cfg: &ConfigMap) -> String {
+    resolve_info_url_for_network(cfg, is_market_data_testnet(cfg))
+}
+
+/// Returns `true` when the resolved public read-only market-data `/info` endpoint points to loopback (`127.0.0.1`, `localhost`, `[::1]`).
+pub(crate) fn market_data_endpoint_is_loopback(cfg: &ConfigMap) -> bool {
+    is_loopback_http_url(&resolve_market_data_info_url(cfg))
 }
 
 /// Resolves and validates the Hyperliquid `/info` endpoint URL from `system_config`.
@@ -1198,6 +1222,46 @@ pub fn parse_user_fee_rates_bps(raw: &Value) -> Option<(f64, f64)> {
     }
 }
 
+/// Parses Hyperliquid's `perpDexs` `/info` JSON response (`[null, {"name": "xyz", ...}, ...]`)
+/// and returns the 1-based DEX index for `dex` so callers compute
+/// `asset_index_offset = 100_000 + dex_idx * 10_000`.
+pub fn parse_perp_dex_index(raw: &Value, dex: &str) -> Option<u32> {
+    let target = dex.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let arr = raw.as_array()?;
+    let has_leading_null = arr.first().is_some_and(Value::is_null);
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if name == target {
+            let dex_idx = if has_leading_null { idx } else { idx + 1 };
+            return u32::try_from(dex_idx).ok().filter(|&v| v >= 1);
+        }
+    }
+    None
+}
+
+fn parse_all_mids_map(raw: &Value) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    if let Some(obj) = raw.as_object() {
+        for (coin, val) in obj {
+            if let Some(px) = parse_hl_f64_opt(Some(val)).filter(|&p| p > 0.0) {
+                out.insert(coin.trim().to_string(), px);
+            }
+        }
+    }
+    out
+}
+
 /// Parses Hyperliquid's `predictedFundings` `/info` JSON payload into `COIN_UPPER -> HlPerp fundingRate`.
 ///
 /// Expected schema: `[[coin, [[venueName, {"fundingRate": "...", "nextFundingTime": ...}], ...]], ...]`.
@@ -1492,6 +1556,16 @@ impl HyperliquidHttpClient {
         self.post_info_for_network_with_options(payload, cfg, is_testnet_configured(cfg), opts)
     }
 
+    /// Posts a public read-only market-data `/info` query routed via [`is_market_data_testnet`].
+    pub fn post_market_data_info_with_options(
+        &self,
+        payload: &Value,
+        cfg: &ConfigMap,
+        opts: RequestOptions,
+    ) -> Result<Value> {
+        self.post_info_for_network_with_options(payload, cfg, is_market_data_testnet(cfg), opts)
+    }
+
     pub fn post_info(&self, payload: &Value, cfg: &ConfigMap) -> Result<Value> {
         let opts = RequestOptions::background_sync().with_timeout_sec(self.timeout_sec);
         self.post_info_with_options(payload, cfg, opts)
@@ -1515,31 +1589,63 @@ impl HyperliquidHttpClient {
     /// Polls `metaAndAssetCtxs` returning universe metadata and live contexts across all 150+ Hyperliquid perps.
     pub fn fetch_meta_and_asset_ctxs(&self, cfg: &ConfigMap) -> Result<Value> {
         let opts = RequestOptions::background_sync().with_timeout_sec(self.timeout_sec.min(8));
-        self.fetch_meta_and_asset_ctxs_for_network(cfg, is_testnet_configured(cfg), opts)
+        self.post_market_data_info_with_options(&json!({ "type": "metaAndAssetCtxs" }), cfg, opts)
+    }
+
+    /// Polls Hyperliquid `/info` `perpDexs` via the market-data route and returns the 1-based DEX index
+    /// for `dex` so callers compute `asset_index_offset = 100_000 + dex_idx * 10_000`.
+    pub fn fetch_perp_dex_index(&self, dex: &str, cfg: &ConfigMap) -> Result<Option<u32>> {
+        let opts = RequestOptions::background_sync().with_timeout_sec(self.timeout_sec.min(8));
+        let raw =
+            self.post_market_data_info_with_options(&json!({ "type": "perpDexs" }), cfg, opts)?;
+        Ok(parse_perp_dex_index(&raw, dex))
+    }
+
+    /// Polls Hyperliquid `/info` `metaAndAssetCtxs` for a HIP-3 builder DEX (`{"type": "metaAndAssetCtxs", "dex": dex}`)
+    /// via the public market-data route.
+    pub fn fetch_meta_and_asset_ctxs_for_dex(&self, dex: &str, cfg: &ConfigMap) -> Result<Value> {
+        let opts = RequestOptions::background_sync().with_timeout_sec(self.timeout_sec.min(8));
+        self.post_market_data_info_with_options(
+            &json!({ "type": "metaAndAssetCtxs", "dex": dex.trim() }),
+            cfg,
+            opts,
+        )
     }
 
     /// Polls Hyperliquid `/info` `predictedFundings` (weight `20`, `Normal` priority) and extracts
     /// `"HlPerp"` `fundingRate` keyed by normalized uppercase coin symbol.
     pub fn fetch_predicted_fundings(&self, cfg: &ConfigMap) -> Result<HashMap<String, f64>> {
         let opts = RequestOptions::background_sync().with_timeout_sec(self.timeout_sec.min(8));
-        let raw =
-            self.post_info_with_options(&json!({ "type": "predictedFundings" }), cfg, opts)?;
+        let raw = self.post_market_data_info_with_options(
+            &json!({ "type": "predictedFundings" }),
+            cfg,
+            opts,
+        )?;
         Ok(parse_predicted_fundings(&raw))
     }
 
     /// Polls `allMids` returning `coin -> mid_price` across all Hyperliquid markets (`Surveillance <= 2s`).
     pub fn fetch_all_mids(&self, cfg: &ConfigMap) -> Result<HashMap<String, f64>> {
         let opts = RequestOptions::surveillance().with_timeout_sec(self.timeout_sec.min(2));
-        let raw = self.post_info_with_options(&json!({ "type": "allMids" }), cfg, opts)?;
-        let mut out = HashMap::new();
-        if let Some(obj) = raw.as_object() {
-            for (coin, val) in obj {
-                if let Some(px) = parse_hl_f64_opt(Some(val)).filter(|&p| p > 0.0) {
-                    out.insert(coin.trim().to_string(), px);
-                }
-            }
-        }
-        Ok(out)
+        let raw =
+            self.post_market_data_info_with_options(&json!({ "type": "allMids" }), cfg, opts)?;
+        Ok(parse_all_mids_map(&raw))
+    }
+
+    /// Polls `allMids` for a HIP-3 builder DEX (`{"type": "allMids", "dex": dex}`) via the public
+    /// market-data route (`Surveillance <= 2s`).
+    pub fn fetch_all_mids_for_dex(
+        &self,
+        dex: &str,
+        cfg: &ConfigMap,
+    ) -> Result<HashMap<String, f64>> {
+        let opts = RequestOptions::surveillance().with_timeout_sec(self.timeout_sec.min(2));
+        let raw = self.post_market_data_info_with_options(
+            &json!({ "type": "allMids", "dex": dex.trim() }),
+            cfg,
+            opts,
+        )?;
+        Ok(parse_all_mids_map(&raw))
     }
 
     /// Polls `l2Book` for `coin` with explicit [`RequestOptions`].
@@ -1549,8 +1655,11 @@ impl HyperliquidHttpClient {
         cfg: &ConfigMap,
         opts: RequestOptions,
     ) -> Result<Option<L2BookDepthSnapshot>> {
-        let raw =
-            self.post_info_with_options(&json!({ "type": "l2Book", "coin": coin }), cfg, opts)?;
+        let raw = self.post_market_data_info_with_options(
+            &json!({ "type": "l2Book", "coin": coin }),
+            cfg,
+            opts,
+        )?;
         Ok(parse_l2_book_depth(&raw))
     }
 
@@ -1625,7 +1734,7 @@ impl HyperliquidHttpClient {
             start_ms,
             end_ms,
             cfg,
-            is_testnet_configured(cfg),
+            is_market_data_testnet(cfg),
             opts,
         )
     }
@@ -2194,6 +2303,11 @@ impl HyperliquidHttpClient {
         db: Option<&DatabaseManager>,
         cfg: &ConfigMap,
     ) -> Result<Value> {
+        if !cfg.execution_mode().is_live_or_testnet() {
+            return Err(AegisError::SecurityViolation(
+                "Refused Hyperliquid /exchange action while execution_mode is PAPER".to_string(),
+            ));
+        }
         let is_testnet = is_testnet_configured(cfg);
         let url = resolve_exchange_url_for_network(cfg, is_testnet);
         let opts = RequestOptions::exchange_action().with_timeout_sec(self.timeout_sec.min(5));
@@ -4231,5 +4345,262 @@ mod tests {
             "userCrossRate": "-0.0001"
         });
         assert_eq!(parse_user_fee_rates_bps(&extreme), Some((-5.0, 0.0)));
+    }
+
+    #[test]
+    fn test_v3_paper_market_data_routing_hip3_dex_and_exchange_hard_block() {
+        use crate::signing::{build_limit_order_wire, build_twap_order_wire};
+
+        // 1. Fail-safe routing table across LIVE / TESTNET / PAPER + {offline, testnet, mainnet}
+        let mut live_cfg = ConfigMap::from_defaults();
+        live_cfg.insert("execution_mode", "LIVE");
+        assert!(!is_testnet_configured(&live_cfg));
+        assert!(!is_market_data_testnet(&live_cfg));
+        assert_eq!(
+            resolve_market_data_info_url(&live_cfg),
+            HYPERLIQUID_INFO_URL
+        );
+
+        let mut testnet_cfg = ConfigMap::from_defaults();
+        testnet_cfg.insert("execution_mode", "TESTNET");
+        assert!(is_testnet_configured(&testnet_cfg));
+        assert!(is_market_data_testnet(&testnet_cfg));
+        assert_eq!(
+            resolve_market_data_info_url(&testnet_cfg),
+            HYPERLIQUID_TESTNET_INFO_URL
+        );
+
+        let mut paper_offline = ConfigMap::from_defaults();
+        paper_offline.insert("execution_mode", "PAPER");
+        paper_offline.insert("paper_market_data_source", "offline");
+        assert!(is_testnet_configured(&paper_offline));
+        assert!(is_market_data_testnet(&paper_offline));
+        assert_eq!(
+            resolve_info_url(&paper_offline),
+            HYPERLIQUID_TESTNET_INFO_URL
+        );
+        assert_eq!(
+            resolve_exchange_url(&paper_offline),
+            HYPERLIQUID_TESTNET_EXCHANGE_URL
+        );
+        assert_eq!(
+            resolve_market_data_info_url(&paper_offline),
+            HYPERLIQUID_TESTNET_INFO_URL
+        );
+
+        let mut paper_testnet = ConfigMap::from_defaults();
+        paper_testnet.insert("execution_mode", "PAPER");
+        paper_testnet.insert("paper_market_data_source", "testnet");
+        assert!(is_testnet_configured(&paper_testnet));
+        assert!(is_market_data_testnet(&paper_testnet));
+        assert_eq!(
+            resolve_market_data_info_url(&paper_testnet),
+            HYPERLIQUID_TESTNET_INFO_URL
+        );
+
+        let mut paper_mainnet = ConfigMap::from_defaults();
+        paper_mainnet.insert("execution_mode", "PAPER");
+        paper_mainnet.insert("paper_market_data_source", "mainnet");
+        // Execution/account routing stays strictly fail-safe on Testnet in PAPER
+        assert!(is_testnet_configured(&paper_mainnet));
+        assert_eq!(
+            resolve_info_url(&paper_mainnet),
+            HYPERLIQUID_TESTNET_INFO_URL
+        );
+        assert_eq!(
+            resolve_exchange_url(&paper_mainnet),
+            HYPERLIQUID_TESTNET_EXCHANGE_URL
+        );
+        // Public read-only market-data routing targets Mainnet
+        assert!(!is_market_data_testnet(&paper_mainnet));
+        assert_eq!(
+            resolve_market_data_info_url(&paper_mainnet),
+            HYPERLIQUID_INFO_URL
+        );
+
+        // 2. parse_perp_dex_index handles canonical `[null, ...]` and non-null arrays
+        let perp_dexs_payload = json!([
+            null,
+            { "name": "xyz", "fullName": "TradeXYZ" },
+            { "name": "flx", "fullName": "Felix" }
+        ]);
+        assert_eq!(parse_perp_dex_index(&perp_dexs_payload, "xyz"), Some(1));
+        assert_eq!(parse_perp_dex_index(&perp_dexs_payload, "XYZ"), Some(1));
+        assert_eq!(parse_perp_dex_index(&perp_dexs_payload, "flx"), Some(2));
+        assert_eq!(parse_perp_dex_index(&perp_dexs_payload, "unknown"), None);
+        assert_eq!(
+            parse_perp_dex_index(&json!([{ "name": "xyz" }]), "xyz"),
+            Some(1)
+        );
+
+        // 3. Separate Mainnet vs Testnet loopback mock servers proving exact split routing + 0 /exchange traffic
+        let mainnet_srv = MockHttpServer::start_json(|path, body| {
+            assert_eq!(
+                path, "/info",
+                "PAPER + mainnet must NEVER hit Mainnet /exchange"
+            );
+            let typ = body.get("type").and_then(Value::as_str).unwrap_or("");
+            let dex = body.get("dex").and_then(Value::as_str);
+            match (typ, dex) {
+                ("perpDexs", _) => (200, json!([null, { "name": "xyz" }, { "name": "flx" }])),
+                ("metaAndAssetCtxs", None) => (
+                    200,
+                    json!([
+                        { "universe": [{ "name": "BTC", "szDecimals": 5, "maxLeverage": 40 }] },
+                        [{ "markPx": "95000.0", "midPx": "95000.0", "oraclePx": "95000.0" }]
+                    ]),
+                ),
+                ("metaAndAssetCtxs", Some("xyz")) => (
+                    200,
+                    json!([
+                        { "universe": [{ "name": "xyz:NVDA", "szDecimals": 2, "maxLeverage": 10 }] },
+                        [{ "markPx": "135.5", "midPx": "135.5", "oraclePx": "135.5" }]
+                    ]),
+                ),
+                ("predictedFundings", _) => (
+                    200,
+                    json!([["BTC", [["HlPerp", { "fundingRate": "0.0000125" }]]]]),
+                ),
+                ("allMids", None) => (200, json!({ "BTC": "95000.5" })),
+                ("allMids", Some("xyz")) => (200, json!({ "xyz:NVDA": "135.75" })),
+                ("l2Book", _) => (
+                    200,
+                    json!({
+                        "coin": "BTC",
+                        "levels": [
+                            [{ "px": "94999.0", "sz": "2.0" }],
+                            [{ "px": "95001.0", "sz": "2.0" }]
+                        ]
+                    }),
+                ),
+                ("candleSnapshot", _) => (
+                    200,
+                    json!([{ "t": 1_750_000_000_000i64, "o": "94900", "h": "95100", "l": "94800", "c": "95000", "v": "10.0" }]),
+                ),
+                _ => (404, json!({ "error": "unexpected mainnet query" })),
+            }
+        });
+
+        let testnet_srv = MockHttpServer::start_json(|path, body| {
+            assert_eq!(
+                path, "/info",
+                "PAPER mode must NEVER send /exchange even to Testnet"
+            );
+            let typ = body.get("type").and_then(Value::as_str).unwrap_or("");
+            if typ == "clearinghouseState" {
+                (
+                    200,
+                    json!({
+                        "marginSummary": { "accountValue": "1000.0" },
+                        "assetPositions": []
+                    }),
+                )
+            } else {
+                (404, json!({ "error": "unexpected testnet query" }))
+            }
+        });
+
+        let mut split_cfg = ConfigMap::from_defaults();
+        split_cfg.insert("execution_mode", "PAPER");
+        split_cfg.insert("paper_market_data_source", "mainnet");
+        split_cfg.insert("hyperliquid_mainnet_url", mainnet_srv.base_url());
+        split_cfg.insert("hyperliquid_allowed_hosts", "127.0.0.1");
+        assert!(
+            market_data_endpoint_is_loopback(&split_cfg),
+            "loopback mainnet URL must satisfy market_data_endpoint_is_loopback even when testnet URL is remote"
+        );
+        assert!(
+            !endpoints_are_loopback(&split_cfg),
+            "endpoints_are_loopback must remain false while testnet /exchange is remote"
+        );
+        split_cfg.insert("hyperliquid_testnet_url", testnet_srv.base_url());
+
+        let client = HyperliquidHttpClient::new(5);
+
+        // All 6 public read-only market-data methods + 3 HIP-3 DEX methods hit mainnet_srv ONLY
+        assert!(client.fetch_meta_and_asset_ctxs(&split_cfg).is_ok());
+        assert_eq!(
+            client.fetch_predicted_fundings(&split_cfg).unwrap()["BTC"],
+            0.0000125
+        );
+        assert_eq!(client.fetch_all_mids(&split_cfg).unwrap()["BTC"], 95_000.5);
+        assert!(client
+            .fetch_l2_book_depth("BTC", &split_cfg)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            client
+                .fetch_candle_snapshot(
+                    "BTC",
+                    "4h",
+                    1_749_000_000_000,
+                    1_750_000_000_000,
+                    &split_cfg
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            client.fetch_perp_dex_index("xyz", &split_cfg).unwrap(),
+            Some(1)
+        );
+        assert!(client
+            .fetch_meta_and_asset_ctxs_for_dex("xyz", &split_cfg)
+            .is_ok());
+        assert_eq!(
+            client.fetch_all_mids_for_dex("xyz", &split_cfg).unwrap()["xyz:NVDA"],
+            135.75
+        );
+        assert_eq!(mainnet_srv.request_count(), 8);
+        assert_eq!(testnet_srv.request_count(), 0);
+
+        // User/account /info stays on post_info_with_options -> testnet_srv
+        assert!(client
+            .fetch_clearinghouse_state("0x2c7536e3605d9c16a7a3d7b1898e529396a65c23", &split_cfg)
+            .is_ok());
+        assert_eq!(mainnet_srv.request_count(), 8);
+        assert_eq!(testnet_srv.request_count(), 1);
+
+        // 4. CRITICAL DEFENSE-IN-DEPTH: /exchange hard-rejects PAPER with SecurityViolation & 0 HTTP calls
+        mainnet_srv.clear_requests();
+        testnet_srv.clear_requests();
+        let pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let order_wire =
+            build_limit_order_wire(0, true, 95_000.0, 0.01, 0.5, 0.0001, 5, false, "Alo", None);
+        let twap_wire =
+            build_twap_order_wire(0, true, 0.5, 95_000.0, 0.0001, 5, false, 15, true).unwrap();
+
+        for test_cfg in [&split_cfg, &paper_offline] {
+            let err_order = client
+                .submit_order_wire(order_wire.clone(), 0.01, 95_000.0, 1.5, pk, None, test_cfg)
+                .expect_err("submit_order_wire must fail closed in PAPER");
+            assert!(matches!(err_order, AegisError::SecurityViolation(_)));
+
+            let err_twap = client
+                .submit_twap_order(twap_wire.clone(), pk, None, test_cfg)
+                .expect_err("submit_twap_order must fail closed in PAPER");
+            assert!(matches!(err_twap, AegisError::SecurityViolation(_)));
+
+            let err_cancel = client
+                .cancel_order_wire(0, 12345, pk, None, test_cfg)
+                .expect_err("cancel_order_wire must fail closed in PAPER");
+            assert!(matches!(err_cancel, AegisError::SecurityViolation(_)));
+
+            let err_lev = client
+                .update_leverage(0, true, 10, pk, None, test_cfg)
+                .expect_err("update_leverage must fail closed in PAPER");
+            assert!(matches!(err_lev, AegisError::SecurityViolation(_)));
+        }
+        assert_eq!(
+            mainnet_srv.request_count(),
+            0,
+            "zero HTTP requests may be sent to Mainnet during blocked PAPER /exchange calls"
+        );
+        assert_eq!(
+            testnet_srv.request_count(),
+            0,
+            "zero HTTP requests may be sent to Testnet during blocked PAPER /exchange calls"
+        );
     }
 }

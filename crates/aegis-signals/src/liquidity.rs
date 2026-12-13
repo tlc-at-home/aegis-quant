@@ -10,12 +10,13 @@
 use aegis_core::indicators::{
     compute_one_tick_bps_opt, compute_unfloored_atr as core_compute_unfloored_atr, infer_bar_hours,
 };
-use aegis_core::{ExchangeAsset, OhlcvBar};
+use aegis_core::{is_hip3_tradfi_coin, ExchangeAsset, OhlcvBar};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ONE_TICK_BPS: f64 = 15.0;
 pub const MIN_ACTIVE_BAR_RATIO: f64 = 0.50;
 pub const MIN_RAW_ATR_BPS: f64 = 35.0;
+pub const DEFAULT_TRADFI_MIN_RAW_ATR_BPS: f64 = 12.0;
 pub const MIN_RAW_ATR_TICK_MULT: f64 = 2.5;
 pub const MIN_FALLBACK_DAY_VOLUME_USDC: f64 = 2_500.0;
 pub const LIVENESS_WINDOW_BARS: usize = 12;
@@ -75,7 +76,9 @@ pub(crate) fn count_trailing_active_bars(bars: &[OhlcvBar]) -> (usize, usize) {
 }
 
 /// Evaluates bar-liveness, tick granularity, unfloored ATR vs friction, and smooth activity scaling
-/// from precomputed bar indicators (`raw_atr`, `active_bars`, `window_bars`, `bar_hours`).
+/// from precomputed bar indicators (`raw_atr`, `active_bars`, `window_bars`, `bar_hours`) using the
+/// default TradFi ATR floor ([`DEFAULT_TRADFI_MIN_RAW_ATR_BPS`]).
+#[allow(dead_code)]
 pub(crate) fn evaluate_asset_liquidity_quality_with_bar_stats(
     asset: &ExchangeAsset,
     bars_len: usize,
@@ -84,6 +87,32 @@ pub(crate) fn evaluate_asset_liquidity_quality_with_bar_stats(
     active_bars: usize,
     window_bars: usize,
     bar_hours: f64,
+) -> AssetLiquidityQuality {
+    evaluate_asset_liquidity_quality_with_bar_stats_and_floor(
+        asset,
+        bars_len,
+        last_bar_close,
+        raw_atr,
+        active_bars,
+        window_bars,
+        bar_hours,
+        DEFAULT_TRADFI_MIN_RAW_ATR_BPS,
+    )
+}
+
+/// Evaluates bar-liveness, tick granularity, unfloored ATR vs friction, and smooth activity scaling
+/// from precomputed bar indicators, applying `tradfi_min_raw_atr_bps` for HIP-3 TradFi perpetuals
+/// while keeping [`MIN_RAW_ATR_BPS`] (`35.0` bps at 4h) for native crypto perpetuals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_asset_liquidity_quality_with_bar_stats_and_floor(
+    asset: &ExchangeAsset,
+    bars_len: usize,
+    last_bar_close: Option<f64>,
+    raw_atr: f64,
+    active_bars: usize,
+    window_bars: usize,
+    bar_hours: f64,
+    tradfi_min_raw_atr_bps: f64,
 ) -> AssetLiquidityQuality {
     let live_px = if asset.mark_price.is_finite() && asset.mark_price > 0.0 {
         asset.mark_price
@@ -112,7 +141,17 @@ pub(crate) fn evaluate_asset_liquidity_quality_with_bar_stats(
     } else {
         4.0
     };
-    let eff_min_raw_atr_bps = MIN_RAW_ATR_BPS * (eff_bar_hours / 4.0).sqrt().clamp(0.25, 2.0);
+    let is_tradfi = is_hip3_tradfi_coin(&asset.coin) || is_hip3_tradfi_coin(&asset.symbol);
+    let base_min_raw_atr_bps = if is_tradfi {
+        if tradfi_min_raw_atr_bps.is_finite() {
+            tradfi_min_raw_atr_bps.clamp(2.0, 100.0)
+        } else {
+            DEFAULT_TRADFI_MIN_RAW_ATR_BPS
+        }
+    } else {
+        MIN_RAW_ATR_BPS
+    };
+    let eff_min_raw_atr_bps = base_min_raw_atr_bps * (eff_bar_hours / 4.0).sqrt().clamp(0.25, 2.0);
     let tick_ok = one_tick_bps_opt.is_some_and(|bps| bps <= MAX_ONE_TICK_BPS);
     let min_atr_bps = (one_tick_bps * MIN_RAW_ATR_TICK_MULT).max(eff_min_raw_atr_bps);
     let passes_quality = if live_px <= 0.0 || !tick_ok {
@@ -154,15 +193,25 @@ pub(crate) fn evaluate_asset_liquidity_quality_with_bar_stats(
 }
 
 /// Evaluates bar-liveness, tick granularity, unfloored ATR vs friction, and smooth activity scaling
-/// for a single `ExchangeAsset` and its historical OHLCV bars.
+/// for a single `ExchangeAsset` and its historical OHLCV bars (using the default TradFi floor for HIP-3 coins).
 pub fn evaluate_asset_liquidity_quality(
     asset: &ExchangeAsset,
     bars: &[OhlcvBar],
 ) -> AssetLiquidityQuality {
+    evaluate_asset_liquidity_quality_with_tradfi_floor(asset, bars, DEFAULT_TRADFI_MIN_RAW_ATR_BPS)
+}
+
+/// Evaluates bar-liveness, tick granularity, unfloored ATR vs friction, and smooth activity scaling
+/// with an explicit `tradfi_min_raw_atr_bps` floor applied to HIP-3 TradFi coins.
+pub fn evaluate_asset_liquidity_quality_with_tradfi_floor(
+    asset: &ExchangeAsset,
+    bars: &[OhlcvBar],
+    tradfi_min_raw_atr_bps: f64,
+) -> AssetLiquidityQuality {
     let raw_atr = compute_unfloored_atr(bars, ATR_LOOKBACK_PERIOD);
     let (active_bars, window_bars) = count_trailing_active_bars(bars);
     let bar_hours = infer_bar_hours(bars);
-    evaluate_asset_liquidity_quality_with_bar_stats(
+    evaluate_asset_liquidity_quality_with_bar_stats_and_floor(
         asset,
         bars.len(),
         bars.last().map(|b| b.close),
@@ -170,6 +219,7 @@ pub fn evaluate_asset_liquidity_quality(
         active_bars,
         window_bars,
         bar_hours,
+        tradfi_min_raw_atr_bps,
     )
 }
 
@@ -405,5 +455,50 @@ mod tests {
         let bars_32bps = mk_bars(20, 12, 10.0, 32.0, 25_000.0);
         assert!(!evaluate_asset_liquidity_quality(&coarse_tick, &bars_25bps).passes_quality);
         assert!(evaluate_asset_liquidity_quality(&coarse_tick, &bars_32bps).passes_quality);
+    }
+
+    #[test]
+    fn test_hip3_tradfi_12bps_atr_floor_admits_fx_indices_while_crypto_keeps_35bps() {
+        let mk_4h_bars = |px: f64, atr_bps: f64| -> Vec<OhlcvBar> {
+            mk_bars(20, 12, px, atr_bps, 50_000.0)
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut b)| {
+                    b.timeframe = "4h".to_string();
+                    b.timestamp_ms = 1_700_000_000_000 + (i as i64) * 14_400_000;
+                    b
+                })
+                .collect()
+        };
+
+        // HIP-3 TradFi FX & Index assets pass default 12 bps 4h floor:
+        // xyz:EUR (15.2 bps), xyz:JPY (19.7 bps), xyz:SP500 (32.8 bps)
+        let eur = mk_asset("xyz:EUR", 1.10, 0.0001, 25_000_000.0);
+        let jpy = mk_asset("xyz:JPY", 150.0, 0.01, 25_000_000.0);
+        let sp500 = mk_asset("xyz:SP500", 6000.0, 0.1, 100_000_000.0);
+        assert!(evaluate_asset_liquidity_quality(&eur, &mk_4h_bars(1.10, 15.2)).passes_quality);
+        assert!(evaluate_asset_liquidity_quality(&jpy, &mk_4h_bars(150.0, 19.7)).passes_quality);
+        assert!(evaluate_asset_liquidity_quality(&sp500, &mk_4h_bars(6000.0, 32.8)).passes_quality);
+
+        // TradFi below 12 bps fails default floor, passes with custom lower floor (8 bps)
+        let eur_flat = mk_4h_bars(1.10, 10.0);
+        assert!(!evaluate_asset_liquidity_quality(&eur, &eur_flat).passes_quality);
+        assert!(
+            evaluate_asset_liquidity_quality_with_tradfi_floor(&eur, &eur_flat, 8.0).passes_quality
+        );
+
+        // Native crypto keeps strict 35 bps 4h floor even when TradFi floor is 12 bps
+        let btc = mk_asset("BTC", 92_000.0, 1.0, 65_000_000.0);
+        let btc_32_8 = mk_4h_bars(92_000.0, 32.8);
+        assert!(
+            !evaluate_asset_liquidity_quality_with_tradfi_floor(&btc, &btc_32_8, 12.0)
+                .passes_quality
+        );
+
+        // 1h TradFi scaling: 12.0 * sqrt(1/4) = 6.0 bps floor
+        let eur_1h_pass = mk_bars(20, 12, 1.10, 7.0, 50_000.0);
+        let eur_1h_fail = mk_bars(20, 12, 1.10, 5.0, 50_000.0);
+        assert!(evaluate_asset_liquidity_quality(&eur, &eur_1h_pass).passes_quality);
+        assert!(!evaluate_asset_liquidity_quality(&eur, &eur_1h_fail).passes_quality);
     }
 }

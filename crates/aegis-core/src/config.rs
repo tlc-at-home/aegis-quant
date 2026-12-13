@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "2.2.2";
+pub const PLATFORM_VERSION: &str = "3.0.0";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
 /// Seeded by default at `Standard (1.00x)` per Rev 3.1 architecture spec.
@@ -127,6 +127,320 @@ impl ExecutionMode {
 
     pub fn is_live_or_testnet(&self) -> bool {
         matches!(self, Self::Testnet | Self::Live)
+    }
+}
+
+/// Market-data feed source used when `execution_mode == PAPER` (`offline` [default], `testnet`, `mainnet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperMarketDataSource {
+    #[default]
+    Offline,
+    Testnet,
+    Mainnet,
+}
+
+impl PaperMarketDataSource {
+    /// Strict parser rejecting unknown sources with [`AegisError::Validation`].
+    pub fn parse_strict(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "offline" => Ok(Self::Offline),
+            "testnet" => Ok(Self::Testnet),
+            "mainnet" => Ok(Self::Mainnet),
+            other => Err(AegisError::Validation(format!(
+                "Invalid paper_market_data_source '{other}': expected offline, testnet, or mainnet"
+            ))),
+        }
+    }
+
+    /// Fault-tolerant parser defaulting unrecognized values safely to `Offline`.
+    pub fn parse(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or(Self::Offline)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Testnet => "testnet",
+            Self::Mainnet => "mainnet",
+        }
+    }
+
+    /// Returns `true` when `PAPER` mode consumes live read-only public market feeds (`testnet` or `mainnet`).
+    pub fn is_live_feed(&self) -> bool {
+        matches!(self, Self::Testnet | Self::Mainnet)
+    }
+}
+
+/// Canonical Aegis Quant v3.0.0 strategy preset profiles shared by CLI `config apply-profile` and `backtest --profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StrategyProfile {
+    #[serde(rename = "v2-legacy")]
+    V2Legacy,
+    #[serde(rename = "v3-meds1-diversified")]
+    V3MedS1Diversified,
+    #[serde(rename = "v3-meds1-multi-sleeve")]
+    V3MedS1MultiSleeve,
+    #[serde(rename = "v3-meds1-with-xyz")]
+    V3MedS1WithXyz,
+}
+
+impl StrategyProfile {
+    /// Strict parser accepting canonical profile names and documented research aliases.
+    pub fn parse_strict(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "v2-legacy" | "v2_legacy" | "legacy" | "v2.2.2" => Ok(Self::V2Legacy),
+            "v3-meds1-diversified"
+            | "v3_meds1_diversified"
+            | "meds1_pos6_cap75_k2"
+            | "meds1-pos6-cap75-k2" => Ok(Self::V3MedS1Diversified),
+            "v3-meds1-multi-sleeve" | "v3_meds1_multi_sleeve" | "multisleeve_s1s2s4c65_cap75" => {
+                Ok(Self::V3MedS1MultiSleeve)
+            }
+            "v3-meds1-with-xyz" | "v3_meds1_with_xyz" | "meds1-with-xyz" | "v3-xyz" => {
+                Ok(Self::V3MedS1WithXyz)
+            }
+            other => Err(AegisError::Validation(format!(
+                "Invalid strategy profile '{other}': expected one of {}",
+                Self::all_names().join(", ")
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::V2Legacy => "v2-legacy",
+            Self::V3MedS1Diversified => "v3-meds1-diversified",
+            Self::V3MedS1MultiSleeve => "v3-meds1-multi-sleeve",
+            Self::V3MedS1WithXyz => "v3-meds1-with-xyz",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::V2Legacy => {
+                "Conservative v2.2.2 baseline defaults (fast S1 1d/3d/7d, S1-S4 active, chop RV enabled, HIP-3 xyz disabled)"
+            }
+            Self::V3MedS1Diversified => {
+                "Validated MedS1_pos6_cap75_k2 profile (medium S1 7d/14d/21d, 30d corr cluster cap rho>=0.75 k=2, 6 slots, uncapped runners)"
+            }
+            Self::V3MedS1MultiSleeve => {
+                "Multi-sleeve v3 profile (S1 0.80 + S2 0.20 + S4 carry 0.15 with pair corr>=0.65, 30d cluster cap, 8 slots)"
+            }
+            Self::V3MedS1WithXyz => {
+                "Combined Crypto + HIP-3 xyz TradFi profile (MedS1_pos6_cap75_k2 + S5 TradFi 0.20 budget, 10 total slots)"
+            }
+        }
+    }
+
+    pub fn all_names() -> &'static [&'static str] {
+        &[
+            "v3-meds1-diversified",
+            "v3-meds1-multi-sleeve",
+            "v3-meds1-with-xyz",
+            "v2-legacy",
+        ]
+    }
+
+    /// Returns the canonical `(config_key, config_value)` override table for this profile.
+    pub fn config_overrides(&self) -> Vec<(&'static str, &'static str)> {
+        match self {
+            Self::V2Legacy => vec![
+                ("s1_momentum_horizon_mode", "fast"),
+                ("s1_residual_momentum_enabled", "true"),
+                ("s1_momentum_weight", "0.55"),
+                ("s1_carry_weight", "0.45"),
+                ("enable_correlation_cluster_diversification", "false"),
+                ("corr_cluster_max_corr_threshold", "0.0"),
+                ("corr_cluster_max_same_side", "2"),
+                ("corr_cluster_lookback_days", "30"),
+                ("s1_carry_mom_budget", "0.40"),
+                ("s2_trend_breakout_budget", "0.35"),
+                ("s3_event_reversion_budget", "0.10"),
+                ("enable_chop_carry_rv", "true"),
+                ("enable_carry_sleeve", "true"),
+                ("s4_carry_budget", "0.15"),
+                ("carry_min_pair_correlation", "0.0"),
+                ("enable_hip3_xyz_tradfi", "false"),
+                ("s5_tradfi_budget", "0.20"),
+                ("tradfi_max_positions", "4"),
+                ("enable_breadth_regime_gate", "true"),
+                ("enable_beta_neutralization", "true"),
+                ("enable_regime_budget_multipliers", "true"),
+                ("enable_dynamic_sleeve_allocation", "true"),
+                ("risk_per_trade_equity_pct", "0.006"),
+                ("max_entry_24h_extension_pct", "0.07"),
+                ("max_entry_ema24_atr_dev", "2.5"),
+                ("enable_funding_hold_cost_gate", "true"),
+                ("max_adverse_entry_funding_rate_hourly", "0.0003"),
+                ("max_open_positions", "6"),
+                ("max_single_asset_weight", "0.15"),
+                ("max_net_exposure_ratio_of_gross", "0.6"),
+                ("solo_s1_max_weight", "0.10"),
+                ("signal_exit_confirm_bars", "1"),
+                ("stagnation_time_stop_hours", "12.0"),
+                ("partial_tp_1r_enabled", "true"),
+                ("profit_lock_tier2_trigger_pct", "0.025"),
+                ("profit_lock_tier3_trigger_pct", "0.036"),
+                ("max_take_profit_pct", "0.085"),
+                ("take_profit_atr_mult", "3.8"),
+                ("take_profit_default_pct", "0.070"),
+                ("protective_stop_atr_mult", "2.2"),
+                ("protective_stop_default_pct", "0.04"),
+                ("max_protective_stop_pct", "0.055"),
+                ("breakeven_trigger_r", "0.80"),
+                ("early_loser_invalidation_enabled", "true"),
+                ("short_bottom_guard_mode", "disjunctive"),
+            ],
+            Self::V3MedS1Diversified => vec![
+                ("s1_momentum_horizon_mode", "medium"),
+                ("s1_residual_momentum_enabled", "false"),
+                ("s1_momentum_weight", "0.70"),
+                ("s1_carry_weight", "0.30"),
+                ("enable_correlation_cluster_diversification", "false"),
+                ("corr_cluster_max_corr_threshold", "0.75"),
+                ("corr_cluster_max_same_side", "2"),
+                ("corr_cluster_lookback_days", "30"),
+                ("s1_carry_mom_budget", "1.00"),
+                ("s2_trend_breakout_budget", "0.00"),
+                ("s3_event_reversion_budget", "0.00"),
+                ("enable_chop_carry_rv", "false"),
+                ("enable_carry_sleeve", "false"),
+                ("s4_carry_budget", "0.00"),
+                ("carry_min_pair_correlation", "0.0"),
+                ("enable_hip3_xyz_tradfi", "false"),
+                ("s5_tradfi_budget", "0.20"),
+                ("tradfi_max_positions", "4"),
+                ("enable_breadth_regime_gate", "false"),
+                ("enable_beta_neutralization", "false"),
+                ("enable_regime_budget_multipliers", "false"),
+                ("enable_dynamic_sleeve_allocation", "false"),
+                ("risk_per_trade_equity_pct", "0.0"),
+                ("max_entry_24h_extension_pct", "0.0"),
+                ("max_entry_ema24_atr_dev", "0.0"),
+                ("enable_funding_hold_cost_gate", "false"),
+                ("max_adverse_entry_funding_rate_hourly", "0.0"),
+                ("max_open_positions", "6"),
+                ("max_single_asset_weight", "0.18"),
+                ("max_net_exposure_ratio_of_gross", "1.0"),
+                ("solo_s1_max_weight", "0.0"),
+                ("signal_exit_confirm_bars", "2"),
+                ("stagnation_time_stop_hours", "0.0"),
+                ("partial_tp_1r_enabled", "false"),
+                ("profit_lock_tier2_trigger_pct", "0.0"),
+                ("profit_lock_tier3_trigger_pct", "0.0"),
+                ("max_take_profit_pct", "0.0"),
+                ("take_profit_atr_mult", "12.0"),
+                ("take_profit_default_pct", "0.50"),
+                ("protective_stop_atr_mult", "5.0"),
+                ("protective_stop_default_pct", "0.15"),
+                ("max_protective_stop_pct", "0.0"),
+                ("breakeven_trigger_r", "1.50"),
+                ("early_loser_invalidation_enabled", "false"),
+                ("short_bottom_guard_mode", "conjunctive"),
+            ],
+            Self::V3MedS1MultiSleeve => vec![
+                ("s1_momentum_horizon_mode", "medium"),
+                ("s1_residual_momentum_enabled", "false"),
+                ("s1_momentum_weight", "0.70"),
+                ("s1_carry_weight", "0.30"),
+                ("enable_correlation_cluster_diversification", "false"),
+                ("corr_cluster_max_corr_threshold", "0.75"),
+                ("corr_cluster_max_same_side", "2"),
+                ("corr_cluster_lookback_days", "30"),
+                ("s1_carry_mom_budget", "0.80"),
+                ("s2_trend_breakout_budget", "0.20"),
+                ("s3_event_reversion_budget", "0.00"),
+                ("enable_chop_carry_rv", "false"),
+                ("enable_carry_sleeve", "true"),
+                ("s4_carry_budget", "0.15"),
+                ("carry_min_pair_correlation", "0.65"),
+                ("enable_hip3_xyz_tradfi", "false"),
+                ("s5_tradfi_budget", "0.20"),
+                ("tradfi_max_positions", "4"),
+                ("enable_breadth_regime_gate", "false"),
+                ("enable_beta_neutralization", "false"),
+                ("enable_regime_budget_multipliers", "false"),
+                ("enable_dynamic_sleeve_allocation", "false"),
+                ("risk_per_trade_equity_pct", "0.0"),
+                ("max_entry_24h_extension_pct", "0.0"),
+                ("max_entry_ema24_atr_dev", "0.0"),
+                ("enable_funding_hold_cost_gate", "false"),
+                ("max_adverse_entry_funding_rate_hourly", "0.0"),
+                ("max_open_positions", "8"),
+                ("max_single_asset_weight", "0.15"),
+                ("max_net_exposure_ratio_of_gross", "1.0"),
+                ("solo_s1_max_weight", "0.0"),
+                ("signal_exit_confirm_bars", "2"),
+                ("stagnation_time_stop_hours", "0.0"),
+                ("partial_tp_1r_enabled", "false"),
+                ("profit_lock_tier2_trigger_pct", "0.0"),
+                ("profit_lock_tier3_trigger_pct", "0.0"),
+                ("max_take_profit_pct", "0.0"),
+                ("take_profit_atr_mult", "12.0"),
+                ("take_profit_default_pct", "0.50"),
+                ("protective_stop_atr_mult", "5.0"),
+                ("protective_stop_default_pct", "0.15"),
+                ("max_protective_stop_pct", "0.0"),
+                ("breakeven_trigger_r", "1.50"),
+                ("early_loser_invalidation_enabled", "false"),
+                ("short_bottom_guard_mode", "conjunctive"),
+            ],
+            Self::V3MedS1WithXyz => vec![
+                ("s1_momentum_horizon_mode", "medium"),
+                ("s1_residual_momentum_enabled", "false"),
+                ("s1_momentum_weight", "0.70"),
+                ("s1_carry_weight", "0.30"),
+                ("enable_correlation_cluster_diversification", "false"),
+                ("corr_cluster_max_corr_threshold", "0.75"),
+                ("corr_cluster_max_same_side", "2"),
+                ("corr_cluster_lookback_days", "30"),
+                ("s1_carry_mom_budget", "1.00"),
+                ("s2_trend_breakout_budget", "0.00"),
+                ("s3_event_reversion_budget", "0.00"),
+                ("enable_chop_carry_rv", "false"),
+                ("enable_carry_sleeve", "false"),
+                ("s4_carry_budget", "0.00"),
+                ("carry_min_pair_correlation", "0.0"),
+                ("enable_hip3_xyz_tradfi", "true"),
+                ("s5_tradfi_budget", "0.20"),
+                ("tradfi_max_positions", "4"),
+                ("enable_breadth_regime_gate", "false"),
+                ("enable_beta_neutralization", "false"),
+                ("enable_regime_budget_multipliers", "false"),
+                ("enable_dynamic_sleeve_allocation", "false"),
+                ("risk_per_trade_equity_pct", "0.0"),
+                ("max_entry_24h_extension_pct", "0.0"),
+                ("max_entry_ema24_atr_dev", "0.0"),
+                ("enable_funding_hold_cost_gate", "false"),
+                ("max_adverse_entry_funding_rate_hourly", "0.0"),
+                ("max_open_positions", "10"),
+                ("max_single_asset_weight", "0.15"),
+                ("max_net_exposure_ratio_of_gross", "1.0"),
+                ("solo_s1_max_weight", "0.0"),
+                ("signal_exit_confirm_bars", "2"),
+                ("stagnation_time_stop_hours", "0.0"),
+                ("partial_tp_1r_enabled", "false"),
+                ("profit_lock_tier2_trigger_pct", "0.0"),
+                ("profit_lock_tier3_trigger_pct", "0.0"),
+                ("max_take_profit_pct", "0.0"),
+                ("take_profit_atr_mult", "12.0"),
+                ("take_profit_default_pct", "0.50"),
+                ("protective_stop_atr_mult", "5.0"),
+                ("protective_stop_default_pct", "0.15"),
+                ("max_protective_stop_pct", "0.0"),
+                ("breakeven_trigger_r", "1.50"),
+                ("early_loser_invalidation_enabled", "false"),
+                ("short_bottom_guard_mode", "conjunctive"),
+            ],
+        }
+    }
+
+    /// Applies all profile overrides into `cfg`.
+    pub fn apply_to(&self, cfg: &mut ConfigMap) {
+        for (k, v) in self.config_overrides() {
+            cfg.insert(k, v);
+        }
     }
 }
 
@@ -305,17 +619,90 @@ const HYPERLIQUID_K_PREFIX_COINS: &[&str] = &[
     "kPEPE", "kBONK", "kSHIB", "kFLOKI", "kLUNC", "kNEIRO", "kDOGS",
 ];
 
-/// Normalizes any Hyperliquid coin or legacy symbol (`"BTC"`, `"BTC/USDC:USDC"`, `"BTC-USDC"`, `"kPEPE"`)
-/// into canonical v2.0 `(symbol, coin)` tuple: `("BTC-USDC", "BTC")`.
+/// Extracts the HIP-3 perpetual DEX namespace prefix (e.g., `"xyz"` from `"xyz:NVDA"` or `"xyz:NVDA-USDC"`).
+/// Returns `None` for native Hyperliquid perpetuals (`"BTC"`, `"BTC-USDC"`, `"BTC/USDC:USDC"`, `"kPEPE"`).
+pub fn hip3_dex_prefix(coin_or_symbol: &str) -> Option<&str> {
+    let trimmed = coin_or_symbol.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base_part = trimmed.split('/').next().unwrap_or(trimmed).trim();
+    let (raw_dex, raw_rest) = base_part.split_once(':')?;
+    let dex = raw_dex.trim();
+    let rest = raw_rest.trim();
+    if !dex.is_ascii() || !rest.is_ascii() || rest.contains(':') {
+        return None;
+    }
+    let ticker = if rest.len() > 5 && rest[rest.len() - 5..].eq_ignore_ascii_case("-usdc") {
+        rest[..rest.len() - 5].trim()
+    } else {
+        rest
+    };
+    if dex.is_empty()
+        || dex.len() > 16
+        || !dex.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || ticker.is_empty()
+        || !ticker
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(dex)
+}
+
+/// Returns `true` when `coin_or_symbol` belongs to a HIP-3 TradFi DEX namespace (e.g., `"xyz:NVDA"` or `"xyz:BRENTOIL-USDC"`).
+pub fn is_hip3_tradfi_coin(coin_or_symbol: &str) -> bool {
+    hip3_dex_prefix(coin_or_symbol).is_some()
+}
+
+/// Normalizes any Hyperliquid coin or legacy symbol (`"BTC"`, `"BTC/USDC:USDC"`, `"BTC-USDC"`, `"kPEPE"`,
+/// or HIP-3 DEX-prefixed `"xyz:NVDA"`, `"XYZ:NVDA-USDC"`) into canonical `(symbol, coin)` tuple:
+/// `("BTC-USDC", "BTC")` or `("xyz:NVDA-USDC", "xyz:NVDA")`.
 pub fn normalize_hyperliquid_symbol(raw: &str) -> Result<(String, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AegisError::Validation("Symbol cannot be empty".to_string()));
     }
-    let coin_part = trimmed
-        .split(['/', '-', ':'])
+    let base_part = trimmed.split('/').next().unwrap_or(trimmed).trim();
+    if let Some((raw_dex, raw_rest)) = base_part.split_once(':') {
+        let dex = raw_dex.trim();
+        let rest = raw_rest.trim();
+        if !dex.is_ascii() || !rest.is_ascii() || rest.contains(':') {
+            return Err(AegisError::Validation(format!(
+                "Invalid Hyperliquid coin symbol '{raw}'"
+            )));
+        }
+        let ticker = if rest.len() > 5 && rest[rest.len() - 5..].eq_ignore_ascii_case("-usdc") {
+            rest[..rest.len() - 5].trim()
+        } else {
+            rest
+        };
+        if dex.is_empty()
+            || dex.len() > 16
+            || !dex.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || ticker.is_empty()
+            || !ticker
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(AegisError::Validation(format!(
+                "Invalid Hyperliquid coin symbol '{raw}'"
+            )));
+        }
+        let coin = format!(
+            "{}:{}",
+            dex.to_ascii_lowercase(),
+            ticker.to_ascii_uppercase()
+        );
+        let symbol = format!("{coin}-USDC");
+        return Ok((symbol, coin));
+    }
+
+    let coin_part = base_part
+        .split(['-', ':'])
         .next()
-        .unwrap_or(trimmed)
+        .unwrap_or(base_part)
         .trim();
     if coin_part.is_empty()
         || !coin_part
@@ -478,6 +865,10 @@ impl ConfigMap {
         ExecutionMode::parse(&self.get_str("execution_mode", "TESTNET"))
     }
 
+    pub fn paper_market_data_source(&self) -> PaperMarketDataSource {
+        PaperMarketDataSource::parse(&self.get_str("paper_market_data_source", "offline"))
+    }
+
     pub fn trading_run_mode(&self) -> TradingRunMode {
         TradingRunMode::parse(&self.get_str("trading_run_mode", "ACTIVE"))
     }
@@ -532,8 +923,9 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "2.2.2", "string", "Aegis Quant v2.2.2 Modular Multi-Sleeve Engine"),
+        ("platform_version", "3.0.0", "string", "Aegis Quant v3.0.0 Modular Five-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
+        ("paper_market_data_source", "offline", "string", "Market-data feed for PAPER mode: offline (local DB only), testnet, or mainnet (read-only public feeds; /exchange and User WS stay blocked)"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
         ("trading_run_mode_reason", "", "string", "Operator reason or audit note for the latest trading_run_mode transition"),
         ("trading_run_mode_updated_at_ms", "0", "int", "Timestamp (ms) of the latest trading_run_mode transition (read-only)"),
@@ -610,6 +1002,7 @@ pub fn default_v2_system_config_seeds(
         ("s1_residual_momentum_enabled", "true", "bool", "Use BTC-residualized returns for Sleeve 1 cross-sectional momentum scoring when BTC bars are available"),
         ("s1_momentum_weight", "0.55", "float", "Explicit blend weight on Sleeve 1 momentum score relative to orthogonal carry score (0.0-1.0)"),
         ("s1_carry_weight", "0.45", "float", "Explicit blend weight on Sleeve 1 orthogonal funding carry score relative to momentum score (0.0-1.0)"),
+        ("s1_momentum_horizon_mode", "fast", "string", "Sleeve 1 momentum lookback profile: fast (1d/3d/7d legacy), medium (7d/14d/21d horizon-scaled), or blend (3d/7d/21d)"),
         ("s2_continuous_scoring_enabled", "true", "bool", "Enable continuous ATR-normalized trend gap scoring in Sleeve 2 alongside discrete trend alignment"),
         ("enable_funding_forecast_model", "true", "bool", "Enable predictive hourly funding forecast model blending EWMA, predicted/premium, spot, and OI pressure"),
         ("enable_dynamic_sleeve_allocation", "true", "bool", "Dynamically tilt sleeve budgets toward trailing risk-adjusted Sharpe shrunk toward static priors"),
@@ -627,9 +1020,26 @@ pub fn default_v2_system_config_seeds(
         ("carry_leg_emergency_sl_pct", "0.060", "float", "Fixed fractional exchange-native single-leg catastrophe stop-loss distance for Sleeve 4 carry legs (0.02-0.25; 0.060 recommended)"),
         ("carry_unhedged_max_hold_hours", "2.0", "float", "Maximum hold hours to retain an unhedged Sleeve 4 carry leg when no opposite hedge exists (0.0 disables; 2.0 recommended)"),
         ("carry_max_pair_beta_gap", "0.25", "float", "Maximum absolute market-beta gap between the two legs of a carry pair"),
+        ("carry_min_pair_correlation", "0.0", "float", "Minimum trailing pairwise return correlation required between Sleeve 4 carry pair legs (0.0 disables; 0.0-0.95)"),
         ("carry_min_oi_usdc", "15000000.0", "float", "Minimum open interest in USDC for carry-pair candidates ($15M)"),
         ("carry_min_day_volume_usdc", "2000000.0", "float", "Minimum 24h USDC volume for carry-pair candidates ($2M)"),
         ("carry_max_hold_hours", "120.0", "float", "Maximum hold hours before recycling a carry pair (5 days)"),
+        ("enable_hip3_xyz_tradfi", "false", "bool", "Enable HIP-3 TradFi multi-DEX ingestion and dedicated Sleeve 5 (1d reversion, 24h carry, and 7d trend)"),
+        ("hip3_tradfi_dex_name", "xyz", "string", "HIP-3 perpetual DEX namespace ingested for Sleeve 5 TradFi assets (lowercase [a-z0-9_], 1-16 chars)"),
+        ("s5_tradfi_budget", "0.20", "float", "Sleeve 5 (HIP-3 TradFi Reversion, Carry & 7d Trend) gross portfolio weight budget (0.0-1.50)"),
+        ("tradfi_reversion_weight", "0.45", "float", "Sleeve 5 blend weight on 1-day mean reversion component (0.0-1.0)"),
+        ("tradfi_carry_weight", "0.30", "float", "Sleeve 5 blend weight on 24-hour funding carry component (0.0-1.0)"),
+        ("tradfi_trend_7d_weight", "0.25", "float", "Sleeve 5 blend weight on 7-day trend component (0.0-1.0)"),
+        ("tradfi_max_positions", "4", "int", "Maximum concurrent Sleeve 5 HIP-3 TradFi positions (1-20)"),
+        ("tradfi_min_raw_atr_bps", "12.0", "float", "Minimum 4h raw ATR volatility floor in bps for HIP-3 TradFi liquidity admission (2.0-100.0)"),
+        ("tradfi_min_day_volume_usdc", "500000.0", "float", "Minimum 24h USDC volume for HIP-3 TradFi Sleeve 5 eligibility ($500k default)"),
+        ("tradfi_min_open_interest_usdc", "100000.0", "float", "Minimum open interest in USDC for HIP-3 TradFi Sleeve 5 eligibility ($100k default)"),
+        ("enable_correlation_cluster_diversification", "false", "bool", "Apply causal same-direction inverse-correlation-cluster weight scaling across directional candidates"),
+        ("corr_cluster_strength", "1.0", "float", "Penalty strength on same-side pairwise return correlation load when cluster diversification is enabled (0.0-5.0)"),
+        ("corr_cluster_power", "2.0", "float", "Exponent applied to positive pairwise return correlations in cluster load penalty (1.0-4.0)"),
+        ("corr_cluster_lookback_days", "30", "int", "Trailing lookback window in days for causal pairwise return correlation estimation (5-180)"),
+        ("corr_cluster_max_corr_threshold", "0.0", "float", "Pairwise correlation threshold above which fresh same-direction entries are capped per cluster (0.0 disables; 0.0-0.99)"),
+        ("corr_cluster_max_same_side", "2", "int", "Maximum concurrent same-direction assets allowed within a correlated cluster above corr_cluster_max_corr_threshold (1-20)"),
         ("enable_beta_neutralization", "true", "bool", "Scale same-side exposure on high-beta names toward the portfolio beta-neutral projection"),
         ("beta_neutralization_mode", "subspace_projection", "string", "Portfolio beta neutralization mode: subspace_projection, btc_hedge_leg, or beta_tilt"),
         ("max_portfolio_sigma_pct", "0.55", "float", "Maximum annualized portfolio covariance volatility ceiling (55% default; 0.05-2.00)"),
@@ -869,6 +1279,9 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
                 )));
             }
         }
+        "paper_market_data_source" => {
+            let _ = PaperMarketDataSource::parse_strict(clean_val)?;
+        }
         "trading_run_mode" => {
             let _ = TradingRunMode::parse_strict(clean_val)?;
         }
@@ -934,8 +1347,68 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "enable_twap_execution"
         | "twap_randomize"
         | "enable_scale_order_entries"
-        | "backtest_enable_queue_partial_fills" => {
+        | "backtest_enable_queue_partial_fills"
+        | "enable_correlation_cluster_diversification"
+        | "enable_hip3_xyz_tradfi" => {
             parse_bool_strict(clean_key, clean_val)?;
+        }
+        "hip3_tradfi_dex_name" => {
+            if clean_val.is_empty()
+                || clean_val.len() > 16
+                || !clean_val
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            {
+                return Err(AegisError::Validation(format!(
+                    "Invalid hip3_tradfi_dex_name '{clean_val}': must match [a-z0-9_]{{1,16}}"
+                )));
+            }
+        }
+        "s5_tradfi_budget" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1.50)?;
+        }
+        "tradfi_reversion_weight" | "tradfi_carry_weight" | "tradfi_trend_7d_weight" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1.0)?;
+        }
+        "tradfi_max_positions" => {
+            parse_i64_bounded(clean_key, clean_val, 1, 20)?;
+        }
+        "tradfi_min_raw_atr_bps" => {
+            parse_f64_bounded(clean_key, clean_val, 2.0, 100.0)?;
+        }
+        "tradfi_min_day_volume_usdc" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 10_000_000_000.0)?;
+        }
+        "tradfi_min_open_interest_usdc" => {
+            parse_f64_bounded(clean_key, clean_val, 1_000.0, 100_000_000.0)?;
+        }
+        "s1_momentum_horizon_mode" => {
+            if !matches!(
+                clean_val.to_ascii_lowercase().as_str(),
+                "fast" | "medium" | "blend"
+            ) {
+                return Err(AegisError::Validation(format!(
+                    "Invalid s1_momentum_horizon_mode '{clean_val}': expected fast, medium, or blend"
+                )));
+            }
+        }
+        "corr_cluster_strength" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 5.0)?;
+        }
+        "corr_cluster_power" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 4.0)?;
+        }
+        "corr_cluster_lookback_days" => {
+            parse_i64_bounded(clean_key, clean_val, 5, 180)?;
+        }
+        "corr_cluster_max_corr_threshold" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.99)?;
+        }
+        "corr_cluster_max_same_side" => {
+            parse_i64_bounded(clean_key, clean_val, 1, 20)?;
+        }
+        "carry_min_pair_correlation" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.95)?;
         }
         "beta_neutralization_mode" => {
             if !matches!(
@@ -1608,7 +2081,7 @@ mod tests {
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
         // Tier-1 & R14-H1 updated seed defaults
-        assert_eq!(find("platform_version"), Some("2.2.2"));
+        assert_eq!(find("platform_version"), Some("3.0.0"));
         assert_eq!(find("risk_capital_cap_usdc"), Some("1000.0"));
         assert_eq!(find("risk_capital_cap_updated_at_ms"), Some("0"));
         assert_eq!(find("max_single_asset_weight"), Some("0.15"));
@@ -2430,7 +2903,7 @@ mod tests {
         let cfg = ConfigMap::from_defaults();
         assert_eq!(cfg.risk_tier(), RiskTier::Standard);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "2.2.2");
+        assert_eq!(cfg.get_str("platform_version", ""), "3.0.0");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
     }
 
@@ -2698,5 +3171,437 @@ mod tests {
         assert!(
             validate_core_config_key_value("backtest_maker_volume_share_pct", "100.1").is_err()
         );
+    }
+
+    #[test]
+    fn test_correlation_diversification_and_s1_horizon_seeds_and_validation() {
+        let cfg = ConfigMap::from_defaults();
+        assert_eq!(cfg.get_str("s1_momentum_horizon_mode", ""), "fast");
+        assert!(!cfg.get_bool("enable_correlation_cluster_diversification", true));
+        assert!((cfg.get_f64("corr_cluster_strength", -1.0) - 1.0).abs() < 1e-9);
+        assert!((cfg.get_f64("corr_cluster_power", -1.0) - 2.0).abs() < 1e-9);
+        assert_eq!(cfg.get_i64("corr_cluster_lookback_days", 0), 30);
+        assert!((cfg.get_f64("corr_cluster_max_corr_threshold", -1.0) - 0.0).abs() < 1e-9);
+        assert_eq!(cfg.get_usize("corr_cluster_max_same_side", 0), 2);
+        assert!((cfg.get_f64("carry_min_pair_correlation", -1.0) - 0.0).abs() < 1e-9);
+
+        for mode in ["fast", "medium", "blend", "MEDIUM"] {
+            assert!(validate_core_config_key_value("s1_momentum_horizon_mode", mode).is_ok());
+        }
+        assert!(validate_core_config_key_value("s1_momentum_horizon_mode", "slow").is_err());
+
+        assert!(validate_core_config_key_value(
+            "enable_correlation_cluster_diversification",
+            "true"
+        )
+        .is_ok());
+        assert!(validate_core_config_key_value(
+            "enable_correlation_cluster_diversification",
+            "yes"
+        )
+        .is_err());
+
+        assert!(validate_core_config_key_value("corr_cluster_strength", "0.0").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_strength", "5.0").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_strength", "-0.1").is_err());
+        assert!(validate_core_config_key_value("corr_cluster_strength", "5.1").is_err());
+
+        assert!(validate_core_config_key_value("corr_cluster_power", "1.0").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_power", "4.0").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_power", "0.5").is_err());
+        assert!(validate_core_config_key_value("corr_cluster_power", "4.5").is_err());
+
+        assert!(validate_core_config_key_value("corr_cluster_lookback_days", "5").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_lookback_days", "180").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_lookback_days", "4").is_err());
+        assert!(validate_core_config_key_value("corr_cluster_lookback_days", "181").is_err());
+
+        assert!(validate_core_config_key_value("corr_cluster_max_corr_threshold", "0.0").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_max_corr_threshold", "0.75").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_max_corr_threshold", "0.99").is_ok());
+        assert!(
+            validate_core_config_key_value("corr_cluster_max_corr_threshold", "-0.01").is_err()
+        );
+        assert!(validate_core_config_key_value("corr_cluster_max_corr_threshold", "1.0").is_err());
+
+        assert!(validate_core_config_key_value("corr_cluster_max_same_side", "1").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_max_same_side", "20").is_ok());
+        assert!(validate_core_config_key_value("corr_cluster_max_same_side", "0").is_err());
+        assert!(validate_core_config_key_value("corr_cluster_max_same_side", "21").is_err());
+
+        assert!(validate_core_config_key_value("carry_min_pair_correlation", "0.0").is_ok());
+        assert!(validate_core_config_key_value("carry_min_pair_correlation", "0.65").is_ok());
+        assert!(validate_core_config_key_value("carry_min_pair_correlation", "0.95").is_ok());
+        assert!(validate_core_config_key_value("carry_min_pair_correlation", "-0.01").is_err());
+        assert!(validate_core_config_key_value("carry_min_pair_correlation", "0.96").is_err());
+    }
+
+    #[test]
+    fn test_paper_market_data_source_parse_and_config_map() {
+        assert_eq!(
+            PaperMarketDataSource::default(),
+            PaperMarketDataSource::Offline
+        );
+        for (raw, expected, as_str, is_live) in [
+            ("offline", PaperMarketDataSource::Offline, "offline", false),
+            (
+                "  OFFLINE ",
+                PaperMarketDataSource::Offline,
+                "offline",
+                false,
+            ),
+            ("testnet", PaperMarketDataSource::Testnet, "testnet", true),
+            ("Testnet", PaperMarketDataSource::Testnet, "testnet", true),
+            ("mainnet", PaperMarketDataSource::Mainnet, "mainnet", true),
+            (" MAINNET ", PaperMarketDataSource::Mainnet, "mainnet", true),
+        ] {
+            assert_eq!(PaperMarketDataSource::parse_strict(raw).unwrap(), expected);
+            assert_eq!(PaperMarketDataSource::parse(raw), expected);
+            assert_eq!(expected.as_str(), as_str);
+            assert_eq!(expected.is_live_feed(), is_live);
+
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{as_str}\""));
+            let roundtrip: PaperMarketDataSource = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, expected);
+        }
+
+        assert!(PaperMarketDataSource::parse_strict("").is_err());
+        assert!(PaperMarketDataSource::parse_strict("live").is_err());
+        assert!(PaperMarketDataSource::parse_strict("local").is_err());
+        assert_eq!(
+            PaperMarketDataSource::parse("garbage"),
+            PaperMarketDataSource::Offline
+        );
+
+        let empty = ConfigMap::new();
+        assert_eq!(
+            empty.paper_market_data_source(),
+            PaperMarketDataSource::Offline
+        );
+        let mut cfg = ConfigMap::from_defaults();
+        assert_eq!(
+            cfg.paper_market_data_source(),
+            PaperMarketDataSource::Offline
+        );
+        cfg.insert("paper_market_data_source", "mainnet");
+        assert_eq!(
+            cfg.paper_market_data_source(),
+            PaperMarketDataSource::Mainnet
+        );
+        cfg.insert("paper_market_data_source", "testnet");
+        assert_eq!(
+            cfg.paper_market_data_source(),
+            PaperMarketDataSource::Testnet
+        );
+    }
+
+    #[test]
+    fn test_hip3_symbol_normalization_and_helpers() {
+        // HIP-3 DEX-prefixed coins normalize to lowercase <dex>:UPPERCASE<ticker>
+        assert_eq!(
+            normalize_hyperliquid_symbol("xyz:NVDA").unwrap(),
+            ("xyz:NVDA-USDC".to_string(), "xyz:NVDA".to_string())
+        );
+        assert_eq!(
+            normalize_hyperliquid_symbol("XYZ:NVDA-USDC").unwrap(),
+            ("xyz:NVDA-USDC".to_string(), "xyz:NVDA".to_string())
+        );
+        assert_eq!(
+            normalize_hyperliquid_symbol("xyz:brentoil-usdc").unwrap(),
+            ("xyz:BRENTOIL-USDC".to_string(), "xyz:BRENTOIL".to_string())
+        );
+        assert_eq!(
+            normalize_hyperliquid_symbol(" XYZ:SP500/USDC:USDC ").unwrap(),
+            ("xyz:SP500-USDC".to_string(), "xyz:SP500".to_string())
+        );
+        assert_eq!(
+            normalize_hyperliquid_symbol("dex_2:kweb").unwrap(),
+            ("dex_2:KWEB-USDC".to_string(), "dex_2:KWEB".to_string())
+        );
+
+        // Legacy CCXT and k-prefix native coins remain unchanged
+        assert_eq!(
+            normalize_hyperliquid_symbol("BTC/USDC:USDC").unwrap(),
+            ("BTC-USDC".to_string(), "BTC".to_string())
+        );
+        assert_eq!(
+            normalize_hyperliquid_symbol("kPEPE/USDC:USDC").unwrap(),
+            ("kPEPE-USDC".to_string(), "kPEPE".to_string())
+        );
+        assert_eq!(
+            normalize_hyperliquid_symbol("kPEPE").unwrap(),
+            ("kPEPE-USDC".to_string(), "kPEPE".to_string())
+        );
+
+        // Helper functions
+        assert_eq!(hip3_dex_prefix("xyz:NVDA"), Some("xyz"));
+        assert_eq!(hip3_dex_prefix("xyz:NVDA-USDC"), Some("xyz"));
+        assert_eq!(hip3_dex_prefix("XYZ:BRENTOIL-usdc"), Some("XYZ"));
+        assert_eq!(hip3_dex_prefix("xyz:NVDA/USDC:USDC"), Some("xyz"));
+        assert_eq!(hip3_dex_prefix("BTC"), None);
+        assert_eq!(hip3_dex_prefix("BTC-USDC"), None);
+        assert_eq!(hip3_dex_prefix("BTC/USDC:USDC"), None);
+        assert_eq!(hip3_dex_prefix("kPEPE/USDC:USDC"), None);
+        assert_eq!(hip3_dex_prefix("xyz:"), None);
+        assert_eq!(hip3_dex_prefix(":NVDA"), None);
+        assert_eq!(hip3_dex_prefix("xyz:-USDC"), None);
+        assert_eq!(hip3_dex_prefix("xyz:NVDA:extra"), None);
+
+        assert!(is_hip3_tradfi_coin("xyz:NVDA"));
+        assert!(is_hip3_tradfi_coin("XYZ:BRENTOIL-USDC"));
+        assert!(is_hip3_tradfi_coin("flx:EUR"));
+        assert!(!is_hip3_tradfi_coin("BTC"));
+        assert!(!is_hip3_tradfi_coin("BTC-USDC"));
+        assert!(!is_hip3_tradfi_coin("BTC/USDC:USDC"));
+        assert!(!is_hip3_tradfi_coin("kPEPE"));
+
+        // Invalid HIP-3 symbols must fail validation cleanly
+        for bad in [
+            "",
+            "xyz:",
+            ":NVDA",
+            "xyz:-USDC",
+            "xyz:NVDA:USDC",
+            "xyz:NVDA-BAD",
+            "bad-dex:NVDA",
+            "abcdefghijklmnopq:NVDA",
+            "xyz:NVDA!",
+        ] {
+            assert!(
+                normalize_hyperliquid_symbol(bad).is_err(),
+                "expected invalid symbol '{bad}' to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strategy_profiles_parse_overrides_and_validate() {
+        assert_eq!(PLATFORM_VERSION, "3.0.0");
+
+        let profiles = [
+            StrategyProfile::V2Legacy,
+            StrategyProfile::V3MedS1Diversified,
+            StrategyProfile::V3MedS1MultiSleeve,
+            StrategyProfile::V3MedS1WithXyz,
+        ];
+
+        let all_names = StrategyProfile::all_names();
+        assert_eq!(all_names.len(), 4);
+        for name in all_names {
+            let parsed = StrategyProfile::parse_strict(name).unwrap();
+            assert_eq!(parsed.as_str(), *name);
+            assert!(!parsed.description().is_empty());
+        }
+
+        // Alias parsing and invalid rejection
+        assert_eq!(
+            StrategyProfile::parse_strict("MedS1_pos6_cap75_k2").unwrap(),
+            StrategyProfile::V3MedS1Diversified
+        );
+        assert_eq!(
+            StrategyProfile::parse_strict("v2.2.2").unwrap(),
+            StrategyProfile::V2Legacy
+        );
+        assert_eq!(
+            StrategyProfile::parse_strict("v3-xyz").unwrap(),
+            StrategyProfile::V3MedS1WithXyz
+        );
+        assert!(StrategyProfile::parse_strict("unknown-profile").is_err());
+
+        let seeds = default_v2_system_config_seeds();
+        let seed_map: HashMap<&str, &str> = seeds.iter().map(|(k, v, _, _)| (*k, *v)).collect();
+
+        let mut union_keys = std::collections::HashSet::new();
+        for profile in profiles {
+            let json = serde_json::to_string(&profile).unwrap();
+            assert_eq!(json, format!("\"{}\"", profile.as_str()));
+            let roundtrip: StrategyProfile = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, profile);
+
+            let overrides = profile.config_overrides();
+            assert!(!overrides.is_empty());
+            let mut seen = std::collections::HashSet::new();
+            for (k, v) in &overrides {
+                assert!(
+                    seen.insert(*k),
+                    "duplicate override key '{k}' in profile {}",
+                    profile.as_str()
+                );
+                assert!(
+                    seed_map.contains_key(k),
+                    "override key '{k}' in profile {} is not seeded in default_v2_system_config_seeds()",
+                    profile.as_str()
+                );
+                assert!(
+                    validate_core_config_key_value(k, v).is_ok(),
+                    "override {k}={v} in profile {} failed validate_core_config_key_value",
+                    profile.as_str()
+                );
+                union_keys.insert(*k);
+            }
+        }
+
+        // V2Legacy must cover the union of all profile keys and match default_v2_system_config_seeds()
+        let legacy_map: HashMap<&str, &str> = StrategyProfile::V2Legacy
+            .config_overrides()
+            .into_iter()
+            .collect();
+        for key in &union_keys {
+            let legacy_val = legacy_map.get(key).unwrap_or_else(|| {
+                panic!("V2Legacy is missing key '{key}' modified by another profile")
+            });
+            assert_eq!(
+                Some(*legacy_val),
+                seed_map.get(key).copied(),
+                "V2Legacy override for '{key}' drifted from default_v2_system_config_seeds()"
+            );
+        }
+
+        // Spot-check key overrides on V3MedS1Diversified (MedS1_pos6_cap75_k2)
+        assert_eq!(
+            StrategyProfile::V3MedS1Diversified.config_overrides().len(),
+            45
+        );
+        assert_eq!(StrategyProfile::V2Legacy.config_overrides().len(), 45);
+        let mut div_cfg = ConfigMap::from_defaults();
+        StrategyProfile::V3MedS1Diversified.apply_to(&mut div_cfg);
+        assert_eq!(div_cfg.get_str("s1_momentum_horizon_mode", ""), "medium");
+        assert!(!div_cfg.get_bool("s1_residual_momentum_enabled", true));
+        assert!((div_cfg.get_f64("s1_momentum_weight", 0.0) - 0.70).abs() < 1e-9);
+        assert!((div_cfg.get_f64("s1_carry_weight", 0.0) - 0.30).abs() < 1e-9);
+        assert!((div_cfg.get_f64("corr_cluster_max_corr_threshold", 0.0) - 0.75).abs() < 1e-9);
+        assert_eq!(div_cfg.get_usize("corr_cluster_max_same_side", 0), 2);
+        assert_eq!(div_cfg.get_i64("corr_cluster_lookback_days", 0), 30);
+        assert!((div_cfg.get_f64("s1_carry_mom_budget", 0.0) - 1.00).abs() < 1e-9);
+        assert!((div_cfg.get_f64("s2_trend_breakout_budget", 1.0) - 0.00).abs() < 1e-9);
+        assert!((div_cfg.get_f64("s3_event_reversion_budget", 1.0) - 0.00).abs() < 1e-9);
+        assert!(!div_cfg.get_bool("enable_chop_carry_rv", true));
+        assert!(!div_cfg.get_bool("enable_carry_sleeve", true));
+        assert!(!div_cfg.get_bool("enable_hip3_xyz_tradfi", true));
+        assert!(!div_cfg.get_bool("enable_dynamic_sleeve_allocation", true));
+        assert!((div_cfg.get_f64("risk_per_trade_equity_pct", 1.0) - 0.0).abs() < 1e-9);
+        assert!((div_cfg.get_f64("max_entry_24h_extension_pct", 1.0) - 0.0).abs() < 1e-9);
+        assert!((div_cfg.get_f64("max_entry_ema24_atr_dev", 1.0) - 0.0).abs() < 1e-9);
+        assert!(!div_cfg.get_bool("enable_funding_hold_cost_gate", true));
+        assert!((div_cfg.get_f64("max_adverse_entry_funding_rate_hourly", 1.0) - 0.0).abs() < 1e-9);
+        assert_eq!(div_cfg.get_usize("max_open_positions", 0), 6);
+        assert!((div_cfg.get_f64("max_single_asset_weight", 0.0) - 0.18).abs() < 1e-9);
+        assert_eq!(
+            div_cfg.get_str("short_bottom_guard_mode", ""),
+            "conjunctive"
+        );
+
+        // Spot-check V3MedS1MultiSleeve
+        assert_eq!(
+            StrategyProfile::V3MedS1MultiSleeve.config_overrides().len(),
+            45
+        );
+        let mut multi_cfg = ConfigMap::from_defaults();
+        StrategyProfile::V3MedS1MultiSleeve.apply_to(&mut multi_cfg);
+        assert!((multi_cfg.get_f64("s1_carry_mom_budget", 0.0) - 0.80).abs() < 1e-9);
+        assert!((multi_cfg.get_f64("s2_trend_breakout_budget", 0.0) - 0.20).abs() < 1e-9);
+        assert!(multi_cfg.get_bool("enable_carry_sleeve", false));
+        assert!((multi_cfg.get_f64("s4_carry_budget", 0.0) - 0.15).abs() < 1e-9);
+        assert!((multi_cfg.get_f64("carry_min_pair_correlation", 0.0) - 0.65).abs() < 1e-9);
+        assert!(!multi_cfg.get_bool("enable_dynamic_sleeve_allocation", true));
+        assert!((multi_cfg.get_f64("risk_per_trade_equity_pct", 1.0) - 0.0).abs() < 1e-9);
+        assert_eq!(multi_cfg.get_usize("max_open_positions", 0), 8);
+        assert!((multi_cfg.get_f64("max_single_asset_weight", 0.0) - 0.15).abs() < 1e-9);
+
+        // Spot-check V3MedS1WithXyz
+        assert_eq!(StrategyProfile::V3MedS1WithXyz.config_overrides().len(), 45);
+        let mut xyz_cfg = ConfigMap::from_defaults();
+        StrategyProfile::V3MedS1WithXyz.apply_to(&mut xyz_cfg);
+        assert!(xyz_cfg.get_bool("enable_hip3_xyz_tradfi", false));
+        assert!((xyz_cfg.get_f64("s5_tradfi_budget", 0.0) - 0.20).abs() < 1e-9);
+        assert_eq!(xyz_cfg.get_usize("tradfi_max_positions", 0), 4);
+        assert_eq!(xyz_cfg.get_usize("max_open_positions", 0), 10);
+        assert!((xyz_cfg.get_f64("max_single_asset_weight", 0.0) - 0.15).abs() < 1e-9);
+        assert_eq!(xyz_cfg.get_str("s1_momentum_horizon_mode", ""), "medium");
+        assert!((xyz_cfg.get_f64("corr_cluster_max_corr_threshold", 0.0) - 0.75).abs() < 1e-9);
+        assert!(!xyz_cfg.get_bool("enable_dynamic_sleeve_allocation", true));
+        assert!((xyz_cfg.get_f64("risk_per_trade_equity_pct", 1.0) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_v3_paper_and_hip3_tradfi_seeds_and_validation() {
+        let cfg = ConfigMap::from_defaults();
+        assert_eq!(cfg.get_str("paper_market_data_source", ""), "offline");
+        assert!(!cfg.get_bool("enable_hip3_xyz_tradfi", true));
+        assert_eq!(cfg.get_str("hip3_tradfi_dex_name", ""), "xyz");
+        assert!((cfg.get_f64("s5_tradfi_budget", -1.0) - 0.20).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_reversion_weight", -1.0) - 0.45).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_carry_weight", -1.0) - 0.30).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_trend_7d_weight", -1.0) - 0.25).abs() < 1e-9);
+        assert_eq!(cfg.get_usize("tradfi_max_positions", 0), 4);
+        assert!((cfg.get_f64("tradfi_min_raw_atr_bps", -1.0) - 12.0).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_min_day_volume_usdc", -1.0) - 500_000.0).abs() < 1e-6);
+        assert!((cfg.get_f64("tradfi_min_open_interest_usdc", -1.0) - 100_000.0).abs() < 1e-6);
+
+        // paper_market_data_source
+        for valid in ["offline", "testnet", "mainnet", "MAINNET", " Testnet "] {
+            assert!(validate_core_config_key_value("paper_market_data_source", valid).is_ok());
+        }
+        for invalid in ["", "live", "local", "paper"] {
+            assert!(validate_core_config_key_value("paper_market_data_source", invalid).is_err());
+        }
+
+        // enable_hip3_xyz_tradfi
+        assert!(validate_core_config_key_value("enable_hip3_xyz_tradfi", "true").is_ok());
+        assert!(validate_core_config_key_value("enable_hip3_xyz_tradfi", "false").is_ok());
+        assert!(validate_core_config_key_value("enable_hip3_xyz_tradfi", "1").is_err());
+
+        // hip3_tradfi_dex_name ([a-z0-9_]{1,16})
+        for valid in ["xyz", "a", "dex_123", "abcdefghijklmnop"] {
+            assert!(validate_core_config_key_value("hip3_tradfi_dex_name", valid).is_ok());
+        }
+        for invalid in ["", "XYZ", "xyz-1", "xyz:nvda", "abcdefghijklmnopq", "xy z"] {
+            assert!(
+                validate_core_config_key_value("hip3_tradfi_dex_name", invalid).is_err(),
+                "expected hip3_tradfi_dex_name='{invalid}' to fail"
+            );
+        }
+
+        // Numeric bounds for all Sleeve 5 TradFi keys
+        for (k, ok_lo, ok_hi, err_lo, err_hi) in [
+            ("s5_tradfi_budget", "0.0", "1.50", "-0.01", "1.51"),
+            ("tradfi_reversion_weight", "0.0", "1.0", "-0.01", "1.01"),
+            ("tradfi_carry_weight", "0.0", "1.0", "-0.01", "1.01"),
+            ("tradfi_trend_7d_weight", "0.0", "1.0", "-0.01", "1.01"),
+            ("tradfi_max_positions", "1", "20", "0", "21"),
+            ("tradfi_min_raw_atr_bps", "2.0", "100.0", "1.99", "100.01"),
+            (
+                "tradfi_min_day_volume_usdc",
+                "0.0",
+                "10000000000.0",
+                "-1.0",
+                "10000000001.0",
+            ),
+            (
+                "tradfi_min_open_interest_usdc",
+                "1000.0",
+                "100000000.0",
+                "999.9",
+                "100000000.1",
+            ),
+        ] {
+            assert!(
+                validate_core_config_key_value(k, ok_lo).is_ok(),
+                "{k}={ok_lo} should be ok"
+            );
+            assert!(
+                validate_core_config_key_value(k, ok_hi).is_ok(),
+                "{k}={ok_hi} should be ok"
+            );
+            assert!(
+                validate_core_config_key_value(k, err_lo).is_err(),
+                "{k}={err_lo} should fail"
+            );
+            assert!(
+                validate_core_config_key_value(k, err_hi).is_err(),
+                "{k}={err_hi} should fail"
+            );
+        }
     }
 }
