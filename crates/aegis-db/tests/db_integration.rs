@@ -4054,7 +4054,7 @@ fn test_open_positions_mark_stop_and_paper_funding_no_deadlock() {
                 let updates: Vec<(i64, f64, f64)> = pids_mon
                     .iter()
                     .rev()
-                    .map(|&pid| (pid, 100.0 + (r as f64) * 0.25, 85.0))
+                    .map(|&pid| (pid, 100.0 + ((r + 1) as f64) * 0.25, 85.0))
                     .collect();
                 let updated = db_mon
                     .update_open_positions_mark_and_stop_batch(&updates)
