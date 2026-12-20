@@ -21,6 +21,129 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SYNC_COID_SEQ: AtomicU64 = AtomicU64::new(1);
 const CARRY_PAIR_TRIGGER: &str = "CARRY_PAIR";
+const INNODB_DEADLOCK_ERR_CODE: u16 = 1213;
+const DEADLOCK_RETRY_BACKOFF_MS: [u64; 2] = [20, 50];
+
+enum RetryableDbError {
+    Deadlock(String),
+    Fatal(AegisError),
+}
+
+impl From<AegisError> for RetryableDbError {
+    fn from(err: AegisError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+#[inline]
+fn is_innodb_deadlock_mysql_error(err: &mysql::Error) -> bool {
+    matches!(
+        err,
+        mysql::Error::MySqlError(ref me)
+            if me.code == INNODB_DEADLOCK_ERR_CODE || me.state == "40001"
+    )
+}
+
+#[inline]
+fn wrap_tx_err(context: &str, err: mysql::Error) -> RetryableDbError {
+    if is_innodb_deadlock_mysql_error(&err) {
+        RetryableDbError::Deadlock(format!("{context}: {err}"))
+    } else {
+        RetryableDbError::Fatal(AegisError::Database(format!("{context}: {err}")))
+    }
+}
+
+fn retry_on_innodb_deadlock<T>(
+    op_name: &str,
+    backoff_ms: &[u64],
+    mut op: impl FnMut() -> std::result::Result<T, RetryableDbError>,
+) -> Result<T> {
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(RetryableDbError::Fatal(err)) => return Err(err),
+            Err(RetryableDbError::Deadlock(msg)) => {
+                let Some(&delay_ms) = backoff_ms.get(attempt) else {
+                    return Err(AegisError::Database(format!(
+                        "{op_name} failed after {} deadlock attempt(s): {msg}",
+                        attempt + 1
+                    )));
+                };
+                attempt += 1;
+                tracing::warn!(
+                    op = op_name,
+                    retry = attempt,
+                    max_retries = backoff_ms.len(),
+                    backoff_ms = delay_ms,
+                    error = %msg,
+                    "InnoDB deadlock detected; retrying transaction"
+                );
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+}
+
+struct PreparedPaperFundingEvent {
+    position_id: i64,
+    asset_id: i64,
+    coin: String,
+    event_time_ms: i64,
+    dkey: String,
+    usdc_dec: String,
+    rem_dec: String,
+    szi_dec: String,
+    fr_dec: String,
+}
+
+fn prepare_paper_funding_events(
+    events: &[(i64, FundingEventUpsertInput)],
+) -> Result<Vec<PreparedPaperFundingEvent>> {
+    let mut prepared = Vec::with_capacity(events.len());
+    for &(position_id, ref ev) in events {
+        let safe_usdc = if ev.usdc.is_finite() { ev.usdc } else { 0.0 };
+        if safe_usdc.abs() <= 1e-12 {
+            continue;
+        }
+        prepared.push(PreparedPaperFundingEvent {
+            position_id,
+            asset_id: ev.asset_id,
+            coin: ev.coin.trim().chars().take(24).collect(),
+            event_time_ms: ev.event_time_ms,
+            dkey: ev.dedup_key.chars().take(128).collect(),
+            usdc_dec: decimal_param(round_dp(safe_usdc, 4), 8, DEC_20_8_MAX_ABS)?,
+            rem_dec: decimal_param(0.0, 8, DEC_20_8_MAX_ABS)?,
+            szi_dec: decimal_param(
+                if ev.position_szi.is_finite() {
+                    ev.position_szi
+                } else {
+                    0.0
+                },
+                8,
+                DEC_20_8_MAX_ABS,
+            )?,
+            fr_dec: decimal_param(
+                if ev.funding_rate.is_finite() {
+                    ev.funding_rate
+                } else {
+                    0.0
+                },
+                10,
+                DEC_20_10_MAX_ABS,
+            )?,
+        });
+    }
+    prepared.sort_by(|a, b| {
+        a.position_id
+            .cmp(&b.position_id)
+            .then_with(|| a.event_time_ms.cmp(&b.event_time_ms))
+            .then_with(|| a.dkey.cmp(&b.dkey))
+    });
+    Ok(prepared)
+}
 
 /// Tri-state update directive for exchange trigger order IDs (`R14-M26`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -968,176 +1091,182 @@ impl DatabaseManager {
         }
 
         let ts = now_ms();
-        let mut conn = self.get_conn()?;
-        let mut tx = conn
-            .start_transaction(mysql::TxOpts::default())
-            .map_err(|e| AegisError::Database(format!("open position batch tx failed: {e}")))?;
+        let updated_count = retry_on_innodb_deadlock(
+            "update_open_positions_mark_and_stop_batch",
+            &DEADLOCK_RETRY_BACKOFF_MS,
+            || {
+                let mut conn = self.get_conn()?;
+                let mut tx = conn
+                    .start_transaction(mysql::TxOpts::default())
+                    .map_err(|e| wrap_tx_err("open position batch tx failed", e))?;
 
-        let rows: Vec<mysql::Row> = tx
-            .query(
-                r#"SELECT id, side, entry_price, current_price, filled_quantity,
-                          protective_stop_px, take_profit_px, highest_price_seen,
-                          lowest_price_seen, unrealized_pnl_usdc
-                   FROM positions
-                   WHERE status = 'OPEN'
-                   ORDER BY id ASC
-                   FOR UPDATE"#,
-            )
-            .map_err(|e| {
-                AegisError::Database(format!(
-                    "update_open_positions_mark_and_stop_batch select failed: {e}"
-                ))
-            })?;
+                let rows: Vec<mysql::Row> = tx
+                    .query(
+                        r#"SELECT id, side, entry_price, current_price, filled_quantity,
+                                  protective_stop_px, take_profit_px, highest_price_seen,
+                                  lowest_price_seen, unrealized_pnl_usdc
+                           FROM positions
+                           WHERE status = 'OPEN'
+                           ORDER BY id ASC
+                           FOR UPDATE"#,
+                    )
+                    .map_err(|e| {
+                        wrap_tx_err("update_open_positions_mark_and_stop_batch select failed", e)
+                    })?;
 
-        struct SnapshotRow {
-            side: String,
-            entry_px: f64,
-            cur_px: f64,
-            qty: f64,
-            cur_stop: f64,
-            cur_tp: f64,
-            hi_seen: f64,
-            lo_seen: f64,
-            cur_upnl: f64,
-        }
+                struct SnapshotRow {
+                    side: String,
+                    entry_px: f64,
+                    cur_px: f64,
+                    qty: f64,
+                    cur_stop: f64,
+                    cur_tp: f64,
+                    hi_seen: f64,
+                    lo_seen: f64,
+                    cur_upnl: f64,
+                }
 
-        let by_id: BTreeMap<i64, SnapshotRow> = rows
-            .iter()
-            .map(|r| {
-                (
-                    row_get_i64(r, 0, 0),
-                    SnapshotRow {
-                        side: row_get_string(r, 1, "LONG"),
-                        entry_px: row_get_f64(r, 2, 0.0),
-                        cur_px: row_get_f64(r, 3, 0.0),
-                        qty: row_get_f64(r, 4, 0.0),
-                        cur_stop: row_get_f64(r, 5, 0.0),
-                        cur_tp: row_get_f64(r, 6, 0.0),
-                        hi_seen: row_get_f64(r, 7, 0.0),
-                        lo_seen: row_get_f64(r, 8, 0.0),
-                        cur_upnl: row_get_f64(r, 9, 0.0),
-                    },
+                let by_id: BTreeMap<i64, SnapshotRow> = rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            row_get_i64(r, 0, 0),
+                            SnapshotRow {
+                                side: row_get_string(r, 1, "LONG"),
+                                entry_px: row_get_f64(r, 2, 0.0),
+                                cur_px: row_get_f64(r, 3, 0.0),
+                                qty: row_get_f64(r, 4, 0.0),
+                                cur_stop: row_get_f64(r, 5, 0.0),
+                                cur_tp: row_get_f64(r, 6, 0.0),
+                                hi_seen: row_get_f64(r, 7, 0.0),
+                                lo_seen: row_get_f64(r, 8, 0.0),
+                                cur_upnl: row_get_f64(r, 9, 0.0),
+                            },
+                        )
+                    })
+                    .collect();
+
+                let carry_pids: HashSet<i64> = if by_id.values().any(|s| s.cur_tp <= 0.0) {
+                    Self::list_active_trigger_position_ids_with_conn(&mut tx, CARRY_PAIR_TRIGGER)?
+                } else {
+                    HashSet::new()
+                };
+
+                struct BatchUpdate {
+                    pid: i64,
+                    mark_dec: String,
+                    stop_dec: String,
+                    tp_dec: String,
+                    upnl_dec: String,
+                }
+
+                let mut changed = Vec::new();
+                for (&pid, &(mark_price, new_stop_px)) in &canonical {
+                    let Some(s) = by_id.get(&pid) else {
+                        continue;
+                    };
+                    let side = OrderSide::parse(&s.side)?;
+                    let eff_qty = s.qty.max(0.0);
+                    let upnl = round_dp((mark_price - s.entry_px) * eff_qty * side.sign(), 4);
+                    let high = s.hi_seen.max(mark_price);
+                    let low = if s.lo_seen > 0.0 {
+                        s.lo_seen.min(mark_price)
+                    } else {
+                        mark_price
+                    };
+                    let eff_stop = if new_stop_px <= 0.0 {
+                        s.cur_stop
+                    } else if s.cur_stop <= 0.0 {
+                        new_stop_px
+                    } else {
+                        match side {
+                            OrderSide::Long => s.cur_stop.max(new_stop_px),
+                            OrderSide::Short => s.cur_stop.min(new_stop_px),
+                        }
+                    };
+                    let eff_tp = if s.cur_tp > 0.0 {
+                        s.cur_tp
+                    } else if carry_pids.contains(&pid) {
+                        0.0
+                    } else {
+                        derive_take_profit_px(side, s.entry_px, eff_stop)
+                    };
+
+                    let unchanged = (s.cur_px - mark_price).abs() <= 1e-10
+                        && (s.cur_stop - eff_stop).abs() <= 1e-10
+                        && (s.cur_tp - eff_tp).abs() <= 1e-10
+                        && (s.hi_seen - high).abs() <= 1e-10
+                        && (s.lo_seen - low).abs() <= 1e-10
+                        && (s.cur_upnl - upnl).abs() <= 1e-10;
+                    if !unchanged {
+                        changed.push(BatchUpdate {
+                            pid,
+                            mark_dec: decimal_param(mark_price, 8, DEC_20_8_MAX_ABS)?,
+                            stop_dec: decimal_param(eff_stop, 8, DEC_20_8_MAX_ABS)?,
+                            tp_dec: decimal_param(eff_tp, 8, DEC_20_8_MAX_ABS)?,
+                            upnl_dec: decimal_param(upnl, 8, DEC_20_8_MAX_ABS)?,
+                        });
+                    }
+                }
+
+                if changed.is_empty() {
+                    tx.commit()
+                        .map_err(|e| wrap_tx_err("open position batch empty commit failed", e))?;
+                    return Ok(0);
+                }
+
+                let stmt = tx
+                    .prep(
+                        r#"UPDATE positions
+                           SET current_price = :mark,
+                               protective_stop_px = CASE
+                                   WHEN CAST(:stop_px AS DECIMAL(20,8)) <= 0 THEN protective_stop_px
+                                   WHEN protective_stop_px <= 0 THEN CAST(:stop_px AS DECIMAL(20,8))
+                                   WHEN side = 'LONG'  THEN GREATEST(protective_stop_px, CAST(:stop_px AS DECIMAL(20,8)))
+                                   WHEN side = 'SHORT' THEN LEAST(protective_stop_px, CAST(:stop_px AS DECIMAL(20,8)))
+                                   ELSE protective_stop_px
+                               END,
+                               take_profit_px = CASE
+                                   WHEN take_profit_px > 0 THEN take_profit_px
+                                   WHEN CAST(:tp_px AS DECIMAL(20,8)) > 0 THEN CAST(:tp_px AS DECIMAL(20,8))
+                                   ELSE take_profit_px
+                               END,
+                               highest_price_seen = GREATEST(highest_price_seen, CAST(:mark AS DECIMAL(20,8))),
+                               lowest_price_seen = CASE
+                                   WHEN lowest_price_seen > 0 THEN LEAST(lowest_price_seen, CAST(:mark AS DECIMAL(20,8)))
+                                   ELSE CAST(:mark AS DECIMAL(20,8))
+                               END,
+                               unrealized_pnl_usdc = :upnl,
+                               updated_at_ms = :ts
+                           WHERE id = :pid AND status = 'OPEN'"#,
+                    )
+                    .map_err(|e| wrap_tx_err("open position batch prep failed", e))?;
+
+                tx.exec_batch(
+                    &stmt,
+                    changed.iter().map(|u| {
+                        params! {
+                            "mark" => &u.mark_dec,
+                            "stop_px" => &u.stop_dec,
+                            "tp_px" => &u.tp_dec,
+                            "upnl" => &u.upnl_dec,
+                            "ts" => ts,
+                            "pid" => u.pid,
+                        }
+                    }),
                 )
-            })
-            .collect();
+                .map_err(|e| wrap_tx_err("open position batch exec failed", e))?;
+                drop(stmt);
 
-        let carry_pids: HashSet<i64> = if by_id.values().any(|s| s.cur_tp <= 0.0) {
-            Self::list_active_trigger_position_ids_with_conn(&mut tx, CARRY_PAIR_TRIGGER)?
-        } else {
-            HashSet::new()
-        };
-
-        struct BatchUpdate {
-            pid: i64,
-            mark_dec: String,
-            stop_dec: String,
-            tp_dec: String,
-            upnl_dec: String,
+                tx.commit()
+                    .map_err(|e| wrap_tx_err("open position batch commit failed", e))?;
+                Ok(changed.len())
+            },
+        )?;
+        if updated_count > 0 {
+            self.invalidate_pnl_cache();
         }
-
-        let mut changed = Vec::new();
-        for (pid, (mark_price, new_stop_px)) in canonical {
-            let Some(s) = by_id.get(&pid) else {
-                continue;
-            };
-            let side = OrderSide::parse(&s.side)?;
-            let eff_qty = s.qty.max(0.0);
-            let upnl = round_dp((mark_price - s.entry_px) * eff_qty * side.sign(), 4);
-            let high = s.hi_seen.max(mark_price);
-            let low = if s.lo_seen > 0.0 {
-                s.lo_seen.min(mark_price)
-            } else {
-                mark_price
-            };
-            let eff_stop = if new_stop_px <= 0.0 {
-                s.cur_stop
-            } else if s.cur_stop <= 0.0 {
-                new_stop_px
-            } else {
-                match side {
-                    OrderSide::Long => s.cur_stop.max(new_stop_px),
-                    OrderSide::Short => s.cur_stop.min(new_stop_px),
-                }
-            };
-            let eff_tp = if s.cur_tp > 0.0 {
-                s.cur_tp
-            } else if carry_pids.contains(&pid) {
-                0.0
-            } else {
-                derive_take_profit_px(side, s.entry_px, eff_stop)
-            };
-
-            let unchanged = (s.cur_px - mark_price).abs() <= 1e-10
-                && (s.cur_stop - eff_stop).abs() <= 1e-10
-                && (s.cur_tp - eff_tp).abs() <= 1e-10
-                && (s.hi_seen - high).abs() <= 1e-10
-                && (s.lo_seen - low).abs() <= 1e-10
-                && (s.cur_upnl - upnl).abs() <= 1e-10;
-            if !unchanged {
-                changed.push(BatchUpdate {
-                    pid,
-                    mark_dec: decimal_param(mark_price, 8, DEC_20_8_MAX_ABS)?,
-                    stop_dec: decimal_param(eff_stop, 8, DEC_20_8_MAX_ABS)?,
-                    tp_dec: decimal_param(eff_tp, 8, DEC_20_8_MAX_ABS)?,
-                    upnl_dec: decimal_param(upnl, 8, DEC_20_8_MAX_ABS)?,
-                });
-            }
-        }
-
-        if changed.is_empty() {
-            tx.commit().map_err(|e| {
-                AegisError::Database(format!("open position batch empty commit failed: {e}"))
-            })?;
-            return Ok(0);
-        }
-
-        let stmt = tx
-            .prep(
-                r#"UPDATE positions
-                   SET current_price = :mark,
-                       protective_stop_px = CASE
-                           WHEN CAST(:stop_px AS DECIMAL(20,8)) <= 0 THEN protective_stop_px
-                           WHEN protective_stop_px <= 0 THEN CAST(:stop_px AS DECIMAL(20,8))
-                           WHEN side = 'LONG'  THEN GREATEST(protective_stop_px, CAST(:stop_px AS DECIMAL(20,8)))
-                           WHEN side = 'SHORT' THEN LEAST(protective_stop_px, CAST(:stop_px AS DECIMAL(20,8)))
-                           ELSE protective_stop_px
-                       END,
-                       take_profit_px = CASE
-                           WHEN take_profit_px > 0 THEN take_profit_px
-                           WHEN CAST(:tp_px AS DECIMAL(20,8)) > 0 THEN CAST(:tp_px AS DECIMAL(20,8))
-                           ELSE take_profit_px
-                       END,
-                       highest_price_seen = GREATEST(highest_price_seen, CAST(:mark AS DECIMAL(20,8))),
-                       lowest_price_seen = CASE
-                           WHEN lowest_price_seen > 0 THEN LEAST(lowest_price_seen, CAST(:mark AS DECIMAL(20,8)))
-                           ELSE CAST(:mark AS DECIMAL(20,8))
-                       END,
-                       unrealized_pnl_usdc = :upnl,
-                       updated_at_ms = :ts
-                   WHERE id = :pid AND status = 'OPEN'"#,
-            )
-            .map_err(|e| AegisError::Database(format!("open position batch prep failed: {e}")))?;
-
-        tx.exec_batch(
-            &stmt,
-            changed.iter().map(|u| {
-                params! {
-                    "mark" => &u.mark_dec,
-                    "stop_px" => &u.stop_dec,
-                    "tp_px" => &u.tp_dec,
-                    "upnl" => &u.upnl_dec,
-                    "ts" => ts,
-                    "pid" => u.pid,
-                }
-            }),
-        )
-        .map_err(|e| AegisError::Database(format!("open position batch exec failed: {e}")))?;
-        drop(stmt);
-
-        tx.commit()
-            .map_err(|e| AegisError::Database(format!("open position batch commit failed: {e}")))?;
-        self.invalidate_pnl_cache();
-        Ok(changed.len())
+        Ok(updated_count)
     }
 
     /// Audited escape hatch to override an `OPEN` position's protective stop when an operator
@@ -3140,94 +3269,71 @@ impl DatabaseManager {
     /// Atomically and idempotently accrues hourly `PAPER`-mode funding events into `funding_events`
     /// (keyed by `dedup_key`) and increments `positions.funding_accrued_usdc` ONLY for newly
     /// inserted events whose `(position_id, hour_ts_ms)` key had not yet been recorded.
+    /// Events are sorted deterministically by `(position_id, event_time_ms, dedup_key)` ascending
+    /// before opening the transaction so lock order matches `ORDER BY id ASC FOR UPDATE` in
+    /// `update_open_positions_mark_and_stop_batch`, with bounded retry on InnoDB `1213` deadlocks.
     pub fn accrue_paper_funding_events(
         &self,
         events: &[(i64, FundingEventUpsertInput)],
     ) -> Result<usize> {
-        if events.is_empty() {
+        let prepared = prepare_paper_funding_events(events)?;
+        if prepared.is_empty() {
             return Ok(0);
         }
         let ts = now_ms();
-        let mut conn = self.get_conn()?;
-        let mut tx = conn
-            .start_transaction(mysql::TxOpts::default())
-            .map_err(|e| {
-                AegisError::Database(format!("accrue_paper_funding_events tx failed: {e}"))
-            })?;
+        let inserted = retry_on_innodb_deadlock(
+            "accrue_paper_funding_events",
+            &DEADLOCK_RETRY_BACKOFF_MS,
+            || {
+                let mut conn = self.get_conn()?;
+                let mut tx = conn
+                    .start_transaction(mysql::TxOpts::default())
+                    .map_err(|e| wrap_tx_err("accrue_paper_funding_events tx failed", e))?;
 
-        let mut inserted = 0usize;
-        for &(position_id, ref ev) in events {
-            let safe_usdc = if ev.usdc.is_finite() { ev.usdc } else { 0.0 };
-            if safe_usdc.abs() <= 1e-12 {
-                continue;
-            }
-            let coin: String = ev.coin.trim().chars().take(24).collect();
-            let dkey: String = ev.dedup_key.chars().take(128).collect();
-            let usdc_dec = decimal_param(round_dp(safe_usdc, 4), 8, DEC_20_8_MAX_ABS)?;
-            let rem_dec = decimal_param(0.0, 8, DEC_20_8_MAX_ABS)?;
-            let szi_dec = decimal_param(
-                if ev.position_szi.is_finite() {
-                    ev.position_szi
-                } else {
-                    0.0
-                },
-                8,
-                DEC_20_8_MAX_ABS,
-            )?;
-            let fr_dec = decimal_param(
-                if ev.funding_rate.is_finite() {
-                    ev.funding_rate
-                } else {
-                    0.0
-                },
-                10,
-                DEC_20_10_MAX_ABS,
-            )?;
+                let mut inserted = 0usize;
+                for ev in &prepared {
+                    tx.exec_drop(
+                        r#"INSERT IGNORE INTO funding_events
+                           (asset_id, coin, event_time_ms, usdc, remaining_usdc, position_szi, funding_rate, dedup_key, created_at_ms, updated_at_ms)
+                           VALUES (:aid, :coin, :ev_ts, :usdc, :rem_usdc, :szi, :fr, :dkey, :ts, :ts)"#,
+                        params! {
+                            "aid" => ev.asset_id,
+                            "coin" => &ev.coin,
+                            "ev_ts" => ev.event_time_ms,
+                            "usdc" => &ev.usdc_dec,
+                            "rem_usdc" => &ev.rem_dec,
+                            "szi" => &ev.szi_dec,
+                            "fr" => &ev.fr_dec,
+                            "dkey" => &ev.dkey,
+                            "ts" => ts,
+                        },
+                    )
+                    .map_err(|e| wrap_tx_err("accrue_paper_funding_events insert failed", e))?;
 
-            tx.exec_drop(
-                r#"INSERT IGNORE INTO funding_events
-                   (asset_id, coin, event_time_ms, usdc, remaining_usdc, position_szi, funding_rate, dedup_key, created_at_ms, updated_at_ms)
-                   VALUES (:aid, :coin, :ev_ts, :usdc, :rem_usdc, :szi, :fr, :dkey, :ts, :ts)"#,
-                params! {
-                    "aid" => ev.asset_id,
-                    "coin" => &coin,
-                    "ev_ts" => ev.event_time_ms,
-                    "usdc" => &usdc_dec,
-                    "rem_usdc" => &rem_dec,
-                    "szi" => &szi_dec,
-                    "fr" => &fr_dec,
-                    "dkey" => &dkey,
-                    "ts" => ts,
-                },
-            )
-            .map_err(|e| {
-                AegisError::Database(format!("accrue_paper_funding_events insert failed: {e}"))
-            })?;
+                    if tx.affected_rows() > 0 {
+                        tx.exec_drop(
+                            r#"UPDATE positions
+                               SET funding_accrued_usdc = funding_accrued_usdc + CAST(:delta AS DECIMAL(20,8)),
+                                   updated_at_ms = :ts
+                               WHERE id = :pid AND status = 'OPEN'"#,
+                            params! {
+                                "delta" => &ev.usdc_dec,
+                                "ts" => ts,
+                                "pid" => ev.position_id,
+                            },
+                        )
+                        .map_err(|e| {
+                            wrap_tx_err("accrue_paper_funding_events position update failed", e)
+                        })?;
+                        inserted += 1;
+                    }
+                }
 
-            if tx.affected_rows() > 0 {
-                tx.exec_drop(
-                    r#"UPDATE positions
-                       SET funding_accrued_usdc = funding_accrued_usdc + CAST(:delta AS DECIMAL(20,8)),
-                           updated_at_ms = :ts
-                       WHERE id = :pid AND status = 'OPEN'"#,
-                    params! {
-                        "delta" => &usdc_dec,
-                        "ts" => ts,
-                        "pid" => position_id,
-                    },
-                )
-                .map_err(|e| {
-                    AegisError::Database(format!(
-                        "accrue_paper_funding_events position update failed: {e}"
-                    ))
-                })?;
-                inserted += 1;
-            }
-        }
-
-        tx.commit().map_err(|e| {
-            AegisError::Database(format!("accrue_paper_funding_events commit failed: {e}"))
-        })?;
+                tx.commit()
+                    .map_err(|e| wrap_tx_err("accrue_paper_funding_events commit failed", e))?;
+                Ok(inserted)
+            },
+        )?;
         if inserted > 0 {
             self.invalidate_pnl_cache();
         }
@@ -4621,5 +4727,106 @@ mod tests {
         assert_eq!(sl_oid2.as_deref(), Some("sl-oid-1"));
         assert!((tp2 - 115.0).abs() < 1e-8);
         assert_eq!(tp_oid2.as_deref(), Some("tp-oid-legacy"));
+    }
+
+    #[test]
+    fn test_prepare_paper_funding_events_sorts_canonically_and_filters_zero() {
+        let mk = |pid: i64, ts: i64, usdc: f64, dkey: &str| {
+            (
+                pid,
+                FundingEventUpsertInput {
+                    asset_id: 1,
+                    coin: "BTC".to_string(),
+                    event_time_ms: ts,
+                    usdc,
+                    remaining_usdc: 0.0,
+                    position_szi: 1.0,
+                    funding_rate: 0.0001,
+                    dedup_key: dkey.to_string(),
+                },
+            )
+        };
+        let events = vec![
+            mk(19, 3_600_000, -0.02, "paper:19:3600000"),
+            mk(6, 7_200_000, -0.01, "paper:6:7200000"),
+            mk(14, 3_600_000, 0.0, "paper:14:zero"),
+            mk(15, 3_600_000, f64::NAN, "paper:15:nan"),
+            mk(6, 3_600_000, -0.03, "paper:6:3600000"),
+            mk(6, 3_600_000, -0.04, "paper:6:3600000:a"),
+        ];
+        let prepared = prepare_paper_funding_events(&events).unwrap();
+        let keys: Vec<(i64, i64, &str)> = prepared
+            .iter()
+            .map(|e| (e.position_id, e.event_time_ms, e.dkey.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (6, 3_600_000, "paper:6:3600000"),
+                (6, 3_600_000, "paper:6:3600000:a"),
+                (6, 7_200_000, "paper:6:7200000"),
+                (19, 3_600_000, "paper:19:3600000"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_is_innodb_deadlock_mysql_error() {
+        let dl_code = mysql::Error::MySqlError(mysql::MySqlError {
+            state: "HY000".to_string(),
+            message: "Deadlock found when trying to get lock".to_string(),
+            code: 1213,
+        });
+        let dl_state = mysql::Error::MySqlError(mysql::MySqlError {
+            state: "40001".to_string(),
+            message: "Serialization failure".to_string(),
+            code: 1205,
+        });
+        let dup_key = mysql::Error::MySqlError(mysql::MySqlError {
+            state: "23000".to_string(),
+            message: "Duplicate entry".to_string(),
+            code: 1062,
+        });
+        assert!(is_innodb_deadlock_mysql_error(&dl_code));
+        assert!(is_innodb_deadlock_mysql_error(&dl_state));
+        assert!(!is_innodb_deadlock_mysql_error(&dup_key));
+    }
+
+    #[test]
+    fn test_retry_on_innodb_deadlock_behavior() {
+        let mut attempts = 0usize;
+        let recovered = retry_on_innodb_deadlock("test_recover", &[0, 0], || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(RetryableDbError::Deadlock("ERROR 1213".to_string()))
+            } else {
+                Ok(42usize)
+            }
+        })
+        .unwrap();
+        assert_eq!(recovered, 42);
+        assert_eq!(attempts, 3);
+
+        let mut fatal_attempts = 0usize;
+        let fatal_err = retry_on_innodb_deadlock::<usize>("test_fatal", &[0, 0], || {
+            fatal_attempts += 1;
+            Err(RetryableDbError::Fatal(AegisError::Validation(
+                "bad input".to_string(),
+            )))
+        })
+        .unwrap_err();
+        assert_eq!(fatal_attempts, 1);
+        assert!(matches!(fatal_err, AegisError::Validation(_)));
+
+        let mut exhausted_attempts = 0usize;
+        let exhausted_err = retry_on_innodb_deadlock::<usize>("test_exhaust", &[0, 0], || {
+            exhausted_attempts += 1;
+            Err(RetryableDbError::Deadlock("ERROR 1213".to_string()))
+        })
+        .unwrap_err();
+        assert_eq!(exhausted_attempts, 3);
+        assert!(exhausted_err
+            .to_string()
+            .contains("failed after 3 deadlock attempt(s)"));
     }
 }

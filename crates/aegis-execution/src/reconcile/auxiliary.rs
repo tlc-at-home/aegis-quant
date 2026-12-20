@@ -699,6 +699,9 @@ impl AuxiliarySyncWorker {
         if paper_events.is_empty() {
             return Ok(0);
         }
+        // Match `ORDER BY id ASC FOR UPDATE` locking in `update_open_positions_mark_and_stop_batch`
+        // (get_assets_held returns rows ordered by notional DESC, position_id DESC).
+        paper_events.sort_by_key(|(position_id, ev)| (*position_id, ev.event_time_ms));
         self.db.accrue_paper_funding_events(&paper_events)
     }
 
