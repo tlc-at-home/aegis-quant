@@ -4014,6 +4014,107 @@ fn test_merge_working_scale_in_into_open_and_paper_funding_idempotency() {
 }
 
 #[test]
+fn test_open_positions_mark_stop_and_paper_funding_no_deadlock() {
+    let db = DatabaseManager::new_isolated_test(None).expect("isolated test DB");
+    let mut pids = Vec::new();
+    let mut asset_ids = Vec::new();
+    for (idx, sym) in ["BTC", "ETH", "SOL", "WLD"].iter().enumerate() {
+        let aid = seed_test_asset(&db, sym, (idx + 1) as u32, 100.0 + (idx as f64) * 10.0);
+        let pid = db
+            .create_working_order(&WorkingOrderInput {
+                asset_id: aid,
+                client_order_id: format!("dl-test-{sym}-{idx}"),
+                side: OrderSide::Long,
+                limit_price: 100.0,
+                requested_quantity: 2.0,
+                reserved_margin_usdc: 100.0,
+                portfolio_weight: 0.05,
+                s1_weight_contrib: 0.05,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 85.0,
+                take_profit_px: Some(130.0),
+                exchange_order_id: Some(format!("paper-dl-{idx}")),
+                reason: "OPEN_LONG".to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open(pid, 100.0, 2.0, 0.05, 85.0, Some(130.0), None, "filled")
+            .unwrap();
+        asset_ids.push((aid, (*sym).to_string()));
+        pids.push(pid);
+    }
+
+    let base_hour = 1_700_010_000_000i64;
+    let rounds = 30usize;
+    std::thread::scope(|scope| {
+        let db_mon = db.clone();
+        let pids_mon = pids.clone();
+        let h_mon = scope.spawn(move || {
+            for r in 0..rounds {
+                let updates: Vec<(i64, f64, f64)> = pids_mon
+                    .iter()
+                    .rev()
+                    .map(|&pid| (pid, 100.0 + ((r + 1) as f64) * 0.25, 85.0))
+                    .collect();
+                let updated = db_mon
+                    .update_open_positions_mark_and_stop_batch(&updates)
+                    .expect(
+                        "concurrent update_open_positions_mark_and_stop_batch must not deadlock",
+                    );
+                assert_eq!(updated, pids_mon.len());
+            }
+        });
+
+        let db_fund = db.clone();
+        let pids_fund = pids.clone();
+        let assets_fund = asset_ids.clone();
+        let h_fund = scope.spawn(move || {
+            for r in 0..rounds {
+                let hour_ts = base_hour + (r as i64) * 3_600_000;
+                // Deliberately pass events in reverse position_id order to verify internal canonical sorting.
+                let events: Vec<(i64, aegis_db::FundingEventUpsertInput)> = pids_fund
+                    .iter()
+                    .zip(assets_fund.iter())
+                    .rev()
+                    .map(|(&pid, (aid, coin))| {
+                        (
+                            pid,
+                            aegis_db::FundingEventUpsertInput {
+                                asset_id: *aid,
+                                coin: coin.clone(),
+                                event_time_ms: hour_ts,
+                                usdc: -0.1,
+                                remaining_usdc: 0.0,
+                                position_szi: 2.0,
+                                funding_rate: 0.0005,
+                                dedup_key: format!("paper:{pid}:{hour_ts}"),
+                            },
+                        )
+                    })
+                    .collect();
+                let inserted = db_fund
+                    .accrue_paper_funding_events(&events)
+                    .expect("concurrent accrue_paper_funding_events must not deadlock");
+                assert_eq!(inserted, pids_fund.len());
+            }
+        });
+
+        h_mon.join().unwrap();
+        h_fund.join().unwrap();
+    });
+
+    let expected_funding = -0.1 * (rounds as f64);
+    for pid in pids {
+        let pos = db.get_position_by_id(pid).unwrap().unwrap();
+        assert!(
+            (pos.funding_accrued_usdc - expected_funding).abs() < 1e-4,
+            "pid {pid} expected funding {expected_funding}, got {}",
+            pos.funding_accrued_usdc
+        );
+    }
+}
+
+#[test]
 fn test_wave4_proportional_portfolio_weight_scaling_across_partial_lifecycle() {
     let db = DatabaseManager::new_isolated_test(None).expect("isolated test DB");
     let sol_id = seed_test_asset(&db, "SOL", 5, 100.0);
