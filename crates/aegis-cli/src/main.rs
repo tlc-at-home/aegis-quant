@@ -4,7 +4,9 @@
 //! `aegis-web` (Commercial Animated Web Dashboard & Real-Time SSE Server), `aegis-alerts` (Rich HTML Telegram Alerts),
 //! `aegis-backtest` (Multi-Sleeve S1/S2/S3 Walk-Forward Simulation), and `aegis-telemetry`.
 
-use aegis_alerts::{send_test_alert, AlertDispatchResult};
+use aegis_alerts::{
+    has_recent_digest_slot, send_portfolio_digest, send_test_alert, AlertDispatchResult,
+};
 use aegis_backtest::dataset::{assemble_db_dataset, slice_dataset_window, HistoricalDataset};
 use aegis_backtest::{
     BacktestEngine, BacktestReport, BetaModeComparisonReport, CapacityCurvePoint,
@@ -13,7 +15,8 @@ use aegis_backtest::{
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
     default_v2_system_config_seeds, is_immutable_security_config_key, is_sensitive_config_key,
-    now_ms, resolve_project_root, validate_core_config_key_value, AegisError, AlertQueueRecord,
+    now_ms, parse_alert_digest_hours, parse_alert_timezone_offset, resolve_project_root,
+    sanitize_telemetry_message, validate_core_config_key_value, AegisError, AlertQueueRecord,
     ConfigMap, HyperliquidFeeTier, Result, RiskTier, StrategyProfile, PLATFORM_VERSION,
 };
 use aegis_db::{
@@ -28,7 +31,7 @@ use aegis_telemetry::{init_tracing, TelemetryBus};
 use aegis_web::{build_dashboard_payload, build_health_payload, serve_web_with_shutdown};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -89,7 +92,7 @@ impl BacktestBetaMode {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ConfigCommand {
-    /// Compare or sync non-secret strategy keys in `system_config` against v3.1.1 defaults (defaults to --dry-run)
+    /// Compare or sync non-secret strategy keys in `system_config` against v3.1.2 defaults (defaults to --dry-run)
     SyncRoadmap {
         /// Show diff of changed strategy keys without writing to MariaDB (default when neither flag is passed)
         #[arg(long)]
@@ -100,7 +103,7 @@ enum ConfigCommand {
         apply: bool,
     },
 
-    /// Apply a canonical v3.1.1 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
+    /// Apply a canonical v3.1.2 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
     ApplyProfile {
         /// Strategy profile name (e.g. `v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         profile: String,
@@ -119,7 +122,11 @@ enum ConfigCommand {
 #[command(
     name = "aegis-quant",
     version = PLATFORM_VERSION,
-    about = "Aegis Quant v3.1.1 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
+    about = concat!(
+        "Aegis Quant v",
+        env!("CARGO_PKG_VERSION"),
+        " Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
+    )
 )]
 struct Cli {
     /// Path anchor for .aegis_master_key and optional legacy SQLite migration; MariaDB DSN is configured via AEGIS_DB_URL
@@ -202,15 +209,19 @@ enum Commands {
         close_legacy: bool,
     },
 
-    /// Inspect recent `alert_queue` deliveries (read-only) or dispatch a live formatted HTML test alert (`--test`)
+    /// Inspect recent `alert_queue` deliveries (read-only), dispatch a live test alert (`--test`), or dispatch a live portfolio digest (`--digest`)
     #[command(visible_alias = "alerts")]
     Alert {
         /// Send live formatted HTML test card to Telegram/Discord
         #[arg(long)]
         test: bool,
+
+        /// Send live formatted HTML Portfolio Digest card (`PORTFOLIO_DIGEST_MANUAL`) to Telegram/Discord
+        #[arg(long)]
+        digest: bool,
     },
 
-    /// Inspect, sync, or apply non-secret v3.1.1 strategy presets in MariaDB `system_config`
+    /// Inspect, sync, or apply non-secret v3.1.2 strategy presets in MariaDB `system_config`
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
@@ -398,7 +409,7 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         enable_corr_cluster_div: Option<bool>,
 
-        /// Optional v3.1.1 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
+        /// Optional v3.1.2 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         #[arg(long)]
         profile: Option<String>,
 
@@ -470,6 +481,7 @@ enum AlertCommandOutcome {
         status_counts: BTreeMap<String, usize>,
     },
     LiveTest(Box<AlertDispatchResult>),
+    LiveDigest(Box<AlertDispatchResult>),
 }
 
 /// Validates that the WebUI bind address is loopback unless remote bind is permitted.
@@ -747,10 +759,30 @@ fn execute_db_command_with_io<R: BufRead>(
     })
 }
 
-fn execute_alert_command(db: &DatabaseManager, test: bool) -> Result<AlertCommandOutcome> {
+fn validate_alert_flags(test: bool, digest: bool) -> Result<()> {
+    if test && digest {
+        return Err(AegisError::Validation(
+            "Cannot combine --test and --digest; choose one alert dispatch mode".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn execute_alert_command(
+    db: &DatabaseManager,
+    test: bool,
+    digest: bool,
+) -> Result<AlertCommandOutcome> {
+    validate_alert_flags(test, digest)?;
     if test {
         db.init_schema()?;
         return Ok(AlertCommandOutcome::LiveTest(Box::new(send_test_alert(db))));
+    }
+    if digest {
+        db.init_schema()?;
+        return Ok(AlertCommandOutcome::LiveDigest(Box::new(
+            send_portfolio_digest(db, None),
+        )));
     }
     let recent = db.list_recent_alerts(10)?;
     let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -799,10 +831,12 @@ fn is_sync_roadmap_protected_key(key: &str) -> bool {
             | "paper_market_data_source"
             | "web_api_token"
             | "alert_provider"
+            | "discord_avatar_url"
             | "drawdown_high_watermark_usdc"
             | "initial_paper_equity_usdc"
     ) || k.starts_with("telegram_")
         || k.starts_with("discord_")
+        || k.starts_with("alert_")
         || k.starts_with("hyperliquid_")
         || k.starts_with("vault_")
         || k.starts_with("risk_capital_cap_")
@@ -1926,24 +1960,88 @@ fn print_db_outcome(outcome: &DbCommandOutcome, json_mode: bool) -> anyhow::Resu
     Ok(())
 }
 
+fn sanitize_alert_dispatch_result(res: &AlertDispatchResult) -> AlertDispatchResult {
+    let mut sanitized = res.clone();
+    if !sanitized.chat_id.is_empty()
+        && !sanitized.chat_id.contains("***")
+        && !sanitized.chat_id.contains("...")
+    {
+        sanitized.chat_id = aegis_core::mask_identifier(&sanitized.chat_id);
+    }
+    sanitized.error_detail = sanitized
+        .error_detail
+        .as_deref()
+        .map(sanitize_telemetry_message);
+    for ch in &mut sanitized.channels {
+        if let Some(obj) = ch.as_object_mut() {
+            if let Some(err) = obj.get("error").and_then(|v| v.as_str()) {
+                obj.insert("error".to_string(), json!(sanitize_telemetry_message(err)));
+            }
+            if let Some(cid) = obj.get("chat_id").and_then(|v| v.as_str()) {
+                if !cid.is_empty() && !cid.contains("***") && !cid.contains("...") {
+                    obj.insert(
+                        "chat_id".to_string(),
+                        json!(aegis_core::mask_identifier(cid)),
+                    );
+                }
+            }
+        }
+    }
+    sanitized
+}
+
+fn print_live_alert_dispatch(
+    res: &AlertDispatchResult,
+    header_label: &str,
+    include_chat_id: bool,
+    json_mode: bool,
+) -> anyhow::Result<()> {
+    let sanitized = sanitize_alert_dispatch_result(res);
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&sanitized)?);
+        return Ok(());
+    }
+    if include_chat_id {
+        println!(
+            "AEGIS QUANT v{} // {}: status={} provider={} telegram_sent={} discord_sent={} chat_id={}",
+            PLATFORM_VERSION,
+            header_label,
+            sanitized.status,
+            sanitized.provider,
+            sanitized.telegram_sent,
+            sanitized.discord_sent,
+            sanitized.chat_id
+        );
+    } else {
+        println!(
+            "AEGIS QUANT v{} // {}: status={} provider={} telegram_sent={} discord_sent={}",
+            PLATFORM_VERSION,
+            header_label,
+            sanitized.status,
+            sanitized.provider,
+            sanitized.telegram_sent,
+            sanitized.discord_sent
+        );
+    }
+    if let Some(queue_id) = sanitized.alert_queue_id {
+        println!("Queue ID: {queue_id}");
+    }
+    if let Some(ref reason) = sanitized.reason {
+        println!("Reason: {reason}");
+    }
+    if let Some(ref err) = sanitized.error_detail {
+        println!("Detail: {err}");
+    }
+    Ok(())
+}
+
 fn print_alert_outcome(outcome: &AlertCommandOutcome, json_mode: bool) -> anyhow::Result<()> {
     match outcome {
         AlertCommandOutcome::LiveTest(res) => {
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(res)?);
-            } else {
-                println!(
-                    "AEGIS QUANT v{} // HTML ALERT DISPATCH: status={} provider={} telegram_sent={} chat_id={}",
-                    PLATFORM_VERSION,
-                    res.status,
-                    res.provider,
-                    res.telegram_sent,
-                    res.chat_id
-                );
-                if let Some(ref err) = res.error_detail {
-                    println!("Detail: {err}");
-                }
-            }
+            print_live_alert_dispatch(res, "HTML ALERT DISPATCH", true, json_mode)?;
+        }
+        AlertCommandOutcome::LiveDigest(res) => {
+            print_live_alert_dispatch(res, "PORTFOLIO DIGEST DISPATCH", false, json_mode)?;
         }
         AlertCommandOutcome::ReadOnlySummary {
             recent,
@@ -1957,7 +2055,7 @@ fn print_alert_outcome(outcome: &AlertCommandOutcome, json_mode: bool) -> anyhow
                     "recent_count": recent.len(),
                     "status_counts": status_counts,
                     "recent_alerts": recent,
-                    "hint": "Pass --test to dispatch a live formatted HTML test alert",
+                    "hint": "Pass --test for a live test alert or --digest for a live portfolio digest",
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
@@ -1978,11 +2076,191 @@ fn print_alert_outcome(outcome: &AlertCommandOutcome, json_mode: bool) -> anyhow
                         item.attempts
                     );
                 }
-                println!("No live alert sent. Pass `--test` to dispatch a live card: `aegis-quant alert --test`");
+                println!("No live alert sent. Pass `--test` or `--digest` to dispatch a live card: `aegis-quant alert --test` | `aegis-quant alert --digest`");
             }
         }
     }
     Ok(())
+}
+
+const MAX_IN_MEMORY_DIGEST_SLOTS: usize = 64;
+
+fn compute_local_digest_slot(ts_ms: i64, tz_offset_secs: i32) -> (String, u32) {
+    let safe_ms = ts_ms.max(0);
+    let clamped_offset = i64::from(tz_offset_secs.clamp(-43_200, 50_400));
+    let local_secs = safe_ms.div_euclid(1000) + clamped_offset;
+    let days_since_epoch = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400);
+    let local_hour = (secs_of_day / 3600) as u32;
+
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    (
+        format!("{year:04}-{month:02}-{day:02}T{local_hour:02}"),
+        local_hour,
+    )
+}
+
+fn resolve_due_digest_slot(cfg: &ConfigMap, ts_ms: i64) -> Option<String> {
+    if !cfg.get_bool("alert_digest_enabled", true) {
+        return None;
+    }
+    let tz_raw = cfg.get_str("alert_timezone_offset", "+10:00");
+    let tz_offset_secs = match parse_alert_timezone_offset(&tz_raw) {
+        Ok(secs) => secs,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                raw = %tz_raw,
+                "Invalid alert_timezone_offset; falling back to +10:00 (36000s)"
+            );
+            36_000
+        }
+    };
+    let hours_raw = cfg.get_str("alert_digest_hours_local", "08,20");
+    let digest_hours = match parse_alert_digest_hours(&hours_raw) {
+        Ok(hours) => hours,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                raw = %hours_raw,
+                "Invalid alert_digest_hours_local; falling back to [8, 20]"
+            );
+            vec![8, 20]
+        }
+    };
+    let (slot_key, local_hour) = compute_local_digest_slot(ts_ms, tz_offset_secs);
+    digest_hours.contains(&local_hour).then_some(slot_key)
+}
+
+fn record_sent_digest_slot(sent_slots: &mut HashSet<String>, slot_key: String) {
+    if sent_slots.len() >= MAX_IN_MEMORY_DIGEST_SLOTS && !sent_slots.contains(&slot_key) {
+        sent_slots.clear();
+    }
+    sent_slots.insert(slot_key);
+}
+
+fn run_portfolio_digest_tick(
+    db: &DatabaseManager,
+    telemetry: &TelemetryBus,
+    sent_slots: &mut HashSet<String>,
+) {
+    let cfg = db.load_config_or_default();
+    let Some(slot_key) = resolve_due_digest_slot(&cfg, now_ms()) else {
+        return;
+    };
+    if sent_slots.contains(&slot_key) {
+        return;
+    }
+    if has_recent_digest_slot(db, &slot_key) {
+        record_sent_digest_slot(sent_slots, slot_key);
+        return;
+    }
+
+    let res = send_portfolio_digest(db, Some(&slot_key));
+    record_sent_digest_slot(sent_slots, slot_key.clone());
+
+    let detail = res
+        .error_detail
+        .as_deref()
+        .or(res.reason.as_deref())
+        .map(sanitize_telemetry_message);
+    let payload = json!({
+        "slot_key": slot_key,
+        "status": res.status,
+        "provider": res.provider,
+        "telegram_sent": res.telegram_sent,
+        "discord_sent": res.discord_sent,
+        "alert_queue_id": res.alert_queue_id,
+        "detail": detail,
+    });
+
+    match res.status.as_str() {
+        "DELIVERED" => {
+            tracing::info!(
+                slot_key = %slot_key,
+                provider = %res.provider,
+                telegram_sent = res.telegram_sent,
+                discord_sent = res.discord_sent,
+                "Scheduled portfolio digest dispatched"
+            );
+            telemetry.publish_event(
+                "INFO",
+                "aegis-cli.digest",
+                &format!("Dispatched scheduled portfolio digest for slot {slot_key}"),
+                Some(payload),
+            );
+        }
+        "PARTIAL" | "ERROR" => {
+            tracing::warn!(
+                slot_key = %slot_key,
+                status = %res.status,
+                provider = %res.provider,
+                detail = ?detail,
+                "Scheduled portfolio digest dispatch reported non-OK status"
+            );
+            telemetry.publish_event(
+                "WARN",
+                "aegis-cli.digest",
+                &format!(
+                    "Scheduled portfolio digest slot {slot_key} status={}",
+                    res.status
+                ),
+                Some(payload),
+            );
+        }
+        _ => {
+            tracing::debug!(
+                slot_key = %slot_key,
+                status = %res.status,
+                reason = ?res.reason,
+                "Scheduled portfolio digest skipped or suppressed"
+            );
+        }
+    }
+}
+
+fn spawn_portfolio_digest_task(
+    db: DatabaseManager,
+    telemetry: TelemetryBus,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sent_slots: HashSet<String> = HashSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|v| *v) => break,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let db_pass = db.clone();
+            let tel_pass = telemetry.clone();
+            let mut slots_pass = std::mem::take(&mut sent_slots);
+            match tokio::task::spawn_blocking(move || {
+                run_portfolio_digest_tick(&db_pass, &tel_pass, &mut slots_pass);
+                slots_pass
+            })
+            .await
+            {
+                Ok(updated_slots) => sent_slots = updated_slots,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Scheduled portfolio digest task panicked/cancelled");
+                }
+            }
+        }
+    })
 }
 
 fn spawn_retention_maintenance_task(
@@ -2194,6 +2472,9 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
     let (maint_shutdown_tx, maint_shutdown_rx) = tokio::sync::watch::channel(false);
     let maint_task =
         spawn_retention_maintenance_task(db.clone(), telemetry.clone(), maint_shutdown_rx);
+    let (digest_shutdown_tx, digest_shutdown_rx) = tokio::sync::watch::channel(false);
+    let digest_task =
+        spawn_portfolio_digest_task(db.clone(), telemetry.clone(), digest_shutdown_rx);
 
     telemetry.publish_event(
         "INFO",
@@ -2210,6 +2491,7 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         let _ = runtime_shutdown_tx.send(true);
         let _ = web_shutdown_tx.send(true);
         let _ = maint_shutdown_tx.send(true);
+        let _ = digest_shutdown_tx.send(true);
     } else {
         let web_db = db.clone();
         let host_clone = bind_host.clone();
@@ -2232,6 +2514,7 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         let _ = runtime_shutdown_tx.send(true);
         let _ = web_shutdown_tx.send(true);
         let _ = maint_shutdown_tx.send(true);
+        let _ = digest_shutdown_tx.send(true);
 
         if !web_already_exited {
             match tokio::time::timeout(Duration::from_secs(5), web_task).await {
@@ -2251,6 +2534,13 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         .is_err()
     {
         tracing::warn!("Timed out waiting for retention maintenance task teardown");
+    }
+
+    if tokio::time::timeout(Duration::from_secs(5), digest_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Timed out waiting for portfolio digest task teardown");
     }
 
     // Wait for background 1s/3s runtime thread to finish its current tick and drop its receiver
@@ -2859,10 +3149,10 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
 
-        Commands::Alert { test } => {
+        Commands::Alert { test, digest } => {
             let db_clone = db.clone();
             let outcome =
-                tokio::task::spawn_blocking(move || execute_alert_command(&db_clone, test))
+                tokio::task::spawn_blocking(move || execute_alert_command(&db_clone, test, digest))
                     .await??;
             print_alert_outcome(&outcome, cli.json)
         }
@@ -2988,7 +3278,26 @@ mod tests {
         let cli_alert = Cli::try_parse_from(["aegis-quant", "alert", "--test"]).unwrap();
         assert!(matches!(
             cli_alert.command,
-            Some(Commands::Alert { test: true })
+            Some(Commands::Alert {
+                test: true,
+                digest: false
+            })
+        ));
+
+        let cli_alert_digest = Cli::try_parse_from(["aegis-quant", "alert", "--digest"]).unwrap();
+        assert!(matches!(
+            cli_alert_digest.command,
+            Some(Commands::Alert {
+                test: false,
+                digest: true
+            })
+        ));
+        assert!(validate_alert_flags(false, false).is_ok());
+        assert!(validate_alert_flags(true, false).is_ok());
+        assert!(validate_alert_flags(false, true).is_ok());
+        assert!(matches!(
+            validate_alert_flags(true, true),
+            Err(AegisError::Validation(_))
         ));
 
         let cli_bt_default =
@@ -3912,7 +4221,7 @@ mod tests {
     #[test]
     fn test_r14_l19_alert_without_test_is_read_only() {
         let db = DatabaseManager::new_isolated_test(None).unwrap();
-        let outcome_empty = execute_alert_command(&db, false).unwrap();
+        let outcome_empty = execute_alert_command(&db, false, false).unwrap();
         assert!(matches!(
             outcome_empty,
             AlertCommandOutcome::ReadOnlySummary { ref recent, .. } if recent.is_empty()
@@ -3929,7 +4238,7 @@ mod tests {
         )
         .unwrap();
 
-        let outcome_existing = execute_alert_command(&db, false).unwrap();
+        let outcome_existing = execute_alert_command(&db, false, false).unwrap();
         match outcome_existing {
             AlertCommandOutcome::ReadOnlySummary {
                 recent,
@@ -3938,7 +4247,9 @@ mod tests {
                 assert_eq!(recent.len(), 1);
                 assert_eq!(status_counts.get("DELIVERED").copied(), Some(1));
             }
-            AlertCommandOutcome::LiveTest(_) => panic!("alert without --test must be read-only"),
+            AlertCommandOutcome::LiveTest(_) | AlertCommandOutcome::LiveDigest(_) => {
+                panic!("alert without --test or --digest must be read-only")
+            }
         }
         assert_eq!(db.list_recent_alerts(10).unwrap().len(), 1);
     }
@@ -5020,5 +5331,126 @@ mod tests {
             .insert("S5".to_string(), Default::default());
         let with_s5_breakdown = format_backtest_sleeves_summary(&rep);
         assert!(with_s5_breakdown.ends_with("| S5 TradFi $+0.00"));
+    }
+
+    #[test]
+    fn test_v312_sync_roadmap_protects_alert_and_discord_avatar_keys() {
+        for key in [
+            "alert_provider",
+            "alert_instance_label",
+            "alert_timezone_offset",
+            "alert_silent_info",
+            "alert_on_working_order",
+            "alert_on_open_fill",
+            "alert_on_partial_tp",
+            "alert_on_position_close",
+            "alert_on_risk_events",
+            "alert_digest_enabled",
+            "alert_digest_hours_local",
+            " ALERT_DIGEST_ENABLED ",
+            "telegram_thread_id",
+            "telegram_thread_trades",
+            "telegram_thread_risk",
+            "telegram_thread_digest",
+            "discord_avatar_url",
+            " DISCORD_AVATAR_URL ",
+        ] {
+            assert!(
+                is_sync_roadmap_protected_key(key),
+                "Expected '{key}' to be protected from sync-roadmap/apply-profile"
+            );
+        }
+        assert!(!is_sync_roadmap_protected_key("s1_carry_mom_budget"));
+        assert!(!is_sync_roadmap_protected_key("enable_hip3_xyz_tradfi"));
+    }
+
+    #[test]
+    fn test_v312_digest_slot_computation_and_matching_helpers() {
+        // 1. Verify compute_local_digest_slot matches aegis_alerts::format_ms_local across offsets & rollovers
+        let samples_ms: &[i64] = &[
+            1_709_164_799_000, // 2024-02-28T23:59:59Z -> +10:00 is 2024-02-29T09 (leap day)
+            1_798_729_200_000, // 2026-12-31T15:00:00Z -> +10:00 is 2027-01-01T01 (year rollover)
+            1_797_890_400_000, // 2026-12-21T22:00:00Z -> +10:00 is 2026-12-22T08
+        ];
+        for &ts_ms in samples_ms {
+            for tz in [-18_000, 0, 19_800, 36_000] {
+                let (slot, hour) = compute_local_digest_slot(ts_ms, tz);
+                let formatted = aegis_alerts::format_ms_local(ts_ms, tz);
+                let expected_slot = format!("{}T{}", &formatted[..10], &formatted[11..13]);
+                let expected_hour: u32 = formatted[11..13].parse().unwrap();
+                assert_eq!(slot, expected_slot);
+                assert_eq!(hour, expected_hour);
+            }
+        }
+
+        // 2. Default config (+10:00, hours 08,20) matches 2026-12-21T22:00:00Z (08:00 +10:00)
+        let mut cfg = ConfigMap::from_defaults();
+        let ts_22z = 1_797_890_400_000_i64; // 2026-12-22T08 in +10:00
+        assert_eq!(
+            resolve_due_digest_slot(&cfg, ts_22z).as_deref(),
+            Some("2026-12-22T08")
+        );
+        assert_eq!(
+            resolve_due_digest_slot(&cfg, ts_22z + 3_600_000), // 09:00 +10:00
+            None
+        );
+
+        // 3. Disabled digest returns None even inside matching hour
+        cfg.insert("alert_digest_enabled", "false");
+        assert_eq!(resolve_due_digest_slot(&cfg, ts_22z), None);
+
+        // 4. Custom timezone & hours match accurately
+        cfg.insert("alert_digest_enabled", "true");
+        cfg.insert("alert_timezone_offset", "-05:00");
+        cfg.insert("alert_digest_hours_local", "17");
+        assert_eq!(
+            resolve_due_digest_slot(&cfg, ts_22z).as_deref(),
+            Some("2026-12-21T17")
+        );
+
+        // 5. In-memory slot deduplication & bounded retention
+        let mut seen = HashSet::new();
+        for i in 0..MAX_IN_MEMORY_DIGEST_SLOTS {
+            record_sent_digest_slot(&mut seen, format!("2026-12-{i:02}T08"));
+        }
+        assert_eq!(seen.len(), MAX_IN_MEMORY_DIGEST_SLOTS);
+        record_sent_digest_slot(&mut seen, "2026-12-22T08".to_string());
+        assert!(seen.contains("2026-12-22T08"));
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn test_v312_sanitize_alert_dispatch_result_masks_secrets() {
+        let raw = AlertDispatchResult {
+            status: "ERROR".to_string(),
+            reason: Some("FAILED".to_string()),
+            provider: "telegram".to_string(),
+            telegram_sent: false,
+            discord_sent: false,
+            webhook_payload_verified: false,
+            queued_for_retry: false,
+            alert_queue_id: None,
+            chat_id: "-100999888777".to_string(),
+            error_detail: Some(
+                "Bad token gAAAAABsecret123 and key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string(),
+            ),
+            title: "PORTFOLIO_DIGEST_MANUAL".to_string(),
+            severity: "INFO".to_string(),
+            timestamp: "2026-12-22T00:00:00Z".to_string(),
+            html_message: "<b>Digest</b>".to_string(),
+            channels: vec![json!({
+                "channel": "TELEGRAM",
+                "chat_id": "-100999888777",
+                "error": "gAAAAABleak456",
+            })],
+        };
+        let safe = sanitize_alert_dispatch_result(&raw);
+        let serialized = serde_json::to_string(&safe).unwrap();
+        assert!(!serialized.contains("-100999888777"));
+        assert!(!serialized.contains("gAAAAAB"));
+        assert!(!serialized.contains("0123456789abcdef0123456789abcdef"));
+        assert!(serialized.contains("[REDACTED_FERNET_TOKEN]"));
+        assert!(serialized.contains("[REDACTED_HEX_KEY]"));
     }
 }

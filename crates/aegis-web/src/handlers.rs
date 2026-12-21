@@ -1,7 +1,9 @@
 //! REST and static asset route handlers for Aegis Quant (`aegis-web::handlers`).
 
 use crate::assets::{
-    resolve_js_module_asset, serve_static_asset, ASSET_APP_JS, ASSET_INDEX_HTML, ASSET_STYLES_CSS,
+    resolve_brand_asset, resolve_js_module_asset, serve_static_asset, ASSET_APPLE_TOUCH_ICON,
+    ASSET_APP_JS, ASSET_FAVICON_32, ASSET_FAVICON_ICO, ASSET_INDEX_HTML, ASSET_SITE_WEBMANIFEST,
+    ASSET_STYLES_CSS,
 };
 use crate::auth::{
     auth_error_response, constant_time_eq, extract_cookie_token, too_many_requests_response,
@@ -17,7 +19,7 @@ use crate::payloads::{
     RunModeUpdateRequest, VaultInspectRequest,
 };
 use crate::server::{AppState, ClientIpKey, SESSION_TTL_SECS};
-use aegis_alerts::send_test_alert_async;
+use aegis_alerts::{send_portfolio_digest_async, send_test_alert_async, AlertDispatchResult};
 use aegis_core::{now_ms, sanitize_telemetry_message, AegisError, ExecutionMode};
 use axum::{
     extract::{Extension, Path, State},
@@ -49,6 +51,38 @@ pub async fn serve_js_module(
     headers: HeaderMap,
 ) -> Response {
     match resolve_js_module_asset(&filename) {
+        Some(asset) => serve_static_asset(&state, &headers, asset).await,
+        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}
+
+/// `GET /favicon.ico` — Serves the embedded AQ shield multi-size `favicon.ico`.
+pub async fn serve_favicon_ico(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_static_asset(&state, &headers, &ASSET_FAVICON_ICO).await
+}
+
+/// `GET /favicon-32x32.png` — Serves the embedded 32x32 AQ shield PNG icon.
+pub async fn serve_favicon_32(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_static_asset(&state, &headers, &ASSET_FAVICON_32).await
+}
+
+/// `GET /apple-touch-icon.png` — Serves the embedded 180x180 AQ shield Apple touch icon.
+pub async fn serve_apple_touch_icon(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_static_asset(&state, &headers, &ASSET_APPLE_TOUCH_ICON).await
+}
+
+/// `GET /site.webmanifest` — Serves the embedded PWA `site.webmanifest`.
+pub async fn serve_site_webmanifest(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_static_asset(&state, &headers, &ASSET_SITE_WEBMANIFEST).await
+}
+
+/// `GET /assets/:filename` — Serves allowlisted AQ brand icon assets (`404` on unknown filenames).
+pub async fn serve_brand_asset(
+    State(state): State<AppState>,
+    Path(filename): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    match resolve_brand_asset(&filename) {
         Some(asset) => serve_static_asset(&state, &headers, asset).await,
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
@@ -491,36 +525,46 @@ pub async fn post_config_handler(
     }
 }
 
+fn alert_dispatch_to_response(outcome: AlertDispatchResult, default_detail: &str) -> Response {
+    let http_status = outcome
+        .channels
+        .first()
+        .and_then(|c| c.get("http_status"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(200);
+    let raw_detail = outcome
+        .error_detail
+        .clone()
+        .or(outcome.reason.clone())
+        .unwrap_or_else(|| default_detail.to_string());
+    let body = json!({
+        "status": outcome.status,
+        "delivered": outcome.is_delivered() || outcome.telegram_sent || outcome.discord_sent,
+        "provider": outcome.provider,
+        "telegram_sent": outcome.telegram_sent,
+        "discord_sent": outcome.discord_sent,
+        "http_status": http_status,
+        "chat_id": outcome.chat_id,
+        "alert_queue_id": outcome.alert_queue_id,
+        "detail": sanitize_telemetry_message(&raw_detail),
+        "html_message": outcome.html_message,
+        "channels": outcome.channels,
+    });
+    (StatusCode::OK, Json(body)).into_response()
+}
+
 /// `POST /api/v1/alerts/test` — Triggers a live formatted HTML Telegram test alert via `aegis-alerts`.
 pub async fn post_alerts_test_handler(State(state): State<AppState>) -> Response {
     match send_test_alert_async(&state.db).await {
-        Ok(outcome) => {
-            let http_status = outcome
-                .channels
-                .first()
-                .and_then(|c| c.get("http_status"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(200);
-            let raw_detail = outcome
-                .error_detail
-                .clone()
-                .or(outcome.reason.clone())
-                .unwrap_or_else(|| "HTML alert dispatched".to_string());
-            let body = json!({
-                "status": outcome.status,
-                "delivered": outcome.is_delivered() || outcome.telegram_sent || outcome.discord_sent,
-                "provider": outcome.provider,
-                "telegram_sent": outcome.telegram_sent,
-                "discord_sent": outcome.discord_sent,
-                "http_status": http_status,
-                "chat_id": outcome.chat_id,
-                "alert_queue_id": outcome.alert_queue_id,
-                "detail": sanitize_telemetry_message(&raw_detail),
-                "html_message": outcome.html_message,
-                "channels": outcome.channels,
-            });
-            (StatusCode::OK, Json(body)).into_response()
-        }
+        Ok(outcome) => alert_dispatch_to_response(outcome, "HTML alert dispatched"),
+        Err(e) => map_aegis_error_response(e),
+    }
+}
+
+/// `POST /api/v1/alerts/digest` — Triggers a live formatted HTML Portfolio Digest (`PORTFOLIO_DIGEST_MANUAL`) via `aegis-alerts`.
+pub async fn post_alerts_digest_handler(State(state): State<AppState>) -> Response {
+    match send_portfolio_digest_async(&state.db, None).await {
+        Ok(outcome) => alert_dispatch_to_response(outcome, "Portfolio digest dispatched"),
         Err(e) => map_aegis_error_response(e),
     }
 }
@@ -794,5 +838,76 @@ mod tests {
         );
         assert!(fee_tier_sync_writes("silver", true, true).is_empty());
         assert!(fee_tier_sync_writes("custom", false, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_alert_dispatch_to_response_sanitizes_and_matches_schema() {
+        let outcome = AlertDispatchResult {
+            status: "ERROR".to_string(),
+            reason: Some("DELIVERY_FAILED".to_string()),
+            provider: "both".to_string(),
+            telegram_sent: false,
+            discord_sent: true,
+            webhook_payload_verified: true,
+            queued_for_retry: true,
+            alert_queue_id: Some(42),
+            chat_id: "-100***777".to_string(),
+            error_detail: Some(
+                "HTTP error with gAAAAABsecretciphertext123 and 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string(),
+            ),
+            title: "PORTFOLIO_DIGEST_MANUAL".to_string(),
+            severity: "INFO".to_string(),
+            timestamp: "2026-12-22T01:00:00Z".to_string(),
+            html_message: "<b>Digest</b>".to_string(),
+            channels: vec![json!({
+                "channel": "TELEGRAM",
+                "http_status": 502,
+                "chat_id": "-100***777",
+                "ok": false,
+            })],
+        };
+
+        let resp = alert_dispatch_to_response(outcome, "Portfolio digest dispatched");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ERROR");
+        assert_eq!(body["delivered"], true);
+        assert_eq!(body["provider"], "both");
+        assert_eq!(body["telegram_sent"], false);
+        assert_eq!(body["discord_sent"], true);
+        assert_eq!(body["http_status"], 502);
+        assert_eq!(body["chat_id"], "-100***777");
+        assert_eq!(body["alert_queue_id"], 42);
+        assert_eq!(body["html_message"], "<b>Digest</b>");
+        assert!(body["channels"].is_array());
+        let detail = body["detail"].as_str().unwrap();
+        assert!(!detail.contains("gAAAAAB"));
+        assert!(!detail.contains("0123456789abcdef0123456789abcdef"));
+        assert!(detail.contains("[REDACTED_FERNET_TOKEN]"));
+        assert!(detail.contains("[REDACTED_HEX_KEY]"));
+    }
+
+    #[test]
+    fn test_brand_asset_entries_and_allowlist() {
+        assert_eq!(ASSET_FAVICON_ICO.content_type, "image/x-icon");
+        assert_eq!(ASSET_FAVICON_32.content_type, "image/png");
+        assert_eq!(ASSET_APPLE_TOUCH_ICON.content_type, "image/png");
+        assert_eq!(
+            ASSET_SITE_WEBMANIFEST.content_type,
+            "application/manifest+json; charset=utf-8"
+        );
+        assert_eq!(
+            resolve_brand_asset("aegis-icon-192.png").map(|a| a.content_type),
+            Some("image/png")
+        );
+        assert_eq!(
+            resolve_brand_asset("aegis-icon-512.png").map(|a| a.content_type),
+            Some("image/png")
+        );
+        assert!(resolve_brand_asset("unknown.png").is_none());
     }
 }
