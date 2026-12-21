@@ -1,8 +1,8 @@
-# Aegis Quant (`v3.1.0`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
+# Aegis Quant (`v3.1.1`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
 
-**Aegis Quant v3.1.0** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1** (native crypto perps and opt-in HIP-3 `xyz` TradFi perps).
+**Aegis Quant v3.1.1** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1** (native crypto perps and opt-in HIP-3 `xyz` TradFi perps).
 
-See [CHANGELOG.md](CHANGELOG.md) for `v3.1.0` release notes and [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) for the live read-only Mainnet `PAPER` trial runbook.
+See [CHANGELOG.md](CHANGELOG.md) for `v3.1.1` release notes and [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) for the live read-only Mainnet `PAPER` trial runbook.
 
 ---
 
@@ -59,7 +59,7 @@ Capital allocates dynamically across five modular sleeves, scaled by active `ris
 
 ## 2. Persistence: MariaDB 13.0 Rolling, 7 First-Class SQL Views & Derived `S4`/`S5` Queries
 
-Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` to `v3.1.0`):
+Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` to `v3.1.1`):
 
 - **11 InnoDB Tables** (`DECIMAL` money/price/qty precision, `CHECK` constraints, and foreign keys):
   1. `system_config` — Runtime config & Fernet (`AES-128-CBC + HMAC-SHA256`) encrypted secrets
@@ -91,7 +91,7 @@ Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table 
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/aegis-core` | Domain models, `RiskTier`/`ExecutionMode`/`PaperMarketDataSource`/`StrategyProfile`/`AlertProvider`, Hyperliquid & HIP-3 symbol normalization (`kPEPE`, `xyz:NVDA`, `hip3_dex_prefix`, `is_hip3_tradfi_coin`), `SleeveS5AssetView`, UTC helpers, indicators, secret redaction, `v3.1.0` config validation bounds, and `IMMUTABLE_SECURITY_CONFIG_KEYS` |
+| `crates/aegis-core` | Domain models, `RiskTier`/`ExecutionMode`/`PaperMarketDataSource`/`StrategyProfile`/`AlertProvider`, Hyperliquid & HIP-3 symbol normalization (`kPEPE`, `xyz:NVDA`, `hip3_dex_prefix`, `is_hip3_tradfi_coin`), `SleeveS5AssetView`, UTC helpers, indicators, secret redaction, `v3.1.1` config validation bounds, and `IMMUTABLE_SECURITY_CONFIG_KEYS` |
 | `crates/aegis-db` | MariaDB connection pool (`AEGIS_DB_URL` required), schema/view migrations, Fernet vault (`0600` keyfile / `LoadCredential`), transactional position FSM, non-zero `funding_rate` preservation, 7 SQL View queries + derived `get_sleeve_s4_view()` and `get_sleeve_s5_view()`, cached multi-horizon PnL, and batched retention pruning |
 | `crates/aegis-signals` | S1 orthogonal carry & multi-horizon momentum (`carry_momentum.rs`: `fast`/`medium`/`blend`), S2 continuous trend-breakout (`trend_breakout.rs`), S3 event-reversion (`event_reversion.rs`), S4 carry pairs with correlation gate (`carry_sleeve.rs`), S5 HIP-3 `xyz` TradFi sleeve (`tradfi_sleeve.rs`), causal 30d pairwise correlation & anti-clustering (`correlation.rs`), predictive funding forecast (`funding_forecast.rs`), `RotationalChop` RV pairs (`chop_carry_rv.rs`), per-asset-class ATR floors (`liquidity.rs`), crypto-isolated breadth & TradFi negative BTC beta (`features.rs`, `breadth.rs`), and five-sleeve allocator (`allocator.rs`, `engine.rs`) |
 | `crates/aegis-risk` | Portfolio ledger evaluation, risk-tier & per-asset leverage caps, risk-parity sizing, ruin halt, two-tier S4 carry pair-spread stop (`for_carry_pair()`), 30d Ledoit-Wolf empirical covariance sigma cap, graduated drawdown state machine (`DrawdownTier`), profit-gated trailing SL/TP + stagnation stop, and 1R partial take-profit |
@@ -143,7 +143,7 @@ Subcommands:
 ./bin/aegis-quant config sync-roadmap --dry-run
 ./bin/aegis-quant config sync-roadmap --apply
 
-# Preview or apply a canonical v3.1.0 strategy preset profile (defaults to --dry-run)
+# Preview or apply a canonical v3.1.1 strategy preset profile (defaults to --dry-run)
 # Profiles: v3-meds1-diversified | v3-meds1-multi-sleeve | v3-meds1-with-xyz | v2-legacy
 ./bin/aegis-quant config apply-profile v3-meds1-diversified --dry-run
 ./bin/aegis-quant config apply-profile v3-meds1-diversified --apply

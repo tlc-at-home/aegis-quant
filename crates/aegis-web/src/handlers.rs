@@ -1,4 +1,4 @@
-//! REST and static asset route handlers for Aegis Quant v2.0 (`aegis-web::handlers`).
+//! REST and static asset route handlers for Aegis Quant (`aegis-web::handlers`).
 
 use crate::assets::{
     resolve_js_module_asset, serve_static_asset, ASSET_APP_JS, ASSET_INDEX_HTML, ASSET_STYLES_CSS,

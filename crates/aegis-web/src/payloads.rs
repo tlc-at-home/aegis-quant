@@ -2,14 +2,14 @@
 
 use aegis_core::{
     build_vault_info_payload_from_config, compute_drawdown_breaker_status,
-    compute_equity_basis_summary, is_sensitive_config_key, mask_identifier, now_iso8601_utc,
-    now_ms, partition_cap_epoch_holdings, round_dp, sanitize_telemetry_message,
+    compute_equity_basis_summary, is_hip3_tradfi_coin, is_sensitive_config_key, mask_identifier,
+    now_iso8601_utc, now_ms, partition_cap_epoch_holdings, round_dp, sanitize_telemetry_message,
     synthesize_fallback_snapshot, validate_core_config_key_value, AegisError, ClosedPositionView,
     ConfigMap, CooldownAssetView, DrawdownBreakerStatus as CoreDrawdownBreakerStatus,
     EquityBasisSummary, ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderedAssetView,
     PnlSummary, PortfolioSnapshot, PriorityMonitorHealth, PriorityWatchView, Result, RiskTier,
-    SleeveS1AssetView, SleeveS2AssetView, SleeveS3AssetView, SleeveS4AssetView, SystemConfigRow,
-    TelemetryLogRecord, TradingRunMode, VaultInfoPayload, VaultPositionInfo,
+    SleeveS1AssetView, SleeveS2AssetView, SleeveS3AssetView, SleeveS4AssetView, SleeveS5AssetView,
+    SystemConfigRow, TelemetryLogRecord, TradingRunMode, VaultInfoPayload, VaultPositionInfo,
     IMMUTABLE_SECURITY_CONFIG_KEYS, PLATFORM_VERSION,
 };
 use aegis_db::DatabaseManager;
@@ -41,7 +41,7 @@ pub const CRITICAL_DASHBOARD_SECTIONS: &[&str] = &[
     "v_assets_ordered",
 ];
 
-/// Additional v2.2 internal telemetry keys marked read-only in the Web UI (matching
+/// Additional internal telemetry keys marked read-only in the Web UI (matching
 /// `live_exchange_margin_used_usdc`) while remaining validatable by `validate_config_key_value`.
 pub const UI_READONLY_TELEMETRY_CONFIG_KEYS: &[&str] = &[
     "live_exchange_maintenance_margin_usdc",
@@ -64,8 +64,24 @@ fn default_beta_neutralization_mode() -> String {
     "subspace_projection".to_string()
 }
 
+fn default_tradfi_dex_name() -> String {
+    "xyz".to_string()
+}
+
+fn default_tradfi_max_positions() -> usize {
+    4
+}
+
+fn default_tradfi_signal_mode() -> String {
+    "trend_carry".to_string()
+}
+
+fn default_tradfi_min_oi_usdc() -> f64 {
+    15_000_000.0
+}
+
 /// 24-hour peak-to-trough portfolio drawdown, minimum-equity ruin circuit-breaker,
-/// and v2.2 graduated drawdown tier telemetry (`aegis-web::payloads`).
+/// and graduated drawdown tier telemetry (`aegis-web::payloads`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DrawdownBreakerStatus {
     #[serde(default)]
@@ -132,7 +148,7 @@ impl From<CoreDrawdownBreakerStatus> for DrawdownBreakerStatus {
     }
 }
 
-/// Enriches a 24h [`aegis_core::DrawdownBreakerStatus`] with v2.2 graduated drawdown tier
+/// Enriches a 24h [`aegis_core::DrawdownBreakerStatus`] with graduated drawdown tier
 /// telemetry (`drawdown_tier`, `gross_multiplier`, `high_watermark_usdc`) via
 /// [`aegis_risk::evaluate_graduated_drawdown`].
 pub fn build_graduated_drawdown_breaker_status(
@@ -279,6 +295,324 @@ pub struct DegradedDashboardEvent {
     pub degraded_errors: Vec<String>,
 }
 
+/// Web-enriched Sleeve 5 HIP-3 TradFi row (`v_assets_sleeve_s5`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleeveS5Row {
+    #[serde(flatten)]
+    pub view: SleeveS5AssetView,
+    #[serde(default)]
+    pub is_core_eligible: bool,
+    #[serde(default)]
+    pub is_event_eligible: bool,
+    #[serde(default)]
+    pub is_tradfi: bool,
+    #[serde(default)]
+    pub direction: Option<String>,
+}
+
+/// Web-enriched `v_assets_held` row adding `is_tradfi` and `s5_weight_contrib`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldAssetRow {
+    #[serde(flatten)]
+    pub view: HeldAssetView,
+    #[serde(default)]
+    pub is_tradfi: bool,
+    #[serde(default)]
+    pub s5_weight_contrib: f64,
+}
+
+/// Web-enriched `v_assets_ordered` row adding `is_tradfi` and `s5_weight_contrib`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderedAssetRow {
+    #[serde(flatten)]
+    pub view: OrderedAssetView,
+    #[serde(default)]
+    pub is_tradfi: bool,
+    #[serde(default)]
+    pub s5_weight_contrib: f64,
+}
+
+/// Web-enriched `v_priority_watchlist` row adding `is_tradfi`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriorityWatchRow {
+    #[serde(flatten)]
+    pub view: PriorityWatchView,
+    #[serde(default)]
+    pub is_tradfi: bool,
+}
+
+/// Resolves Sleeve 5 TradFi configuration metadata from `system_config`.
+pub fn resolve_s5_config_metadata(cfg: &ConfigMap) -> (bool, String, usize, String, f64) {
+    let enable_hip3_xyz_tradfi = cfg.get_bool("enable_hip3_xyz_tradfi", false);
+    let raw_dex = cfg.get_str("hip3_tradfi_dex_name", "xyz");
+    let lower_dex = raw_dex.trim().to_ascii_lowercase();
+    let hip3_tradfi_dex_name = if !lower_dex.is_empty()
+        && lower_dex.len() <= 16
+        && lower_dex
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        lower_dex
+    } else {
+        default_tradfi_dex_name()
+    };
+    let tradfi_max_positions = cfg
+        .get_usize("tradfi_max_positions", default_tradfi_max_positions())
+        .max(1);
+    let raw_mode = cfg
+        .get_str("tradfi_signal_mode", "trend_carry")
+        .trim()
+        .to_ascii_lowercase();
+    let tradfi_signal_mode = match raw_mode.as_str() {
+        "pullback_carry" | "trend_carry" | "reversion_carry" => raw_mode,
+        _ => default_tradfi_signal_mode(),
+    };
+    let raw_min_oi = cfg.get_f64(
+        "tradfi_min_open_interest_usdc",
+        default_tradfi_min_oi_usdc(),
+    );
+    let tradfi_min_open_interest_usdc = if raw_min_oi.is_finite() {
+        raw_min_oi.clamp(1_000.0, 100_000_000.0)
+    } else {
+        default_tradfi_min_oi_usdc()
+    };
+    (
+        enable_hip3_xyz_tradfi,
+        hip3_tradfi_dex_name,
+        tradfi_max_positions,
+        tradfi_signal_mode,
+        tradfi_min_open_interest_usdc,
+    )
+}
+
+fn weight_direction(primary: f64, fallback: f64) -> Option<String> {
+    if primary.is_finite() && primary > 1e-8 {
+        Some("LONG".to_string())
+    } else if primary.is_finite() && primary < -1e-8 {
+        Some("SHORT".to_string())
+    } else if fallback.is_finite() && fallback > 1e-8 {
+        Some("LONG".to_string())
+    } else if fallback.is_finite() && fallback < -1e-8 {
+        Some("SHORT".to_string())
+    } else {
+        None
+    }
+}
+
+/// Enriches Sleeve 5 view rows with eligibility flags, `is_tradfi`, and `direction`,
+/// returning `(rows, s5_count, s5_active_count)`.
+pub fn enrich_sleeve_s5_rows(
+    views: Vec<SleeveS5AssetView>,
+    exchange_assets: &[ExchangeAsset],
+) -> (Vec<SleeveS5Row>, usize, usize) {
+    let by_id: HashMap<i64, (bool, bool)> = exchange_assets
+        .iter()
+        .map(|a| (a.id, (a.is_core_eligible, a.is_event_eligible)))
+        .collect();
+    let mut s5_active_count = 0usize;
+    let rows: Vec<SleeveS5Row> = views
+        .into_iter()
+        .map(|view| {
+            let (is_core_eligible, is_event_eligible) =
+                by_id.get(&view.asset_id).copied().unwrap_or((false, false));
+            let is_tradfi = is_hip3_tradfi_coin(&view.coin);
+            let is_active = (view.w_s5_tradfi.is_finite() && view.w_s5_tradfi.abs() > 1e-8)
+                || (view.current_weight.is_finite() && view.current_weight.abs() > 1e-8);
+            if is_active {
+                s5_active_count += 1;
+            }
+            let direction = weight_direction(view.w_s5_tradfi, view.current_weight);
+            SleeveS5Row {
+                view,
+                is_core_eligible,
+                is_event_eligible,
+                is_tradfi,
+                direction,
+            }
+        })
+        .collect();
+    let s5_count = rows.len();
+    (rows, s5_count, s5_active_count)
+}
+
+/// Enriches `v_assets_held` rows with `is_tradfi` and `s5_weight_contrib`.
+/// Moves legacy `s3_weight_contrib` onto `s5_weight_contrib` for HIP-3 TradFi coins.
+pub fn enrich_held_rows(held: Vec<HeldAssetView>) -> Vec<HeldAssetRow> {
+    held.into_iter()
+        .map(|mut view| {
+            let is_tradfi = is_hip3_tradfi_coin(&view.coin);
+            let s5_weight_contrib = if is_tradfi && view.s4_weight_contrib.abs() <= 1e-8 {
+                if view.s3_weight_contrib.is_finite() && view.s3_weight_contrib.abs() > 1e-8 {
+                    let w = view.s3_weight_contrib;
+                    view.s3_weight_contrib = 0.0;
+                    w
+                } else if view.s1_weight_contrib.abs() <= 1e-8
+                    && view.s2_weight_contrib.abs() <= 1e-8
+                    && view.portfolio_weight.is_finite()
+                    && view.portfolio_weight.abs() > 1e-8
+                {
+                    let sign = if view.side.eq_ignore_ascii_case("SHORT") {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    view.portfolio_weight.abs() * sign
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            HeldAssetRow {
+                view,
+                is_tradfi,
+                s5_weight_contrib,
+            }
+        })
+        .collect()
+}
+
+/// Enriches `v_assets_ordered` rows with `is_tradfi` and `s5_weight_contrib`.
+/// Moves legacy `s3_weight_contrib` onto `s5_weight_contrib` for HIP-3 TradFi coins.
+pub fn enrich_ordered_rows(ordered: Vec<OrderedAssetView>) -> Vec<OrderedAssetRow> {
+    ordered
+        .into_iter()
+        .map(|mut view| {
+            let is_tradfi = is_hip3_tradfi_coin(&view.coin);
+            let s5_weight_contrib = if is_tradfi
+                && view.s4_weight_contrib.abs() <= 1e-8
+                && view.s3_weight_contrib.is_finite()
+                && view.s3_weight_contrib.abs() > 1e-8
+            {
+                let w = view.s3_weight_contrib;
+                view.s3_weight_contrib = 0.0;
+                w
+            } else {
+                0.0
+            };
+            OrderedAssetRow {
+                view,
+                is_tradfi,
+                s5_weight_contrib,
+            }
+        })
+        .collect()
+}
+
+/// Enriches `v_priority_watchlist` rows with `is_tradfi`.
+pub fn enrich_priority_watch_rows(rows: Vec<PriorityWatchView>) -> Vec<PriorityWatchRow> {
+    rows.into_iter()
+        .map(|view| {
+            let is_tradfi = is_hip3_tradfi_coin(&view.coin);
+            PriorityWatchRow { view, is_tradfi }
+        })
+        .collect()
+}
+
+/// Computes Sleeve 5 gross weight (`% of equity`, leverage-scaled) without double-counting:
+/// 1) Active `TRADFI_REV_CARRY` / non-zero `w_s5_tradfi` signals (`|w_s5_tradfi * mult|`),
+/// 2) Open `is_tradfi` holdings not already emitting a fresh S5 signal (`|s5_weight_contrib|`),
+/// 3) Working `is_tradfi` orders not in signals or holdings (`|s5_weight_contrib|`).
+pub fn compute_s5_gross_weight(
+    s5_rows: &[SleeveS5Row],
+    held_rows: &[HeldAssetRow],
+    ordered_rows: &[OrderedAssetRow],
+    leverage_multiplier: f64,
+) -> f64 {
+    let mult = if leverage_multiplier.is_finite() && leverage_multiplier > 0.0 {
+        leverage_multiplier
+    } else {
+        1.0
+    };
+    let mut s5_signal_assets: HashSet<i64> = HashSet::new();
+    let mut s5_gross = 0.0_f64;
+    for row in s5_rows {
+        if row.view.w_s5_tradfi.is_finite() && row.view.w_s5_tradfi.abs() > 1e-8 {
+            s5_signal_assets.insert(row.view.asset_id);
+            s5_gross += (row.view.w_s5_tradfi * mult).abs();
+        }
+    }
+    let mut s5_held_assets: HashSet<i64> = HashSet::new();
+    for h in held_rows {
+        if h.is_tradfi
+            && h.s5_weight_contrib.is_finite()
+            && h.s5_weight_contrib.abs() > 1e-8
+            && !s5_signal_assets.contains(&h.view.asset_id)
+        {
+            s5_held_assets.insert(h.view.asset_id);
+            s5_gross += h.s5_weight_contrib.abs();
+        }
+    }
+    for o in ordered_rows {
+        if o.is_tradfi
+            && o.s5_weight_contrib.is_finite()
+            && o.s5_weight_contrib.abs() > 1e-8
+            && !s5_signal_assets.contains(&o.view.asset_id)
+            && !s5_held_assets.contains(&o.view.asset_id)
+        {
+            s5_gross += o.s5_weight_contrib.abs();
+        }
+    }
+    round_dp(s5_gross, 4)
+}
+
+/// Computes total gross sleeve weight across S1..S5.
+pub fn compute_total_gross_weight(s1: f64, s2: f64, s3: f64, s4: f64, s5: f64) -> f64 {
+    let sum = [s1, s2, s3, s4, s5]
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .sum::<f64>();
+    round_dp(sum, 4)
+}
+
+/// Partitions active `OPEN` holdings into
+/// `(crypto_open_count, tradfi_open_count, crypto_active_cap_open_count, tradfi_active_cap_open_count)`.
+pub fn partition_crypto_tradfi_holdings(
+    held: &[HeldAssetView],
+    cap_epoch_ms: i64,
+) -> (usize, usize, usize, usize) {
+    let mut crypto_open = 0usize;
+    let mut tradfi_open = 0usize;
+    let mut crypto_active_cap = 0usize;
+    let mut tradfi_active_cap = 0usize;
+    for h in held {
+        let is_post_cap = if cap_epoch_ms <= 0 {
+            true
+        } else {
+            let origin_ts = h.opened_at_ms.unwrap_or(h.created_at_ms);
+            origin_ts > 0 && origin_ts >= cap_epoch_ms
+        };
+        if is_hip3_tradfi_coin(&h.coin) {
+            tradfi_open += 1;
+            if is_post_cap {
+                tradfi_active_cap += 1;
+            }
+        } else {
+            crypto_open += 1;
+            if is_post_cap {
+                crypto_active_cap += 1;
+            }
+        }
+    }
+    (
+        crypto_open,
+        tradfi_open,
+        crypto_active_cap,
+        tradfi_active_cap,
+    )
+}
+
+/// Partitions `exchange_assets` into `(crypto_asset_count, tradfi_asset_count)`.
+pub fn partition_crypto_tradfi_assets(exchange_assets: &[ExchangeAsset]) -> (usize, usize) {
+    let tradfi = exchange_assets
+        .iter()
+        .filter(|a| is_hip3_tradfi_coin(&a.coin))
+        .count();
+    let crypto = exchange_assets.len().saturating_sub(tradfi);
+    (crypto, tradfi)
+}
+
 /// Response payload for `GET /api/v1/health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthPayload {
@@ -300,6 +634,16 @@ pub struct HealthPayload {
     pub loop_cadence: String,
     pub priority_monitor_interval_ms: i64,
     pub scanner_interval_ms: i64,
+    #[serde(default)]
+    pub enable_hip3_xyz_tradfi: bool,
+    #[serde(default = "default_tradfi_dex_name")]
+    pub hip3_tradfi_dex_name: String,
+    #[serde(default = "default_tradfi_max_positions")]
+    pub tradfi_max_positions: usize,
+    #[serde(default = "default_tradfi_signal_mode")]
+    pub tradfi_signal_mode: String,
+    #[serde(default = "default_tradfi_min_oi_usdc")]
+    pub tradfi_min_open_interest_usdc: f64,
     pub timestamp_utc: String,
     pub timestamp_ms: i64,
 }
@@ -327,6 +671,26 @@ pub struct DashboardPayload {
     pub max_open_positions: usize,
     pub active_cap_open_count: usize,
     pub pre_cap_open_count: usize,
+    #[serde(default)]
+    pub crypto_open_count: usize,
+    #[serde(default)]
+    pub tradfi_open_count: usize,
+    #[serde(default)]
+    pub crypto_max_positions: usize,
+    #[serde(default)]
+    pub tradfi_max_positions: usize,
+    #[serde(default)]
+    pub crypto_active_cap_open_count: usize,
+    #[serde(default)]
+    pub tradfi_active_cap_open_count: usize,
+    #[serde(default)]
+    pub enable_hip3_xyz_tradfi: bool,
+    #[serde(default = "default_tradfi_dex_name")]
+    pub hip3_tradfi_dex_name: String,
+    #[serde(default = "default_tradfi_signal_mode")]
+    pub tradfi_signal_mode: String,
+    #[serde(default = "default_tradfi_min_oi_usdc")]
+    pub tradfi_min_open_interest_usdc: f64,
     pub pnl_summary: PnlSummary,
     pub vault_info: VaultInfoPayload,
     #[serde(default)]
@@ -346,9 +710,21 @@ pub struct DashboardPayload {
     pub snapshot: PortfolioSnapshot,
     #[serde(default)]
     pub s4_gross_weight: f64,
+    #[serde(default)]
+    pub s5_gross_weight: f64,
+    #[serde(default)]
+    pub total_gross_weight: f64,
+    #[serde(default)]
+    pub s5_count: usize,
+    #[serde(default)]
+    pub s5_active_count: usize,
+    #[serde(default)]
+    pub crypto_asset_count: usize,
+    #[serde(default)]
+    pub tradfi_asset_count: usize,
     pub snapshots_history: Vec<PortfolioSnapshot>,
-    pub v_assets_held: Vec<HeldAssetView>,
-    pub v_assets_ordered: Vec<OrderedAssetView>,
+    pub v_assets_held: Vec<HeldAssetRow>,
+    pub v_assets_ordered: Vec<OrderedAssetRow>,
     pub recent_closed_positions: Vec<ClosedPositionView>,
     pub v_assets_in_cooldown: Vec<CooldownAssetView>,
     pub v_assets_sleeve_s1: Vec<SleeveS1AssetView>,
@@ -356,7 +732,9 @@ pub struct DashboardPayload {
     pub v_assets_sleeve_s3: Vec<SleeveS3AssetView>,
     #[serde(default)]
     pub v_assets_sleeve_s4: Vec<SleeveS4AssetView>,
-    pub v_priority_watchlist: Vec<PriorityWatchView>,
+    #[serde(default)]
+    pub v_assets_sleeve_s5: Vec<SleeveS5Row>,
+    pub v_priority_watchlist: Vec<PriorityWatchRow>,
     pub exchange_assets: Vec<ExchangeAsset>,
     pub order_audit: Vec<OrderAuditRecord>,
     pub telemetry_logs: Vec<TelemetryLogRecord>,
@@ -560,6 +938,14 @@ pub fn build_health_payload(db: &DatabaseManager) -> Result<HealthPayload> {
         "1s Priority / 3s Scanner".to_string()
     };
 
+    let (
+        enable_hip3_xyz_tradfi,
+        hip3_tradfi_dex_name,
+        tradfi_max_positions,
+        tradfi_signal_mode,
+        tradfi_min_open_interest_usdc,
+    ) = resolve_s5_config_metadata(&cfg);
+
     Ok(HealthPayload {
         status: "ok".to_string(),
         platform_version: PLATFORM_VERSION.to_string(),
@@ -577,6 +963,11 @@ pub fn build_health_payload(db: &DatabaseManager) -> Result<HealthPayload> {
         loop_cadence,
         priority_monitor_interval_ms: prio_ms,
         scanner_interval_ms: scan_ms,
+        enable_hip3_xyz_tradfi,
+        hip3_tradfi_dex_name,
+        tradfi_max_positions,
+        tradfi_signal_mode,
+        tradfi_min_open_interest_usdc,
         timestamp_utc: now_iso8601_utc(),
         timestamp_ms: now_ms(),
     })
@@ -753,6 +1144,12 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         &mut degraded_sections,
         &mut degraded_errors,
     );
+    let raw_sleeve_s5 = collect_section(
+        bundle.sleeve_s5,
+        "v_assets_sleeve_s5",
+        &mut degraded_sections,
+        &mut degraded_errors,
+    );
     let v_priority_watchlist = collect_section(
         bundle.priority_watchlist,
         "v_priority_watchlist",
@@ -892,6 +1289,21 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
     let max_open_positions = cfg.get_usize("max_open_positions", 6).max(1);
     let (active_cap_open_count, pre_cap_open_count) =
         partition_cap_epoch_holdings(&v_assets_held, cap_epoch_ms);
+    let (
+        crypto_open_count,
+        tradfi_open_count,
+        crypto_active_cap_open_count,
+        tradfi_active_cap_open_count,
+    ) = partition_crypto_tradfi_holdings(&v_assets_held, cap_epoch_ms);
+    let crypto_max_positions = max_open_positions;
+    let (
+        enable_hip3_xyz_tradfi,
+        hip3_tradfi_dex_name,
+        tradfi_max_positions,
+        tradfi_signal_mode,
+        tradfi_min_open_interest_usdc,
+    ) = resolve_s5_config_metadata(&cfg);
+    let (crypto_asset_count, tradfi_asset_count) = partition_crypto_tradfi_assets(&exchange_assets);
 
     let perp_wallet_equity_usdc = if is_live_or_testnet {
         round_dp(
@@ -1027,6 +1439,21 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         "1s Priority / 3s Scanner".to_string()
     };
 
+    let (v_assets_sleeve_s5, s5_count, s5_active_count) =
+        enrich_sleeve_s5_rows(raw_sleeve_s5, &exchange_assets);
+    let v_assets_held = enrich_held_rows(v_assets_held);
+    let v_assets_ordered = enrich_ordered_rows(v_assets_ordered);
+    let v_priority_watchlist = enrich_priority_watch_rows(v_priority_watchlist);
+    let s5_gross_weight =
+        compute_s5_gross_weight(&v_assets_sleeve_s5, &v_assets_held, &v_assets_ordered, mult);
+    let total_gross_weight = compute_total_gross_weight(
+        snapshot.s1_gross_weight,
+        snapshot.s2_gross_weight,
+        snapshot.s3_gross_weight,
+        s4_gross_weight,
+        s5_gross_weight,
+    );
+
     Ok(DashboardPayload {
         platform_version: PLATFORM_VERSION.to_string(),
         mariadb_version,
@@ -1044,6 +1471,16 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         max_open_positions,
         active_cap_open_count,
         pre_cap_open_count,
+        crypto_open_count,
+        tradfi_open_count,
+        crypto_max_positions,
+        tradfi_max_positions,
+        crypto_active_cap_open_count,
+        tradfi_active_cap_open_count,
+        enable_hip3_xyz_tradfi,
+        hip3_tradfi_dex_name,
+        tradfi_signal_mode,
+        tradfi_min_open_interest_usdc,
         pnl_summary,
         vault_info,
         equity_basis,
@@ -1055,6 +1492,12 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         exchange_open_orders_count,
         snapshot,
         s4_gross_weight,
+        s5_gross_weight,
+        total_gross_weight,
+        s5_count,
+        s5_active_count,
+        crypto_asset_count,
+        tradfi_asset_count,
         snapshots_history,
         v_assets_held,
         v_assets_ordered,
@@ -1064,6 +1507,7 @@ pub fn build_dashboard_payload(db: &DatabaseManager) -> Result<DashboardPayload>
         v_assets_sleeve_s2,
         v_assets_sleeve_s3,
         v_assets_sleeve_s4,
+        v_assets_sleeve_s5,
         v_priority_watchlist,
         exchange_assets,
         order_audit,
@@ -1848,5 +2292,460 @@ mod tests {
         assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.25").is_ok());
         assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.019").is_err());
         assert!(validate_config_key_value("carry_leg_emergency_sl_pct", "0.251").is_err());
+    }
+
+    fn make_test_exchange_asset(
+        id: i64,
+        symbol: &str,
+        coin: &str,
+        core: bool,
+        event: bool,
+    ) -> ExchangeAsset {
+        ExchangeAsset {
+            id,
+            symbol: symbol.to_string(),
+            coin: coin.to_string(),
+            asset_index: id as u32,
+            sz_decimals: 2,
+            tick_size: 0.01,
+            lot_step_size: 0.01,
+            max_leverage: 20.0,
+            mark_price: 100.0,
+            mid_price: 100.0,
+            oracle_price: 100.0,
+            funding_rate_hourly: 0.0001,
+            day_volume_usdc: 10_000_000.0,
+            open_interest_usdc: 20_000_000.0,
+            prev_day_price: 99.0,
+            is_core_eligible: core,
+            is_event_eligible: event,
+            is_priority_watched: false,
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+        }
+    }
+
+    fn make_test_held(
+        pid: i64,
+        aid: i64,
+        coin: &str,
+        side: &str,
+        portfolio_weight: f64,
+        s3_w: f64,
+        opened_at_ms: i64,
+    ) -> HeldAssetView {
+        HeldAssetView {
+            position_id: pid,
+            asset_id: aid,
+            symbol: format!("{coin}-USDC"),
+            coin: coin.to_string(),
+            client_order_id: format!("oid-{pid}"),
+            side: side.to_string(),
+            quantity: 1.0,
+            committed_notional_usdc: 1000.0,
+            portfolio_weight,
+            entry_price: 100.0,
+            mark_price: 101.0,
+            protective_stop_px: 95.0,
+            entry_r0: 5.0,
+            protective_stop_oid: None,
+            stop_distance_pct: Some(5.0),
+            take_profit_px: 110.0,
+            take_profit_oid: None,
+            tp_distance_pct: Some(9.0),
+            highest_price_seen: 101.0,
+            lowest_price_seen: 99.0,
+            unrealized_pnl_usdc: 10.0,
+            unrealized_pnl_pct: 1.0,
+            realized_pnl_usdc: 0.0,
+            funding_accrued_usdc: 0.0,
+            fees_paid_usdc: 0.0,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: s3_w,
+            s4_weight_contrib: 0.0,
+            latest_target_weight: portfolio_weight,
+            latest_delta_weight: 0.0,
+            created_at_ms: opened_at_ms,
+            opened_at_ms: Some(opened_at_ms),
+            updated_at_ms: opened_at_ms,
+        }
+    }
+
+    fn make_test_ordered(
+        pid: i64,
+        aid: i64,
+        symbol: &str,
+        coin: &str,
+        s3_w: f64,
+    ) -> OrderedAssetView {
+        OrderedAssetView {
+            position_id: pid,
+            asset_id: aid,
+            symbol: symbol.to_string(),
+            coin: coin.to_string(),
+            client_order_id: format!("ord-{pid}"),
+            exchange_order_id: None,
+            side: "LONG".to_string(),
+            fsm_state: "WORKING_ALO".to_string(),
+            requested_quantity: 1.0,
+            filled_quantity: 0.0,
+            reserved_margin_usdc: 500.0,
+            limit_price: 99.5,
+            mid_price: 100.0,
+            mark_price: 100.0,
+            distance_from_mid_bps: 50.0,
+            protective_stop_px: 95.0,
+            take_profit_px: 110.0,
+            chase_count: 0,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: s3_w,
+            s4_weight_contrib: 0.0,
+            created_at_ms: 5_000,
+            updated_at_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn test_s5_config_metadata_resolution() {
+        let mut cfg = ConfigMap::from_defaults();
+        let (enabled, dex, max_pos, mode, min_oi) = resolve_s5_config_metadata(&cfg);
+        assert!(!enabled);
+        assert_eq!(dex, "xyz");
+        assert_eq!(max_pos, 4);
+        assert_eq!(mode, "trend_carry");
+        assert!((min_oi - 15_000_000.0).abs() < 1e-6);
+
+        cfg.insert("enable_hip3_xyz_tradfi".to_string(), "true".to_string());
+        cfg.insert("hip3_tradfi_dex_name".to_string(), "XYZ".to_string());
+        cfg.insert("tradfi_max_positions".to_string(), "3".to_string());
+        cfg.insert(
+            "tradfi_signal_mode".to_string(),
+            "PULLBACK_CARRY".to_string(),
+        );
+        cfg.insert(
+            "tradfi_min_open_interest_usdc".to_string(),
+            "20000000.0".to_string(),
+        );
+        let (enabled, dex, max_pos, mode, min_oi) = resolve_s5_config_metadata(&cfg);
+        assert!(enabled);
+        assert_eq!(dex, "xyz");
+        assert_eq!(max_pos, 3);
+        assert_eq!(mode, "pullback_carry");
+        assert!((min_oi - 20_000_000.0).abs() < 1e-6);
+
+        // Invalid values fall back safely
+        cfg.insert("hip3_tradfi_dex_name".to_string(), "bad-dex!".to_string());
+        cfg.insert("tradfi_max_positions".to_string(), "0".to_string());
+        cfg.insert("tradfi_signal_mode".to_string(), "unknown".to_string());
+        cfg.insert(
+            "tradfi_min_open_interest_usdc".to_string(),
+            "nan".to_string(),
+        );
+        let (_, dex, max_pos, mode, min_oi) = resolve_s5_config_metadata(&cfg);
+        assert_eq!(dex, "xyz");
+        assert_eq!(max_pos, 1);
+        assert_eq!(mode, "trend_carry");
+        assert!((min_oi - 15_000_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_s5_enrichment_gross_weight_and_anti_double_count() {
+        let exchange_assets = vec![
+            make_test_exchange_asset(1, "BTC-USDC", "BTC", true, true),
+            make_test_exchange_asset(401, "xyz:XYZ100-USDC", "xyz:XYZ100", true, false),
+            make_test_exchange_asset(402, "xyz:SP500-USDC", "xyz:SP500", false, true),
+            make_test_exchange_asset(403, "xyz:META-USDC", "xyz:META", true, false),
+            make_test_exchange_asset(404, "xyz:NVDA-USDC", "xyz:NVDA", false, false),
+        ];
+
+        let (crypto_assets, tradfi_assets) = partition_crypto_tradfi_assets(&exchange_assets);
+        assert_eq!(crypto_assets, 1);
+        assert_eq!(tradfi_assets, 4);
+
+        let s5_views = vec![
+            // Active LONG S5 signal (scaled by mult = 1.5 -> 0.09)
+            SleeveS5AssetView {
+                asset_id: 401,
+                symbol: "xyz:XYZ100-USDC".to_string(),
+                coin: "xyz:XYZ100".to_string(),
+                mark_price: 21_450.0,
+                day_volume_usdc: 12_000_000.0,
+                open_interest_usdc: 28_000_000.0,
+                max_leverage: 20.0,
+                funding_rate_hourly: 0.00001,
+                funding_apr_pct: 8.76,
+                annualized_vol: 0.24,
+                market_beta: 0.32,
+                w_s5_tradfi: 0.06,
+                event_trigger: Some("TRADFI_REV_CARRY".to_string()),
+                target_weight: 0.09,
+                current_weight: 0.0,
+                updated_at_ms: 10_000,
+            },
+            // Held SP500 with zero fresh signal -> direction falls back to current_weight (-0.07 -> SHORT)
+            SleeveS5AssetView {
+                asset_id: 402,
+                symbol: "xyz:SP500-USDC".to_string(),
+                coin: "xyz:SP500".to_string(),
+                mark_price: 6_000.0,
+                day_volume_usdc: 9_000_000.0,
+                open_interest_usdc: 18_000_000.0,
+                max_leverage: 20.0,
+                funding_rate_hourly: -0.00002,
+                funding_apr_pct: -17.52,
+                annualized_vol: 0.18,
+                market_beta: 0.25,
+                w_s5_tradfi: 0.0,
+                event_trigger: None,
+                target_weight: -0.07,
+                current_weight: -0.07,
+                updated_at_ms: 10_000,
+            },
+            // Eligible inactive candidate
+            SleeveS5AssetView {
+                asset_id: 404,
+                symbol: "xyz:NVDA-USDC".to_string(),
+                coin: "xyz:NVDA".to_string(),
+                mark_price: 140.0,
+                day_volume_usdc: 15_000_000.0,
+                open_interest_usdc: 22_000_000.0,
+                max_leverage: 10.0,
+                funding_rate_hourly: 0.0,
+                funding_apr_pct: 0.0,
+                annualized_vol: 0.45,
+                market_beta: 0.55,
+                w_s5_tradfi: 0.0,
+                event_trigger: None,
+                target_weight: 0.0,
+                current_weight: 0.0,
+                updated_at_ms: 10_000,
+            },
+        ];
+
+        let (s5_rows, s5_count, s5_active_count) =
+            enrich_sleeve_s5_rows(s5_views, &exchange_assets);
+        assert_eq!(s5_count, 3);
+        assert_eq!(s5_active_count, 2);
+        assert!(s5_rows[0].is_core_eligible);
+        assert!(!s5_rows[0].is_event_eligible);
+        assert!(s5_rows[0].is_tradfi);
+        assert_eq!(s5_rows[0].direction.as_deref(), Some("LONG"));
+        assert!(!s5_rows[1].is_core_eligible);
+        assert!(s5_rows[1].is_event_eligible);
+        assert_eq!(s5_rows[1].direction.as_deref(), Some("SHORT"));
+        assert_eq!(s5_rows[2].direction, None);
+
+        let held_raw = vec![
+            // Crypto S3 position must stay in S3
+            make_test_held(1, 1, "BTC", "LONG", 0.15, 0.15, 2_000),
+            // TradFi held position with legacy s3_weight_contrib -> moved to s5_weight_contrib (0.07)
+            make_test_held(2, 402, "xyz:SP500", "SHORT", -0.07, -0.07, 2_000),
+            // TradFi held position with zero sleeve contribs -> derived from portfolio_weight (0.05)
+            make_test_held(3, 403, "xyz:META", "LONG", 0.05, 0.0, 2_000),
+        ];
+        let held_rows = enrich_held_rows(held_raw);
+        assert!(!held_rows[0].is_tradfi);
+        assert!((held_rows[0].view.s3_weight_contrib - 0.15).abs() < 1e-9);
+        assert_eq!(held_rows[0].s5_weight_contrib, 0.0);
+
+        assert!(held_rows[1].is_tradfi);
+        assert_eq!(held_rows[1].view.s3_weight_contrib, 0.0);
+        assert!((held_rows[1].s5_weight_contrib - (-0.07)).abs() < 1e-9);
+
+        assert!(held_rows[2].is_tradfi);
+        assert!((held_rows[2].s5_weight_contrib - 0.05).abs() < 1e-9);
+
+        let ordered_raw = vec![
+            // Overlaps active signal asset 401 -> must NOT double-count in s5_gross_weight
+            make_test_ordered(10, 401, "xyz:XYZ100-USDC", "xyz:XYZ100", 0.09),
+            // Overlaps held asset 403 -> must NOT double-count in s5_gross_weight
+            make_test_ordered(11, 403, "xyz:META-USDC", "xyz:META", 0.05),
+            // Crypto order -> ignored for s5_gross_weight
+            make_test_ordered(12, 1, "BTC-USDC", "BTC", 0.10),
+        ];
+        let ordered_rows = enrich_ordered_rows(ordered_raw);
+        assert!(ordered_rows[0].is_tradfi);
+        assert_eq!(ordered_rows[0].view.s3_weight_contrib, 0.0);
+        assert!((ordered_rows[0].s5_weight_contrib - 0.09).abs() < 1e-9);
+        assert!(!ordered_rows[2].is_tradfi);
+        assert_eq!(ordered_rows[2].s5_weight_contrib, 0.0);
+
+        // Expected s5_gross_weight = |0.06 * 1.5| (XYZ100 sig) + |-0.07| (SP500 held) + |0.05| (META held) = 0.21
+        let s5_gross = compute_s5_gross_weight(&s5_rows, &held_rows, &ordered_rows, 1.5);
+        assert!((s5_gross - 0.21).abs() < 1e-6, "got {s5_gross}");
+
+        // total_gross_weight sums |s1..s5|
+        let total_gross = compute_total_gross_weight(0.20, 0.25, 0.15, 0.17, s5_gross);
+        assert!((total_gross - 0.98).abs() < 1e-6, "got {total_gross}");
+
+        // Priority watch tagging
+        let pw_rows = enrich_priority_watch_rows(vec![
+            PriorityWatchView {
+                asset_id: 1,
+                symbol: "BTC-USDC".to_string(),
+                coin: "BTC".to_string(),
+                mark_price: 90_000.0,
+                mid_price: 90_000.0,
+                funding_rate_hourly: 0.0,
+                position_id: None,
+                position_status: None,
+                position_side: None,
+                fsm_state: None,
+                entry_price: None,
+                requested_quantity: None,
+                filled_quantity: None,
+                reserved_margin_usdc: None,
+                committed_notional_usdc: None,
+                protective_stop_px: None,
+                protective_stop_oid: None,
+                take_profit_px: None,
+                take_profit_oid: None,
+                unrealized_pnl_usdc: None,
+                target_weight: 0.0,
+                event_trigger: None,
+                updated_at_ms: 1,
+            },
+            PriorityWatchView {
+                asset_id: 401,
+                symbol: "xyz:XYZ100-USDC".to_string(),
+                coin: "xyz:XYZ100".to_string(),
+                mark_price: 21_450.0,
+                mid_price: 21_450.0,
+                funding_rate_hourly: 0.0,
+                position_id: None,
+                position_status: None,
+                position_side: None,
+                fsm_state: None,
+                entry_price: None,
+                requested_quantity: None,
+                filled_quantity: None,
+                reserved_margin_usdc: None,
+                committed_notional_usdc: None,
+                protective_stop_px: None,
+                protective_stop_oid: None,
+                take_profit_px: None,
+                take_profit_oid: None,
+                unrealized_pnl_usdc: None,
+                target_weight: 0.09,
+                event_trigger: Some("TRADFI_REV_CARRY".to_string()),
+                updated_at_ms: 1,
+            },
+        ]);
+        assert!(!pw_rows[0].is_tradfi);
+        assert!(pw_rows[1].is_tradfi);
+
+        // Verify flattened JSON fields match frontend contract
+        let s5_json = serde_json::to_value(&s5_rows[0]).unwrap();
+        assert_eq!(s5_json["symbol"], "xyz:XYZ100-USDC");
+        assert_eq!(s5_json["is_core_eligible"], true);
+        assert_eq!(s5_json["is_tradfi"], true);
+        assert_eq!(s5_json["direction"], "LONG");
+        let held_json = serde_json::to_value(&held_rows[1]).unwrap();
+        assert_eq!(held_json["is_tradfi"], true);
+        assert_eq!(held_json["s3_weight_contrib"], 0.0);
+        assert!((held_json["s5_weight_contrib"].as_f64().unwrap() + 0.07).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_partition_crypto_tradfi_holdings_and_cap_epoch() {
+        let mut held = Vec::new();
+        for i in 1..=6 {
+            let opened = if i <= 2 { 1_000 } else { 5_000 };
+            held.push(make_test_held(
+                i,
+                i,
+                &format!("C{i}"),
+                "LONG",
+                0.10,
+                0.0,
+                opened,
+            ));
+        }
+        for (idx, sym) in ["xyz:XYZ100", "xyz:SP500", "xyz:META"].iter().enumerate() {
+            let pid = 100 + idx as i64;
+            let opened = if idx == 0 { 1_000 } else { 6_000 };
+            held.push(make_test_held(pid, pid, sym, "LONG", 0.05, 0.05, opened));
+        }
+
+        // Paper mode (cap_epoch_ms == 0): 6 crypto + 3 TradFi, all active
+        assert_eq!(partition_crypto_tradfi_holdings(&held, 0), (6, 3, 6, 3));
+        // Live mode with cap_epoch_ms == 4_000: 4 post-cap crypto + 2 post-cap TradFi
+        assert_eq!(partition_crypto_tradfi_holdings(&held, 4_000), (6, 3, 4, 2));
+    }
+
+    #[test]
+    fn test_health_and_dashboard_s5_serde_backward_compat() {
+        let legacy_health = json!({
+            "status": "ok",
+            "platform_version": "3.0.0",
+            "mariadb_version": "13.0",
+            "database_name": "aegis_paper",
+            "tables_count": 11,
+            "views_healthy_count": 7,
+            "views": [],
+            "risk_tier": "standard",
+            "target_leverage_multiplier": 1.0,
+            "risk_tier_badge": "STANDARD (1.00x)",
+            "execution_mode": "PAPER",
+            "loop_cadence": "1s Priority / 3s Scanner",
+            "priority_monitor_interval_ms": 1000,
+            "scanner_interval_ms": 3000,
+            "timestamp_utc": "2026-12-21T00:00:00Z",
+            "timestamp_ms": 1700000000000_i64
+        });
+        let health: HealthPayload = serde_json::from_value(legacy_health).unwrap();
+        assert!(!health.enable_hip3_xyz_tradfi);
+        assert_eq!(health.hip3_tradfi_dex_name, "xyz");
+        assert_eq!(health.tradfi_max_positions, 4);
+        assert_eq!(health.tradfi_signal_mode, "trend_carry");
+        assert!((health.tradfi_min_open_interest_usdc - 15_000_000.0).abs() < 1e-6);
+
+        let cfg = ConfigMap::from_defaults();
+        let legacy_dash = json!({
+            "platform_version": "3.0.0",
+            "mariadb_version": "13.0",
+            "views_healthy_count": 7,
+            "execution_mode": "PAPER",
+            "risk_tier": "standard",
+            "target_leverage_multiplier": 1.0,
+            "risk_tier_badge": "STANDARD (1.00x)",
+            "loop_cadence": "1s Priority / 3s Scanner",
+            "risk_capital_cap_updated_at_ms": 0,
+            "max_open_positions": 6,
+            "active_cap_open_count": 0,
+            "pre_cap_open_count": 0,
+            "pnl_summary": PnlSummary::default(),
+            "vault_info": VaultInfoPayload::default(),
+            "snapshot": synthesize_fallback_snapshot(&cfg, &[], &[], &[], 1_700_000_000_000),
+            "snapshots_history": [],
+            "v_assets_held": [],
+            "v_assets_ordered": [],
+            "recent_closed_positions": [],
+            "v_assets_in_cooldown": [],
+            "v_assets_sleeve_s1": [],
+            "v_assets_sleeve_s2": [],
+            "v_assets_sleeve_s3": [],
+            "v_priority_watchlist": [],
+            "exchange_assets": [],
+            "order_audit": [],
+            "telemetry_logs": [],
+            "system_config": [],
+            "timestamp_ms": 1700000000000_i64
+        });
+        let dash: DashboardPayload = serde_json::from_value(legacy_dash).unwrap();
+        assert_eq!(dash.s5_gross_weight, 0.0);
+        assert_eq!(dash.total_gross_weight, 0.0);
+        assert_eq!(dash.s5_count, 0);
+        assert_eq!(dash.s5_active_count, 0);
+        assert_eq!(dash.crypto_open_count, 0);
+        assert_eq!(dash.tradfi_open_count, 0);
+        assert_eq!(dash.crypto_asset_count, 0);
+        assert_eq!(dash.tradfi_asset_count, 0);
+        assert!(dash.v_assets_sleeve_s5.is_empty());
+        assert_eq!(dash.hip3_tradfi_dex_name, "xyz");
+        assert_eq!(dash.tradfi_signal_mode, "trend_carry");
+        assert!((dash.tradfi_min_open_interest_usdc - 15_000_000.0).abs() < 1e-6);
     }
 }

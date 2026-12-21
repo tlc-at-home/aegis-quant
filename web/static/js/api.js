@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — REST API CLIENT, REFRESH DEDUP & REAL-TIME SSE STREAM
+   AEGIS QUANT v3.1.1 — REST API CLIENT, REFRESH DEDUP & REAL-TIME SSE STREAM
    ============================================================================ */
 
 import { state, getEl, invalidateSection } from '/js/state.js';

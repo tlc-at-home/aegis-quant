@@ -15,7 +15,7 @@ use crate::queue::{
 use crate::telegram::send_telegram_html;
 use aegis_core::{
     format_ms_human_utc, mask_identifier, now_iso8601_utc, now_ms, AegisError, AlertProvider,
-    ConfigMap, Result,
+    ConfigMap, Result, PLATFORM_VERSION,
 };
 use aegis_db::{AlertQueueInsertInput, DatabaseManager};
 use mysql::params;
@@ -720,7 +720,7 @@ impl AlertEngine {
         let safe_msg = escape_html(message);
         let ts_str = format_ms_human_utc(now_ms());
         let html = format!(
-            "{icon} <b>AEGIS v2.0 // {safe_title}</b>\n\
+            "{icon} <b>AEGIS v{PLATFORM_VERSION} // {safe_title}</b>\n\
 ━━━━━━━━━━━━━━━━━━━━━━\n\
 <b>Severity:</b> <code>{}</code>\n\n\
 {safe_msg}\n\

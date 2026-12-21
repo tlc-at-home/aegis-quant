@@ -7,7 +7,7 @@ use crate::payloads::{
 };
 use crate::routes::build_router;
 use crate::stream::{SSE_AUTH_RECHECK_INTERVAL, SSE_CLIENT_SEND_TIMEOUT};
-use aegis_core::{now_ms, resolve_project_root, AegisError, ConfigMap, Result};
+use aegis_core::{now_ms, resolve_project_root, AegisError, ConfigMap, Result, PLATFORM_VERSION};
 use aegis_db::{is_encrypted_value, DatabaseManager};
 use axum::Router;
 use parking_lot::Mutex;
@@ -247,7 +247,7 @@ impl Drop for BroadcasterDropGuard {
     }
 }
 
-/// Shared application state for the Aegis Quant v2.0 Web server.
+/// Shared application state for the Aegis Quant Web server.
 #[derive(Clone)]
 pub struct AppState {
     pub db: DatabaseManager,
@@ -871,7 +871,7 @@ pub fn create_web_router_for_host(
     build_router(state)
 }
 
-/// Starts the Aegis Quant v2.0 Web UI and REST/SSE server on `host:port` until `shutdown_rx` signals true.
+/// Starts the Aegis Quant Web UI and REST/SSE server on `host:port` until `shutdown_rx` signals true.
 pub async fn serve_web_with_shutdown(
     db: DatabaseManager,
     host: &str,
@@ -905,7 +905,7 @@ pub async fn serve_web_with_shutdown(
 
     tracing::info!(
         bind_addr = %addr,
-        "Aegis Quant v2.0 Web Dashboard & Real-Time SSE Server listening on http://{addr}"
+        "Aegis Quant v{PLATFORM_VERSION} Web Dashboard & Real-Time SSE Server listening on http://{addr}"
     );
 
     let shutdown_state = state.clone();

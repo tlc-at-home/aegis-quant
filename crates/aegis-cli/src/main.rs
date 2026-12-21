@@ -89,7 +89,7 @@ impl BacktestBetaMode {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ConfigCommand {
-    /// Compare or sync non-secret strategy keys in `system_config` against v3.1.0 defaults (defaults to --dry-run)
+    /// Compare or sync non-secret strategy keys in `system_config` against v3.1.1 defaults (defaults to --dry-run)
     SyncRoadmap {
         /// Show diff of changed strategy keys without writing to MariaDB (default when neither flag is passed)
         #[arg(long)]
@@ -100,7 +100,7 @@ enum ConfigCommand {
         apply: bool,
     },
 
-    /// Apply a canonical v3.1.0 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
+    /// Apply a canonical v3.1.1 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
     ApplyProfile {
         /// Strategy profile name (e.g. `v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         profile: String,
@@ -119,7 +119,7 @@ enum ConfigCommand {
 #[command(
     name = "aegis-quant",
     version = PLATFORM_VERSION,
-    about = "Aegis Quant v3.1.0 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
+    about = "Aegis Quant v3.1.1 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
 )]
 struct Cli {
     /// Path anchor for .aegis_master_key and optional legacy SQLite migration; MariaDB DSN is configured via AEGIS_DB_URL
@@ -157,7 +157,7 @@ struct Cli {
 #[derive(Subcommand, Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Start the unified v2.0 daemon (1s Priority Loop + 3s Exchange Scanner + WebUI on :8000)
+    /// Start the unified Aegis Quant daemon (1s Priority Loop + 3s Exchange Scanner + WebUI on :8000)
     Run,
 
     /// Initialize MariaDB 13.0 schema (11 InnoDB tables + 7 SQL Views), migrate preserved credentials, prune retention, or backup
@@ -210,7 +210,7 @@ enum Commands {
         test: bool,
     },
 
-    /// Inspect, sync, or apply non-secret v3.1.0 strategy presets in MariaDB `system_config`
+    /// Inspect, sync, or apply non-secret v3.1.1 strategy presets in MariaDB `system_config`
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
@@ -398,7 +398,7 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         enable_corr_cluster_div: Option<bool>,
 
-        /// Optional v3.1.0 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
+        /// Optional v3.1.1 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         #[arg(long)]
         profile: Option<String>,
 
@@ -2065,7 +2065,7 @@ async fn wait_for_shutdown_signal() {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                tracing::info!("Received SIGINT/Ctrl-C; shutting down Aegis Quant v2.2 daemon...");
+                tracing::info!("Received SIGINT/Ctrl-C; shutting down Aegis Quant v{PLATFORM_VERSION} daemon...");
             }
             _ = async {
                 if let Some(ref mut s) = sigterm {
@@ -2074,14 +2074,14 @@ async fn wait_for_shutdown_signal() {
                     std::future::pending::<()>().await;
                 }
             } => {
-                tracing::info!("Received SIGTERM; shutting down Aegis Quant v2.2 daemon...");
+                tracing::info!("Received SIGTERM; shutting down Aegis Quant v{PLATFORM_VERSION} daemon...");
             }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("Received Ctrl-C; shutting down Aegis Quant v2.2 daemon...");
+        tracing::info!("Received Ctrl-C; shutting down Aegis Quant v{PLATFORM_VERSION} daemon...");
     }
 }
 
@@ -2140,7 +2140,7 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         telemetry.publish_event(
             "INFO",
             "aegis-cli.once",
-            "Completed single v2.0 execution cycle",
+            &format!("Completed single v{PLATFORM_VERSION} execution cycle"),
             serde_json::to_value(&report).ok(),
         );
         let tel_flush = telemetry.clone();
@@ -2199,7 +2199,7 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         "INFO",
         "aegis-cli.daemon",
         &format!(
-            "Aegis Quant v2.2 daemon started (1s Priority / 3s Scanner | web=http://{}:{})",
+            "Aegis Quant v{PLATFORM_VERSION} daemon started (1s Priority / 3s Scanner | web=http://{}:{})",
             bind_host, cli.port
         ),
         None,
@@ -2266,7 +2266,7 @@ async fn run_daemon_subcommand(cli: &Cli, db: DatabaseManager) -> anyhow::Result
         let _ = tel_end.log_sync(
             "INFO",
             "aegis-cli.daemon",
-            "Aegis Quant v2.2 daemon shut down cleanly",
+            &format!("Aegis Quant v{PLATFORM_VERSION} daemon shut down cleanly"),
             None,
         );
         tel_end.shutdown_and_flush(Duration::from_secs(5));

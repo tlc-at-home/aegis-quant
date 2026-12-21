@@ -6,6 +6,30 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [3.1.1] — 2026-12-21
+
+Patch release adding full Sleeve 5 (`S5 TradFi`) WebUI visibility, partitioned crypto/TradFi cap and scanner labels, and `PLATFORM_VERSION` runtime telemetry cleanup (zero DDL changes, zero trading logic changes).
+
+### Fixes & Improvements
+- **WebUI Sleeve 5 Visibility & Partitioned Labels**:
+  - Added the `S5 TradFi` tab (`v_assets_sleeve_s5[]`) with `xyz:*` OI, volume, funding, mark price, eligibility, and signal/weight fields.
+  - Added `S5 TRADFI` to the multi-sleeve attribution legend, bars, summary cards, and `Total Gross` calculation (`s5_gross_weight` + `total_gross_weight`).
+  - Partitioned the active open-holdings cap badge (`crypto_open_count`/`crypto_max_positions` and `tradfi_open_count`/`tradfi_max_positions`) so `6 + 3` is no longer shown against crypto `max_open_positions = 6`.
+  - Updated header/tab copy from `4-Sleeve` to `5-Sleeve` and from `Perp Scanner` / `PERPS` to `Market Scanner` with crypto/TradFi market counts (`crypto_asset_count`, `tradfi_asset_count`).
+- **Telemetry, Alert & CLI Version Cleanup**:
+  - Replaced stale hardcoded `v2.2` / `v2.0` runtime strings across `aegis-cli` daemon start/stop/signal logs, `aegis-alerts` Telegram/Discord cards and webhook username, `aegis-execution` alert cards, and `aegis-web` startup log with `v{PLATFORM_VERSION}` (`v3.1.1`).
+  - Removed stale `v2.2:` prefixes from `aegis-execution` debug/warn log messages and updated `aegis-cli` `run` help text.
+  - Preserved `StrategyProfile::V2Legacy` (`v2-legacy`), `v2-` `client_order_id` prefixes, and `SCHEMA_MIGRATION_VERSION = "2.2.0"` unchanged.
+- **Version Bump**:
+  - Updated workspace crates (`Cargo.toml`, `Cargo.lock`), `PLATFORM_VERSION`, `system_config` seed/description, WebUI fallback, CLI help, `README.md`, `docs/V3_PAPER_MAINNET_TRIAL.md`, and `deploy/upgrade_vm.sh` to `3.1.1`.
+
+### Upgrade Guide (`v3.1.0` -> `v3.1.1`)
+1. Build or deploy the `v3.1.1` `aegis-quant` release binary.
+2. Run `aegis-quant db --init` to update `platform_version` and its description to `3.1.1` (zero DDL changes; existing custom config values and positions remain intact).
+3. Restart `aegis-quant` / `aegis-paper` and hard-refresh the WebUI.
+
+---
+
 ## [3.1.0] — 2026-12-21
 
 Validated HIP-3 `xyz` TradFi Sleeve 5 (`trend_carry`) upgrade with cross-sleeve isolation, zero DDL changes, and `C62 Opt1` (`0.88 / 0.12 @ 1.00x`, `$15M` OI default).

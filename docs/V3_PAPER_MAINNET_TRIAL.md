@@ -1,6 +1,6 @@
-# Aegis Quant `v3.1.0` — Live Read-Only Mainnet `PAPER` Trial Runbook
+# Aegis Quant `v3.1.1` — Live Read-Only Mainnet `PAPER` Trial Runbook
 
-This runbook configures an isolated `v3.1.0` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
+This runbook configures an isolated `v3.1.1` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
 
 ---
 
@@ -13,7 +13,7 @@ In `PAPER` mode with `paper_market_data_source = 'mainnet'`, Aegis Quant enforce
 - **User WS disabled:** `HyperliquidWsManager` forces an empty wallet in `PAPER` mode, even if `wallet_address` exists in `system_config`.
 - **Local paper accounting:** Fills, stops, take-profits, and hourly funding accrual run locally in MariaDB (`aegis_paper`). Live L2 spread, depth, oracle, and single-shot walk-cost entry gates remain active.
 
-### Build the `v3.1.0` Release Binary
+### Build the `v3.1.1` Release Binary
 
 Run this command from the repository root. Always set `CARGO_TARGET_DIR` so build artifacts do not fill `/tmp`:
 
@@ -21,7 +21,7 @@ Run this command from the repository root. Always set `CARGO_TARGET_DIR` so buil
 CARGO_TARGET_DIR="$PWD/target" cargo build --release --workspace --locked
 ```
 
-Confirm the binary version prints `3.1.0`:
+Confirm the binary version prints `3.1.1`:
 
 ```bash
 ./target/release/aegis-quant --version
@@ -101,7 +101,7 @@ AEGIS_DB_URL="${AEGIS_PAPER_DB_URL}" \
 
 ---
 
-## 4. Configure Mainnet `PAPER` Mode & Apply a `v3.1.0` Profile
+## 4. Configure Mainnet `PAPER` Mode & Apply a `v3.1.1` Profile
 
 ### 4.1 Apply Paper Runtime Settings
 
@@ -326,7 +326,7 @@ curl -sS http://127.0.0.1:8001/api/v1/health | jq '{
 
 Expected values:
 - `status`: `"ok"`
-- `platform_version`: `"3.1.0"`
+- `platform_version`: `"3.1.1"`
 - `database_name`: `"aegis_paper"`
 - `execution_mode`: `"PAPER"`
 - `tables_count`: `11`

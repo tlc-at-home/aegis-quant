@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — ENTRYPOINT, KPI/HEADER RENDERERS & EVENT ORCHESTRATION
+   AEGIS QUANT v3.1.1 — ENTRYPOINT, KPI/HEADER RENDERERS & EVENT ORCHESTRATION
    ============================================================================ */
 
 import {
@@ -96,9 +96,13 @@ function renderHealthAndTopBar(health, dash) {
   const platformVer =
     (health && health.platform_version) ||
     (activeDash && activeDash.platform_version) ||
-    '3.1.0';
+    '3.1.1';
   const verPill = getEl('platform-version-pill');
   if (verPill) verPill.textContent = `v${platformVer}`;
+  const expectedTitle = `AEGIS QUANT v${platformVer} // Hyperliquid L1 Multi-Sleeve Real-Time Quantitative Terminal`;
+  if (document.title !== expectedTitle) document.title = expectedTitle;
+  const brandEmblem = document.querySelector('.brand-emblem');
+  if (brandEmblem) brandEmblem.title = `Aegis Quant v${platformVer} Autonomous Engine`;
 
   const runMode = String(
     (activeDash && activeDash.trading_run_mode) ||
@@ -231,8 +235,33 @@ function renderHealthAndTopBar(health, dash) {
   }
 
   const exAssets = (activeDash && activeDash.exchange_assets) || [];
+  const totalAssetCount = exAssets.length;
+  const hasServerAssetSplit =
+    typeof activeDash?.crypto_asset_count === 'number' &&
+    typeof activeDash?.tradfi_asset_count === 'number';
+  const tradfiAssetCount = hasServerAssetSplit
+    ? activeDash.tradfi_asset_count
+    : exAssets.filter((a) => String(a?.coin || a?.symbol || '').includes(':')).length;
+  const cryptoAssetCount = hasServerAssetSplit
+    ? activeDash.crypto_asset_count
+    : Math.max(0, totalAssetCount - tradfiAssetCount);
+  const tradfiEnabled = Boolean(
+    activeDash?.enable_hip3_xyz_tradfi ?? health?.enable_hip3_xyz_tradfi
+  );
+  const scanBadge = getEl('badge-scan-pulse');
   const scanEl = getEl('scanner-asset-count');
-  if (scanEl) scanEl.textContent = `${exAssets.length} PERPS`;
+  if (scanEl) {
+    scanEl.textContent =
+      tradfiEnabled || tradfiAssetCount > 0
+        ? `${totalAssetCount} (${cryptoAssetCount} C · ${tradfiAssetCount} T)`
+        : `${totalAssetCount} MARKETS`;
+  }
+  if (scanBadge) {
+    scanBadge.title =
+      tradfiEnabled || tradfiAssetCount > 0
+        ? `3-Second Market Scanner Loop — ${cryptoAssetCount} Crypto · ${tradfiAssetCount} TradFi`
+        : `3-Second Market Scanner Loop — ${totalAssetCount} Markets`;
+  }
 
   const mode =
     (activeDash && activeDash.execution_mode) ||
@@ -397,6 +426,8 @@ function renderKpiCards(dash, force = false) {
     dash?.attached_tpsl_order_count,
     dash?.exchange_open_orders_count,
     dash?.s4_gross_weight,
+    dash?.s5_gross_weight,
+    dash?.total_gross_weight,
     maxGrossCap,
   ]);
   if (!force && !isSectionDirty('kpi-cards', fp)) return;
@@ -537,7 +568,7 @@ function renderKpiCards(dash, force = false) {
   setTxt('kpi-tier-badge', `${tierIcon} ${tier} (${mult.toFixed(2)}x)`);
   setTxt(
     'kpi-eligible-coins',
-    `${Number(snap.eligible_coin_count ?? (dash.exchange_assets || []).length)} Eligible Perps`
+    `${Number(snap.eligible_coin_count ?? (dash.exchange_assets || []).length)} Eligible Markets`
   );
   setProgress(
     'kpi-equity-meter',
@@ -624,21 +655,29 @@ function renderKpiCards(dash, force = false) {
   const s2Gross = Math.abs(toFiniteNumber(snap.s2_gross_weight) ?? 0);
   const s3Gross = Math.abs(toFiniteNumber(snap.s3_gross_weight) ?? 0);
   const s4Gross = Math.abs(toFiniteNumber(snap.s4_gross_weight ?? dash?.s4_gross_weight) ?? 0);
-  const sleeveTotal = s1Gross + s2Gross + s3Gross + s4Gross;
+  const s5Gross = Math.abs(toFiniteNumber(dash?.s5_gross_weight ?? snap.s5_gross_weight) ?? 0);
+  const sleeveTotal = s1Gross + s2Gross + s3Gross + s4Gross + s5Gross;
   setTxt('sleeve-total-gross', `Total Gross: ${(sleeveTotal * 100.0).toFixed(1)}%`);
 
-  const fmtSleeveBox = (w) => {
+  const paintSleeveBox = (id, w) => {
+    const el = getEl(id);
+    if (!el) return;
     const grossPct = (w * 100.0).toFixed(1);
     if (sleeveTotal > 1e-6) {
       const sharePct = ((w / sleeveTotal) * 100.0).toFixed(1);
-      return `${grossPct}% · ${sharePct}% share`;
+      el.replaceChildren(
+        h('span', { text: `${grossPct}%` }),
+        h('span', { className: 'sleeve-stat-share', text: `${sharePct}% share` })
+      );
+    } else {
+      el.replaceChildren(h('span', { text: `${grossPct}%` }));
     }
-    return `${grossPct}%`;
   };
-  setTxt('sleeve-s1-weight', fmtSleeveBox(s1Gross));
-  setTxt('sleeve-s2-weight', fmtSleeveBox(s2Gross));
-  setTxt('sleeve-s3-weight', fmtSleeveBox(s3Gross));
-  setTxt('sleeve-s4-weight', fmtSleeveBox(s4Gross));
+  paintSleeveBox('sleeve-s1-weight', s1Gross);
+  paintSleeveBox('sleeve-s2-weight', s2Gross);
+  paintSleeveBox('sleeve-s3-weight', s3Gross);
+  paintSleeveBox('sleeve-s4-weight', s4Gross);
+  paintSleeveBox('sleeve-s5-weight', s5Gross);
 }
 
 function applyDashboardPayload(dash, forceConfig = false) {

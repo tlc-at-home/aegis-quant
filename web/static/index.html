@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AEGIS QUANT v2.2 // Hyperliquid L1 Multi-Sleeve Real-Time Quantitative Terminal</title>
+  <title>AEGIS QUANT v3.1.1 // Hyperliquid L1 Multi-Sleeve Real-Time Quantitative Terminal</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -22,7 +22,7 @@
        ======================================================================== -->
   <header class="top-telemetry-bar">
     <div class="brand-cluster">
-      <div class="brand-emblem" title="Aegis Quant v2.2 Autonomous Engine">
+      <div class="brand-emblem" title="Aegis Quant v3.1.1 Autonomous Engine">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
           <polyline points="12 8 16 12 12 16 8 12 12 8"></polyline>
@@ -31,9 +31,9 @@
       <div class="brand-titles">
         <div class="brand-name">
           AEGIS QUANT
-          <span class="version-pill" id="platform-version-pill">v3.1.0</span>
+          <span class="version-pill" id="platform-version-pill">v3.1.1</span>
         </div>
-        <div class="brand-tagline">Hyperliquid L1 DEX · MariaDB 13.0 InnoDB · 4-Sleeve Event Engine</div>
+        <div class="brand-tagline">Hyperliquid L1 DEX · MariaDB 13.0 InnoDB · 5-Sleeve Event Engine</div>
       </div>
     </div>
 
@@ -53,9 +53,9 @@
         <span id="prio-watch-label">1s PRIORITY WATCH: <strong id="prio-watch-count">0</strong></span>
       </div>
 
-      <div class="t-badge pulse-3s" id="badge-scan-pulse" title="3-Second Full-Exchange 150+ Perp Scanner Loop">
+      <div class="t-badge pulse-3s" id="badge-scan-pulse" title="3-Second Full-Exchange Crypto & TradFi Market Scanner Loop">
         <span class="pulse-dot amber"></span>
-        <span>3s PERP SCANNER: <strong id="scanner-asset-count">0</strong></span>
+        <span>3s SCANNER: <strong id="scanner-asset-count">0</strong></span>
       </div>
 
       <div class="t-badge mode-badge mode-testnet" id="badge-exec-mode" title="Active Execution Routing Mode">
@@ -216,7 +216,7 @@
         <div class="kpi-wallet-strip" id="kpi-wallet-summary" hidden></div>
         <div class="kpi-sub">
           <span id="kpi-tier-badge" class="kpi-tier-badge">⚖️ STANDARD (1.00x)</span>
-          <span id="kpi-eligible-coins">0 Eligible Perps</span>
+          <span id="kpi-eligible-coins">0 Eligible Markets</span>
         </div>
         <div class="kpi-sub kpi-sync-row" id="kpi-equity-sync-sub" hidden></div>
         <progress id="kpi-equity-meter" class="kpi-meter-bar" max="100" value="100"></progress>
@@ -549,6 +549,7 @@
               <span class="legend-item"><span class="legend-swatch swatch-emerald"></span>S2 Trend</span>
               <span class="legend-item"><span class="legend-swatch swatch-amber"></span>S3 Event</span>
               <span class="legend-item"><span class="legend-swatch swatch-violet"></span>S4 Carry Pairs</span>
+              <span class="legend-item"><span class="legend-swatch swatch-pink"></span>S5 TradFi</span>
             </div>
           </div>
         </div>
@@ -559,20 +560,24 @@
         <div class="sleeve-bars-wrap">
           <div class="sleeve-bars-list">
             <div class="sleeve-stat-box s1">
-              <div class="sleeve-stat-name">S1 Carry-Mom</div>
+              <div class="sleeve-stat-name" title="S1 Carry-Momentum">S1 Carry-Mom</div>
               <div class="sleeve-stat-val text-cyan" id="sleeve-s1-weight">0.0%</div>
             </div>
             <div class="sleeve-stat-box s2">
-              <div class="sleeve-stat-name">S2 Trend-Breakout</div>
+              <div class="sleeve-stat-name" title="S2 Trend-Breakout">S2 Trend-Brk</div>
               <div class="sleeve-stat-val text-emerald" id="sleeve-s2-weight">0.0%</div>
             </div>
             <div class="sleeve-stat-box s3">
-              <div class="sleeve-stat-name">S3 Event-Reversion</div>
+              <div class="sleeve-stat-name" title="S3 Event-Reversion">S3 Event-Rev</div>
               <div class="sleeve-stat-val text-amber" id="sleeve-s3-weight">0.0%</div>
             </div>
             <div class="sleeve-stat-box s4">
-              <div class="sleeve-stat-name">S4 Carry Pairs</div>
+              <div class="sleeve-stat-name" title="S4 Funding Carry Pairs">S4 Carry-Prs</div>
               <div class="sleeve-stat-val text-violet" id="sleeve-s4-weight">0.0%</div>
+            </div>
+            <div class="sleeve-stat-box s5">
+              <div class="sleeve-stat-name" title="S5 HIP-3 TradFi Markets">S5 TradFi</div>
+              <div class="sleeve-stat-val text-pink" id="sleeve-s5-weight">0.0%</div>
             </div>
           </div>
         </div>
@@ -992,11 +997,11 @@
     </section>
 
     <!-- ======================================================================
-         MULTI-SLEEVE EXPLORER TABS & 150+ HYPERLIQUID PERP SCANNER
+         MULTI-SLEEVE EXPLORER TABS & HYPERLIQUID MARKET SCANNER
          ====================================================================== -->
     <section class="glass-panel">
       <div class="explorer-tabs-bar">
-        <div class="tab-buttons" role="tablist" aria-label="Multi-sleeve and perp scanner views">
+        <div class="tab-buttons" role="tablist" aria-label="Multi-sleeve and market scanner views">
           <button type="button" class="tab-btn active" id="tab-btn-s1" role="tab" aria-selected="true" tabindex="0" data-tab="s1" title="Sleeve 1: Carry-Momentum &amp; Market-Beta Hedge">
             <span>S1 Carry-Mom</span>
             <span class="tab-count" id="tab-count-s1">0</span>
@@ -1013,8 +1018,12 @@
             <span>S4 Carry Pairs</span>
             <span class="tab-count" id="tab-count-s4">0</span>
           </button>
-          <button type="button" class="tab-btn" id="tab-btn-scanner" role="tab" aria-selected="false" tabindex="-1" data-tab="scanner" title="150+ Hyperliquid Perp Scanner">
-            <span>Perp Scanner</span>
+          <button type="button" class="tab-btn" id="tab-btn-s5" role="tab" aria-selected="false" tabindex="-1" data-tab="s5" title="Sleeve 5: HIP-3 TradFi Markets (xyz:*)">
+            <span>S5 TradFi</span>
+            <span class="tab-count" id="tab-count-s5">0</span>
+          </button>
+          <button type="button" class="tab-btn" id="tab-btn-scanner" role="tab" aria-selected="false" tabindex="-1" data-tab="scanner" title="Hyperliquid Crypto &amp; TradFi Market Scanner">
+            <span>Market Scanner</span>
             <span class="tab-count" id="tab-count-scanner">0</span>
           </button>
           <button type="button" class="tab-btn" id="tab-btn-console" role="tab" aria-selected="false" tabindex="-1" data-tab="console" title="Order Audit &amp; Telemetry Console">
@@ -1471,11 +1480,133 @@
         </div>
       </div>
 
-      <!-- TAB 5: Full 150+ Hyperliquid Perp Scanner -->
+      <!-- TAB 5: Sleeve 5 HIP-3 TradFi Markets (xyz:*) -->
+      <div class="tab-pane" id="tab-pane-s5" role="tabpanel" aria-labelledby="tab-btn-s5" hidden>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="caption-sleeve-s5">
+          <table class="quant-table" id="table-sleeve-s5" data-vt="true">
+            <caption id="caption-sleeve-s5" class="visually-hidden">Sleeve 5 HIP-3 TradFi Markets</caption>
+            <thead>
+              <tr>
+                <th scope="col" data-sort-key="symbol" data-type="string">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Symbol</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="mark_price" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Mark Price</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="day_volume_usdc" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>24h Volume</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="open_interest_usdc" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Open Interest</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="funding_rate_hourly" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Funding / Hr</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="funding_apr_pct" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Funding APR</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="is_core_eligible" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Eligibility</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="direction" data-type="string">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Direction</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="event_trigger" data-type="string">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Trigger</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="w_s5_tradfi" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>S5 Weight</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="target_weight" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Net Target</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-sort-key="current_weight" data-type="number">
+                  <button type="button" class="sort-btn" commandfor="table-sleeve-s5" command="--sort" aria-description="Sortable">
+                    <span>Current Wt</span>
+                    <svg class="sort-icon" width="11" height="13" aria-hidden="true" focusable="false">
+                      <use class="sort-asc" href="#aegis-sort-up"></use>
+                      <use class="sort-desc" href="#aegis-sort-down"></use>
+                    </svg>
+                  </button>
+                </th>
+              </tr>
+            </thead>
+            <tbody id="tbody-sleeve-s5"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 6: Full Hyperliquid Crypto & TradFi Market Scanner -->
       <div class="tab-pane" id="tab-pane-scanner" role="tabpanel" aria-labelledby="tab-btn-scanner" hidden>
         <div class="table-scroll" tabindex="0" role="region" aria-labelledby="caption-perp-scanner">
           <table class="quant-table" id="table-perp-scanner">
-            <caption id="caption-perp-scanner" class="visually-hidden">Hyperliquid Perp Scanner</caption>
+            <caption id="caption-perp-scanner" class="visually-hidden">Hyperliquid Market Scanner</caption>
             <thead>
               <tr>
                 <th scope="col" data-sort-key="symbol" data-type="string">
@@ -1575,7 +1706,7 @@
         </div>
       </div>
 
-      <!-- TAB 6: Live Order Audit & Telemetry Console -->
+      <!-- TAB 7: Live Order Audit & Telemetry Console -->
       <div class="tab-pane" id="tab-pane-console" role="tabpanel" aria-labelledby="tab-btn-console" hidden>
         <div class="audit-telemetry-split">
           <div>
@@ -1666,14 +1797,14 @@
         </div>
       </div>
 
-      <!-- TAB 7: System Config & Encrypted Vault -->
+      <!-- TAB 8: System Config & Encrypted Vault -->
       <div class="tab-pane" id="tab-pane-config" role="tabpanel" aria-labelledby="tab-btn-config" hidden>
         <div class="config-toolbar config-toolbar-spaced">
           <div class="config-category-pills" id="tab-config-cat-pills">
             <button type="button" class="cfg-cat-btn active" data-cat="all">All Settings</button>
             <button type="button" class="cfg-cat-btn" data-cat="risk">Risk & Leverage</button>
             <button type="button" class="cfg-cat-btn" data-cat="execution">Execution & Chaser</button>
-            <button type="button" class="cfg-cat-btn" data-cat="sleeves">Sleeves S1/S2/S3/S4</button>
+            <button type="button" class="cfg-cat-btn" data-cat="sleeves">Sleeves S1–S5</button>
             <button type="button" class="cfg-cat-btn" data-cat="alerts">Alerts & Telegram</button>
             <button type="button" class="cfg-cat-btn" data-cat="wallet">Wallet & Vault</button>
           </div>
@@ -1769,7 +1900,7 @@
             <button type="button" class="cfg-cat-btn active" data-cat="all">All Settings</button>
             <button type="button" class="cfg-cat-btn" data-cat="risk">Risk & Leverage</button>
             <button type="button" class="cfg-cat-btn" data-cat="execution">Execution & Chaser</button>
-            <button type="button" class="cfg-cat-btn" data-cat="sleeves">Sleeves S1/S2/S3/S4</button>
+            <button type="button" class="cfg-cat-btn" data-cat="sleeves">Sleeves S1–S5</button>
             <button type="button" class="cfg-cat-btn" data-cat="alerts">Alerts & Telegram</button>
             <button type="button" class="cfg-cat-btn" data-cat="wallet">Wallet & Vault</button>
           </div>
@@ -2158,7 +2289,7 @@
               <input type="radio" id="run-mode-opt-active" name="run_mode" value="ACTIVE" checked />
               <label for="run-mode-opt-active">
                 <span class="vault-radio-title">🟢 ACTIVE — Autonomous Multi-Sleeve Trading</span>
-                <span class="vault-radio-desc">Full 1s SL/TP surveillance, 3s perp scanner, signal exits, and new maker-chaser entries enabled.</span>
+                <span class="vault-radio-desc">Full 1s SL/TP surveillance, 3s market scanner, signal exits, and new maker-chaser entries enabled.</span>
               </label>
             </div>
 
@@ -2166,7 +2297,7 @@
               <input type="radio" id="run-mode-opt-drain" name="run_mode" value="DRAIN" />
               <label for="run-mode-opt-drain">
                 <span class="vault-radio-title">🟡 DRAIN — Graceful Wind-Down (Recommended Pause)</span>
-                <span class="vault-radio-desc">Cancels resting WORKING entry orders immediately and blocks new entries; lets OPEN positions exit via S1/S2/S3/S4 signals or 1s SL/TP.</span>
+                <span class="vault-radio-desc">Cancels resting WORKING entry orders immediately and blocks new entries; lets OPEN positions exit via S1–S5 signals or 1s SL/TP.</span>
               </label>
             </div>
 

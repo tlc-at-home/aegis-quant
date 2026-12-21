@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — SYSTEM CONFIGURATION VAULT & FORENSIC CATEGORY MAPPING
+   AEGIS QUANT v3.1.1 — SYSTEM CONFIGURATION VAULT & FORENSIC CATEGORY MAPPING
    ============================================================================ */
 
 import {
@@ -67,6 +67,10 @@ const PRIORITY_CONFIG_KEYS = [
   'dynamic_sleeve_shrinkage',
   'enable_carry_sleeve',
   's4_carry_budget',
+  'enable_hip3_xyz_tradfi',
+  'tradfi_max_positions',
+  'tradfi_signal_mode',
+  'tradfi_min_open_interest_usdc',
   'carry_max_pairs',
   'carry_min_spread_bps',
   'carry_min_hold_edge_mult',
@@ -122,10 +126,14 @@ export function classifyConfigKeyCategory(key) {
   }
   if (
     k === 'enable_carry_sleeve' ||
+    k === 'enable_hip3_xyz_tradfi' ||
+    k.startsWith('hip3_') ||
+    k.startsWith('tradfi_') ||
     k.startsWith('s1_') ||
     k.startsWith('s2_') ||
     k.startsWith('s3_') ||
     k.startsWith('s4_') ||
+    k.startsWith('s5_') ||
     k.startsWith('carry_') ||
     k === 'enable_funding_forecast_model' ||
     k === 'enable_dynamic_sleeve_allocation' ||

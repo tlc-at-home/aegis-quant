@@ -5,7 +5,7 @@
 
 use aegis_core::{
     format_ms_human_utc, normalize_hyperliquid_symbol, now_ms, HeldAssetView, OrderSide,
-    OrderedAssetView, PortfolioSnapshot, RiskTier,
+    OrderedAssetView, PortfolioSnapshot, RiskTier, PLATFORM_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -255,7 +255,7 @@ pub fn format_order_filled_open_html(alert: &OrderFilledOpenAlert) -> String {
     });
 
     format!(
-        "🟢 <b>AEGIS v2.0 // ORDER FILLED (OPEN)</b>\n\
+        "🟢 <b>AEGIS v{PLATFORM_VERSION} // ORDER FILLED (OPEN)</b>\n\
 ━━━━━━━━━━━━━━━━━━━━━━\n\
 <b>Asset:</b> <code>{safe_symbol}</code>  |  <b>Side:</b> <code>{side_badge}</code>\n\
 <b>Risk Tier:</b> <code>{tier_badge}</code>\n\
@@ -363,7 +363,7 @@ pub fn format_working_order_placed_html(alert: &WorkingOrderPlacedAlert) -> Stri
     });
 
     format!(
-        "🟡 <b>AEGIS v2.0 // WORKING ORDER (RESERVED)</b>\n\
+        "🟡 <b>AEGIS v{PLATFORM_VERSION} // WORKING ORDER (RESERVED)</b>\n\
 ━━━━━━━━━━━━━━━━━━━━━━\n\
 <b>Asset:</b> <code>{safe_symbol}</code>  |  <b>Side:</b> <code>{side_badge}</code>\n\
 <b>Risk Tier:</b> <code>{tier_badge}</code>\n\
@@ -436,7 +436,7 @@ pub fn format_position_closed_html(alert: &PositionClosedAlert) -> String {
     });
 
     format!(
-        "🔴 <b>AEGIS v2.0 // POSITION CLOSED &amp; COOLDOWN</b>\n\
+        "🔴 <b>AEGIS v{PLATFORM_VERSION} // POSITION CLOSED &amp; COOLDOWN</b>\n\
 ━━━━━━━━━━━━━━━━━━━━━━\n\
 <b>Asset:</b> <code>{safe_symbol}</code>  |  <b>Side:</b> <code>{side_badge}</code>\n\
 <b>Exit Reason:</b> <code>{safe_reason}</code>\n\
@@ -488,7 +488,7 @@ pub fn format_cutover_reconcile_html(alert: &CutoverReconcileAlert) -> String {
     });
 
     format!(
-        "⚡ <b>AEGIS v2.0 // LIVE TELEMETRY &amp; CUTOVER VERIFIED</b>\n\
+        "⚡ <b>AEGIS v{PLATFORM_VERSION} // LIVE TELEMETRY &amp; CUTOVER VERIFIED</b>\n\
 ━━━━━━━━━━━━━━━━━━━━━━\n\
 <b>Mode:</b> <code>{safe_mode}</code>  |  <b>DB:</b> <code>MariaDB {safe_db}</code>\n\
 <b>Risk Tier:</b> <code>{tier_badge}</code>\n\
@@ -502,7 +502,7 @@ Total Equity : {eq} USDC\n\
 Avail Cash   : {avail} USDC\n\
 </pre>\n\
 <b>Active Views:</b> <code>7/7 v_assets_* SQL Views Verified</code>\n\
-⏱ <i>{ts_str} · Aegis Quant v2.0 Online</i>",
+⏱ <i>{ts_str} · Aegis Quant v{PLATFORM_VERSION} Online</i>",
         perps = alert.discovered_perps,
         canc = alert.cancelled_legacy_orders,
         closed = alert.closed_legacy_positions,
@@ -539,7 +539,7 @@ pub fn format_system_test_alert_html(alert: &SystemTestAlert) -> String {
     });
 
     format!(
-        "⚡ <b>AEGIS v2.0 // LIVE TELEMETRY &amp; CUTOVER VERIFIED</b>\n\
+        "⚡ <b>AEGIS v{PLATFORM_VERSION} // LIVE TELEMETRY &amp; CUTOVER VERIFIED</b>\n\
 ━━━━━━━━━━━━━━━━━━━━━━\n\
 <b>Mode:</b> <code>{safe_mode}</code>  |  <b>DB:</b> <code>MariaDB {safe_db}</code>\n\
 <b>Risk Tier:</b> <code>{tier_badge}</code>\n\
@@ -744,7 +744,9 @@ mod tests {
             timestamp_ms: 1795053912000,
         };
         let html = format_order_filled_open_html(&alert);
-        assert!(html.contains("🟢 <b>AEGIS v2.0 // ORDER FILLED (OPEN)</b>"));
+        assert!(html.contains(&format!(
+            "🟢 <b>AEGIS v{PLATFORM_VERSION} // ORDER FILLED (OPEN)</b>"
+        )));
         assert!(html.contains("<b>Asset:</b> <code>SOL-USDC</code>"));
         assert!(html.contains("<b>Side:</b> <code>LONG 📈</code>"));
         assert!(html.contains("<b>Risk Tier:</b> <code>🔥 EXTREME (1.85x)</code>"));
@@ -780,7 +782,9 @@ mod tests {
             timestamp_ms: 1795053912000,
         };
         let w_html = format_working_order_placed_html(&working);
-        assert!(w_html.contains("🟡 <b>AEGIS v2.0 // WORKING ORDER (RESERVED)</b>"));
+        assert!(w_html.contains(&format!(
+            "🟡 <b>AEGIS v{PLATFORM_VERSION} // WORKING ORDER (RESERVED)</b>"
+        )));
         assert!(w_html.contains("Reserved     : $4,622.50 USDC (WORKING)"));
 
         let closed = PositionClosedAlert {
@@ -797,7 +801,9 @@ mod tests {
             timestamp_ms: 1795053912000,
         };
         let c_html = format_position_closed_html(&closed);
-        assert!(c_html.contains("🔴 <b>AEGIS v2.0 // POSITION CLOSED &amp; COOLDOWN</b>"));
+        assert!(c_html.contains(&format!(
+            "🔴 <b>AEGIS v{PLATFORM_VERSION} // POSITION CLOSED &amp; COOLDOWN</b>"
+        )));
         assert!(c_html.contains("Realized PnL : +$105.00 USDC"));
         assert!(c_html.contains("STOP_OUT (1800s / 30m)"));
 
@@ -816,7 +822,9 @@ mod tests {
             timestamp_ms: 1795053912000,
         };
         let s_html = format_system_test_alert_html(&sys);
-        assert!(s_html.contains("⚡ <b>AEGIS v2.0 // LIVE TELEMETRY &amp; CUTOVER VERIFIED</b>"));
+        assert!(s_html.contains(&format!(
+            "⚡ <b>AEGIS v{PLATFORM_VERSION} // LIVE TELEMETRY &amp; CUTOVER VERIFIED</b>"
+        )));
         assert!(s_html.contains("MariaDB 13.0.2-MariaDB"));
     }
 }
