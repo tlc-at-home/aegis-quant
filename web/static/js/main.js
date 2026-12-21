@@ -96,7 +96,7 @@ function renderHealthAndTopBar(health, dash) {
   const platformVer =
     (health && health.platform_version) ||
     (activeDash && activeDash.platform_version) ||
-    '3.0.0';
+    '3.1.0';
   const verPill = getEl('platform-version-pill');
   if (verPill) verPill.textContent = `v${platformVer}`;
 

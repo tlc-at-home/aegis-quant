@@ -607,6 +607,15 @@ pub struct BarCloseCache {
     pub(crate) corr_cache_asset_ids: Vec<i64>,
     #[serde(skip)]
     pub(crate) corr_map: HashMap<(i64, i64), f64>,
+    /// Isolated trailing pairwise return correlations for HIP-3 TradFi Sleeve 5.
+    #[serde(skip)]
+    pub(crate) tradfi_corr_cache_ts_ms: i64,
+    #[serde(skip)]
+    pub(crate) tradfi_corr_cache_lookback_days: u32,
+    #[serde(skip)]
+    pub(crate) tradfi_corr_cache_asset_ids: Vec<i64>,
+    #[serde(skip)]
+    pub(crate) tradfi_corr_map: HashMap<(i64, i64), f64>,
 }
 
 /// Per-leg Sleeve 4 carry state tracked across cycles so held legs can be recognised and exited
@@ -643,6 +652,10 @@ impl BarCloseCache {
         self.regime_confirm = RegimeConfirmState::default();
         self.oi_history.clear();
         self.carry_pair_state.clear();
+        self.tradfi_corr_cache_ts_ms = 0;
+        self.tradfi_corr_cache_lookback_days = 0;
+        self.tradfi_corr_cache_asset_ids.clear();
+        self.tradfi_corr_map.clear();
     }
 
     /// Records an open-interest observation for `asset_id` into its rolling 24h history.

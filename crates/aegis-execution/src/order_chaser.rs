@@ -26,14 +26,14 @@ use aegis_core::hl_parse::{
 };
 use aegis_core::indicators::compute_one_tick_bps_opt;
 use aegis_core::{
-    now_ms, parse_hl_f64, round_dp, AegisError, ConfigMap, ExchangeAsset, OrderFsmState, OrderSide,
-    OrderedAssetView, PositionStatus, Result,
+    is_hip3_tradfi_coin, now_ms, parse_hl_f64, round_dp, AegisError, ConfigMap, ExchangeAsset,
+    HeldAssetView, OrderFsmState, OrderSide, OrderedAssetView, PositionStatus, Result,
 };
 use aegis_db::{DatabaseManager, WorkingOrderInput};
 use aegis_risk::{
     compute_initial_protective_stop, compute_initial_take_profit, RiskEngine, RiskLimitsConfig,
 };
-use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR};
+use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR, TRIGGER_TRADFI_REV_CARRY};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -561,6 +561,67 @@ pub enum ChaseStepOutcome {
     },
 }
 
+pub(crate) fn resolve_order_sleeve_limits(
+    base_limits: &RiskLimitsConfig,
+    is_chop: bool,
+    is_carry: bool,
+    is_tradfi: bool,
+) -> RiskLimitsConfig {
+    if is_chop {
+        base_limits.for_chop_carry_rv()
+    } else if is_carry {
+        base_limits.for_carry_pair()
+    } else if is_tradfi {
+        base_limits.for_tradfi_sleeve()
+    } else {
+        base_limits.clone()
+    }
+}
+
+pub(crate) fn partition_active_order_asset_ids(
+    held: &[HeldAssetView],
+    ordered: &[OrderedAssetView],
+) -> (HashSet<i64>, HashSet<i64>) {
+    let mut crypto_ids: HashSet<i64> = HashSet::new();
+    let mut tradfi_ids: HashSet<i64> = HashSet::new();
+    for h in held {
+        if is_hip3_tradfi_coin(&h.symbol) {
+            tradfi_ids.insert(h.asset_id);
+        } else {
+            crypto_ids.insert(h.asset_id);
+        }
+    }
+    for o in ordered {
+        if is_hip3_tradfi_coin(&o.symbol) {
+            tradfi_ids.insert(o.asset_id);
+        } else {
+            crypto_ids.insert(o.asset_id);
+        }
+    }
+    (crypto_ids, tradfi_ids)
+}
+
+pub(crate) fn check_partitioned_working_slot_cap(
+    is_tradfi: bool,
+    crypto_active: usize,
+    tradfi_active: usize,
+    max_open_positions: usize,
+    tradfi_max_positions: usize,
+) -> Result<()> {
+    if is_tradfi {
+        if tradfi_active >= tradfi_max_positions {
+            return Err(AegisError::Validation(format!(
+                "TRADFI_MAX_POSITIONS_REACHED: active={tradfi_active} >= tradfi_max_positions={tradfi_max_positions}"
+            )));
+        }
+    } else if crypto_active >= max_open_positions {
+        return Err(AegisError::Validation(format!(
+            "MAX_OPEN_POSITIONS_REACHED: active={crypto_active} >= max_open_positions={max_open_positions}"
+        )));
+    }
+    Ok(())
+}
+
 /// 1-Second Maker Limit Chaser managing `WORKING` -> `OPEN` transitions.
 #[derive(Clone)]
 pub struct OrderChaser {
@@ -571,6 +632,7 @@ pub struct OrderChaser {
     working_entry_urgencies: Arc<Mutex<HashMap<i64, EntryUrgency>>>,
     working_chop_positions: Arc<Mutex<HashSet<i64>>>,
     working_carry_positions: Arc<Mutex<HashSet<i64>>>,
+    working_tradfi_positions: Arc<Mutex<HashSet<i64>>>,
     working_scale_oids: Arc<Mutex<HashMap<i64, Vec<u64>>>>,
     asset_failure_counters: Arc<Mutex<HashMap<i64, AssetFailureCounters>>>,
     scale_in_anchors: Arc<Mutex<HashMap<i64, (f64, i64)>>>,
@@ -588,6 +650,7 @@ impl OrderChaser {
             working_entry_urgencies: Arc::new(Mutex::new(HashMap::new())),
             working_chop_positions: Arc::new(Mutex::new(HashSet::new())),
             working_carry_positions: Arc::new(Mutex::new(HashSet::new())),
+            working_tradfi_positions: Arc::new(Mutex::new(HashSet::new())),
             working_scale_oids: Arc::new(Mutex::new(HashMap::new())),
             asset_failure_counters: Arc::new(Mutex::new(HashMap::new())),
             scale_in_anchors: Arc::new(Mutex::new(HashMap::new())),
@@ -620,6 +683,24 @@ impl OrderChaser {
                 == Some(TRIGGER_CARRY_PAIR)
     }
 
+    fn is_tradfi_position(
+        &self,
+        position_id: i64,
+        coin_or_symbol: Option<&str>,
+        reason_hint: Option<&str>,
+    ) -> bool {
+        reason_hint == Some(TRIGGER_TRADFI_REV_CARRY)
+            || coin_or_symbol.is_some_and(is_hip3_tradfi_coin)
+            || self.working_tradfi_positions.lock().contains(&position_id)
+            || self
+                .db
+                .get_position_entry_reason(position_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(TRIGGER_TRADFI_REV_CARRY)
+    }
+
     /// Registers all accepted Hyperliquid rung OIDs for a multi-rung `v2-scale-*` `WORKING` order.
     pub fn register_scale_order_oids(&self, position_id: i64, oids: Vec<u64>) {
         let mut clean = Vec::with_capacity(oids.len());
@@ -643,6 +724,7 @@ impl OrderChaser {
         self.working_entry_urgencies.lock().remove(&position_id);
         self.working_chop_positions.lock().remove(&position_id);
         self.working_carry_positions.lock().remove(&position_id);
+        self.working_tradfi_positions.lock().remove(&position_id);
         self.working_scale_oids.lock().remove(&position_id);
     }
 
@@ -813,6 +895,11 @@ impl OrderChaser {
         };
         let prosp_qty = ordered.requested_quantity.max(0.0);
         let prosp_notional = est_fill_px * prosp_qty;
+        let is_chop = self.is_chop_position(ordered.position_id, None);
+        let is_carry = !is_chop && self.is_carry_position(ordered.position_id, None);
+        let is_tradfi = !is_chop
+            && !is_carry
+            && self.is_tradfi_position(ordered.position_id, Some(&asset.coin), None);
         let prosp_stop_px = if stored_stop.is_finite()
             && stored_stop > 0.0
             && match side {
@@ -820,25 +907,25 @@ impl OrderChaser {
                 OrderSide::Short => stored_stop > est_fill_px,
             } {
             stored_stop
-        } else if self.is_chop_position(ordered.position_id, None) {
-            let chop_limits = risk.limits.for_chop_carry_rv();
-            compute_initial_protective_stop(side, est_fill_px, None, eff_tick, &chop_limits)
-        } else if self.is_carry_position(ordered.position_id, None) {
-            let carry_limits = risk.limits.for_carry_pair();
-            compute_initial_protective_stop(side, est_fill_px, None, eff_tick, &carry_limits)
         } else {
-            let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
-                &self.db,
-                asset.id,
-                cfg,
-                est_fill_px,
-                risk.limits.protective_stop_default_pct,
-            );
-            compute_initial_protective_stop(side, est_fill_px, atr_opt, eff_tick, &risk.limits)
+            let eff_limits =
+                resolve_order_sleeve_limits(&risk.limits, is_chop, is_carry, is_tradfi);
+            let atr_opt = if is_chop || is_carry {
+                None
+            } else {
+                crate::engine::resolve_signal_matched_atr_from_db_with_tradfi(
+                    &self.db,
+                    asset.id,
+                    cfg,
+                    est_fill_px,
+                    eff_limits.protective_stop_default_pct,
+                    is_tradfi,
+                )
+            };
+            compute_initial_protective_stop(side, est_fill_px, atr_opt, eff_tick, &eff_limits)
         };
         let prosp_stop_risk = (est_fill_px - prosp_stop_px).abs() * prosp_qty;
-        let mut heat_risks: Vec<f64> = exp.stop_risk_by_asset.values().copied().collect();
-        heat_risks.push(prosp_stop_risk);
+        let heat_risks = exp.partitioned_heat_risks(is_tradfi, prosp_stop_risk);
         risk.check_portfolio_heat_and_gross_at_fill_with_risks(
             eff_equity,
             exp.total_gross_notional_usdc + prosp_notional,
@@ -871,6 +958,9 @@ impl OrderChaser {
             .lock()
             .retain(|pid| active_working_ids.contains(pid));
         self.working_carry_positions
+            .lock()
+            .retain(|pid| active_working_ids.contains(pid));
+        self.working_tradfi_positions
             .lock()
             .retain(|pid| active_working_ids.contains(pid));
         self.working_scale_oids
@@ -1012,6 +1102,11 @@ impl OrderChaser {
         req: &NewWorkingOrderRequest,
         pair_group_id: Option<&str>,
     ) -> Result<i64> {
+        let is_chop_entry = req.reason == TRIGGER_CHOP_CARRY_RV_PAIR;
+        let is_carry_entry = !is_chop_entry && req.reason == TRIGGER_CARRY_PAIR;
+        let is_tradfi_entry = !is_chop_entry
+            && !is_carry_entry
+            && (req.reason == TRIGGER_TRADFI_REV_CARRY || is_hip3_tradfi_coin(&req.asset.coin));
         let (cfg, ccfg, is_live_exchange, ref_mid, tick, qty, limits, scale_in_open_pos) = {
             let _guard = acquire_execution_lock();
             if self.db.is_asset_in_cooldown(req.asset.id)? {
@@ -1045,23 +1140,22 @@ impl OrderChaser {
             let cfg = self.db.load_config()?;
             let ccfg = ChaserConfig::from_config(&cfg);
             let max_open_positions = cfg.get_usize("max_open_positions", 6).max(1);
+            let tradfi_max_positions = cfg.get_usize("tradfi_max_positions", 3).max(1);
             let min_entry_interval_sec = cfg.get_i64("min_entry_interval_sec", 150).max(0);
 
-            // R14-H1: Count distinct active assets (OPEN U WORKING) regardless of cap_epoch_ms.
-            let mut active_asset_ids: HashSet<i64> = self
-                .db
-                .get_assets_held()?
-                .into_iter()
-                .map(|h| h.asset_id)
-                .collect();
-            for o in self.db.get_assets_ordered()? {
-                active_asset_ids.insert(o.asset_id);
-            }
-            let total_active = active_asset_ids.len();
-            if !req.is_scale_in && total_active >= max_open_positions {
-                return Err(AegisError::Validation(format!(
-                    "MAX_OPEN_POSITIONS_REACHED: active={total_active} >= max_open_positions={max_open_positions}"
-                )));
+            // R14-H1: Count distinct active assets (OPEN U WORKING) partitioned by crypto vs HIP-3 TradFi pool.
+            let held_rows = self.db.get_assets_held()?;
+            let ordered_rows = self.db.get_assets_ordered()?;
+            let (active_crypto_ids, active_tradfi_ids) =
+                partition_active_order_asset_ids(&held_rows, &ordered_rows);
+            if !req.is_scale_in {
+                check_partitioned_working_slot_cap(
+                    is_tradfi_entry,
+                    active_crypto_ids.len(),
+                    active_tradfi_ids.len(),
+                    max_open_positions,
+                    tradfi_max_positions,
+                )?;
             }
 
             if min_entry_interval_sec > 0 && !req.bypass_entry_interval {
@@ -1105,13 +1199,12 @@ impl OrderChaser {
             }
 
             let base_limits = RiskLimitsConfig::from_config_map(&cfg);
-            let limits = if req.reason == TRIGGER_CHOP_CARRY_RV_PAIR {
-                base_limits.for_chop_carry_rv()
-            } else if req.reason == TRIGGER_CARRY_PAIR {
-                base_limits.for_carry_pair()
-            } else {
-                base_limits
-            };
+            let limits = resolve_order_sleeve_limits(
+                &base_limits,
+                is_chop_entry,
+                is_carry_entry,
+                is_tradfi_entry,
+            );
             let is_live_exchange = crate::engine::is_live_exchange_active(&self.db, &cfg);
             (
                 cfg,
@@ -1125,12 +1218,10 @@ impl OrderChaser {
             )
         };
 
-        let is_chop_entry = req.reason == TRIGGER_CHOP_CARRY_RV_PAIR;
-        let is_carry_entry = !is_chop_entry && req.reason == TRIGGER_CARRY_PAIR;
         let atr_opt = if is_chop_entry || is_carry_entry {
             None
         } else {
-            crate::engine::resolve_signal_matched_atr_unlocked(
+            crate::engine::resolve_signal_matched_atr_unlocked_with_tradfi(
                 &self.db,
                 &self.http,
                 Some(&req.asset),
@@ -1138,6 +1229,7 @@ impl OrderChaser {
                 &cfg,
                 ref_mid,
                 limits.protective_stop_default_pct,
+                is_tradfi_entry,
             )
         };
         if let Some(ref open_pos) = scale_in_open_pos {
@@ -1437,8 +1529,10 @@ impl OrderChaser {
                 .insert(pos_id, req.entry_urgency);
             if is_chop_entry {
                 self.working_chop_positions.lock().insert(pos_id);
-            } else if req.reason == TRIGGER_CARRY_PAIR {
+            } else if is_carry_entry {
                 self.working_carry_positions.lock().insert(pos_id);
+            } else if is_tradfi_entry {
+                self.working_tradfi_positions.lock().insert(pos_id);
             }
             let _ = self.db.record_position_entry_timestamp_ms(now_ms());
             let _ = self.db.set_asset_priority_watch(req.asset.id, true);
@@ -3663,18 +3757,20 @@ impl OrderChaser {
     ) -> Result<(f64, f64)> {
         let is_chop_entry = self.is_chop_position(position_id, Some(reason));
         let is_carry_entry = !is_chop_entry && self.is_carry_position(position_id, Some(reason));
+        let is_tradfi_entry = !is_chop_entry
+            && !is_carry_entry
+            && self.is_tradfi_position(position_id, Some(&asset.coin), Some(reason));
         let base_limits = RiskLimitsConfig::from_config_map(cfg);
-        let limits = if is_chop_entry {
-            base_limits.for_chop_carry_rv()
-        } else if is_carry_entry {
-            base_limits.for_carry_pair()
-        } else {
-            base_limits
-        };
+        let limits = resolve_order_sleeve_limits(
+            &base_limits,
+            is_chop_entry,
+            is_carry_entry,
+            is_tradfi_entry,
+        );
         let atr_opt = if is_chop_entry || is_carry_entry {
             None
         } else {
-            crate::engine::resolve_signal_matched_atr_unlocked(
+            crate::engine::resolve_signal_matched_atr_unlocked_with_tradfi(
                 &self.db,
                 &self.http,
                 Some(asset),
@@ -3682,6 +3778,7 @@ impl OrderChaser {
                 cfg,
                 fill_price,
                 limits.protective_stop_default_pct,
+                is_tradfi_entry,
             )
         };
         let eff_tick = effective_hl_tick_size(fill_price, asset.tick_size, asset.sz_decimals)
@@ -6408,5 +6505,140 @@ mod tests {
             vec![vec![9200, 9201, 9202, 9203]]
         );
         assert_eq!(*order_submissions.lock(), 0);
+    }
+
+    #[test]
+    fn test_s5_order_chaser_partitioned_slots_and_tradfi_limits_parity() {
+        let mk_held = |pid: i64, aid: i64, sym: &str| HeldAssetView {
+            position_id: pid,
+            asset_id: aid,
+            symbol: sym.to_string(),
+            coin: sym.trim_end_matches("-USDC").to_string(),
+            client_order_id: format!("coid-{pid}"),
+            side: "LONG".to_string(),
+            quantity: 1.0,
+            committed_notional_usdc: 100.0,
+            portfolio_weight: 0.01,
+            entry_price: 100.0,
+            mark_price: 100.0,
+            protective_stop_px: 98.0,
+            entry_r0: 2.0,
+            protective_stop_oid: None,
+            stop_distance_pct: Some(2.0),
+            take_profit_px: 104.0,
+            take_profit_oid: None,
+            tp_distance_pct: Some(4.0),
+            highest_price_seen: 100.0,
+            lowest_price_seen: 100.0,
+            unrealized_pnl_usdc: 0.0,
+            unrealized_pnl_pct: 0.0,
+            realized_pnl_usdc: 0.0,
+            funding_accrued_usdc: 0.0,
+            fees_paid_usdc: 0.0,
+            s1_weight_contrib: 0.01,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
+            latest_target_weight: 0.01,
+            latest_delta_weight: 0.0,
+            created_at_ms: 1_700_000_000_000,
+            opened_at_ms: Some(1_700_000_000_000),
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let mk_ord = |pid: i64, aid: i64, sym: &str| OrderedAssetView {
+            position_id: pid,
+            asset_id: aid,
+            symbol: sym.to_string(),
+            coin: sym.trim_end_matches("-USDC").to_string(),
+            client_order_id: format!("coid-{pid}"),
+            exchange_order_id: None,
+            side: "LONG".to_string(),
+            fsm_state: "WORKING_ALO".to_string(),
+            requested_quantity: 1.0,
+            filled_quantity: 0.0,
+            reserved_margin_usdc: 100.0,
+            limit_price: 100.0,
+            mid_price: 100.0,
+            mark_price: 100.0,
+            distance_from_mid_bps: 0.0,
+            protective_stop_px: 98.0,
+            take_profit_px: 104.0,
+            chase_count: 0,
+            s1_weight_contrib: 0.01,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+
+        // 6 full crypto positions -> 7th crypto blocked, but TradFi entry still succeeds
+        let held_full_crypto = vec![
+            mk_held(1, 1, "BTC-USDC"),
+            mk_held(2, 2, "ETH-USDC"),
+            mk_held(3, 3, "SOL-USDC"),
+            mk_held(4, 4, "AVAX-USDC"),
+            mk_held(5, 5, "LINK-USDC"),
+        ];
+        let ord_full_crypto = vec![mk_ord(6, 6, "ARB-USDC")];
+        let (c_ids, t_ids) = partition_active_order_asset_ids(&held_full_crypto, &ord_full_crypto);
+        assert_eq!(c_ids.len(), 6);
+        assert_eq!(t_ids.len(), 0);
+        assert!(check_partitioned_working_slot_cap(false, c_ids.len(), t_ids.len(), 6, 3).is_err());
+        assert!(check_partitioned_working_slot_cap(true, c_ids.len(), t_ids.len(), 6, 3).is_ok());
+
+        // 3 full TradFi positions -> 4th TradFi blocked, but crypto entry still succeeds
+        let held_full_tradfi = vec![
+            mk_held(10, 10, "xyz:NVDA-USDC"),
+            mk_held(11, 11, "xyz:EUR-USDC"),
+        ];
+        let ord_full_tradfi = vec![mk_ord(12, 12, "xyz:GOLD-USDC")];
+        let (c_ids2, t_ids2) =
+            partition_active_order_asset_ids(&held_full_tradfi, &ord_full_tradfi);
+        assert_eq!(c_ids2.len(), 0);
+        assert_eq!(t_ids2.len(), 3);
+        let err =
+            check_partitioned_working_slot_cap(true, c_ids2.len(), t_ids2.len(), 6, 3).unwrap_err();
+        assert!(err.to_string().contains("TRADFI_MAX_POSITIONS_REACHED"));
+        assert!(
+            check_partitioned_working_slot_cap(false, c_ids2.len(), t_ids2.len(), 6, 3).is_ok()
+        );
+
+        // Limits selection parity for TradFi vs crypto
+        let base = RiskLimitsConfig::default();
+        let crypto_limits = resolve_order_sleeve_limits(&base, false, false, false);
+        assert!(!crypto_limits.is_tradfi_sleeve_mode);
+        assert_eq!(
+            crypto_limits.stop_out_cooldown_sec,
+            base.stop_out_cooldown_sec
+        );
+
+        let tradfi_limits = resolve_order_sleeve_limits(&base, false, false, true);
+        assert!(tradfi_limits.is_tradfi_sleeve_mode);
+        assert!(!tradfi_limits.partial_tp_1r_enabled);
+        assert_eq!(tradfi_limits.stop_out_cooldown_sec, 14_400);
+        assert!((tradfi_limits.protective_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((tradfi_limits.take_profit_atr_mult - 12.0).abs() < 1e-12);
+        assert_eq!(tradfi_limits.max_protective_stop_pct, 0.0);
+        assert_eq!(tradfi_limits.max_take_profit_pct, 0.0);
+        assert!((tradfi_limits.breakeven_trigger_r - 1.50).abs() < 1e-12);
+        assert_eq!(tradfi_limits.stagnation_time_stop_hours, 0.0);
+
+        // Explicit tight-config override mode preserves bounded SL/TP, 0.85R BE, and 36h stagnation
+        let mut tight_cfg = ConfigMap::from_defaults();
+        tight_cfg.insert("tradfi_stop_atr_mult", "2.0");
+        tight_cfg.insert("tradfi_max_stop_pct", "0.030");
+        tight_cfg.insert("tradfi_tp_atr_mult", "3.5");
+        tight_cfg.insert("tradfi_max_tp_pct", "0.060");
+        tight_cfg.insert("tradfi_breakeven_trigger_r", "0.85");
+        tight_cfg.insert("tradfi_stagnation_time_stop_hours", "36.0");
+        let tight_base = RiskLimitsConfig::from_config_map(&tight_cfg);
+        let tight_tradfi = resolve_order_sleeve_limits(&tight_base, false, false, true);
+        assert!((tight_tradfi.protective_stop_atr_mult - 2.0).abs() < 1e-12);
+        assert!((tight_tradfi.max_protective_stop_pct - 0.030).abs() < 1e-12);
+        assert!((tight_tradfi.take_profit_atr_mult - 3.5).abs() < 1e-12);
+        assert!((tight_tradfi.max_take_profit_pct - 0.060).abs() < 1e-12);
+        assert!((tight_tradfi.breakeven_trigger_r - 0.85).abs() < 1e-12);
+        assert!((tight_tradfi.stagnation_time_stop_hours - 36.0).abs() < 1e-12);
     }
 }

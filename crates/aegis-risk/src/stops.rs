@@ -52,22 +52,61 @@ fn tick_step(tick_size: f64) -> f64 {
     }
 }
 
-/// Computes Average True Range (ATR) over `period` OHLCV bars with a safe price-fraction floor.
+/// Computes Average True Range (ATR) over `period` OHLCV bars with an explicit price-fraction floor.
 /// Delegates to `aegis_core::indicators::compute_atr` (`R14-M28`).
+pub fn compute_atr_from_bars_with_floor(
+    bars: &[OhlcvBar],
+    period: usize,
+    reference_price: f64,
+    default_pct: f64,
+    floor_pct: f64,
+) -> f64 {
+    let safe_floor = if floor_pct.is_finite() && floor_pct > 0.0 {
+        Some(floor_pct)
+    } else {
+        None
+    };
+    let min_default = match safe_floor {
+        Some(f) if (f - 0.004).abs() <= f64::EPSILON => 0.005,
+        Some(f) => f * 2.2,
+        None => 0.0,
+    };
+    let fallback_pct = if default_pct.is_finite() {
+        default_pct.max(min_default) / 2.2
+    } else {
+        min_default / 2.2
+    };
+    core_compute_atr(
+        bars,
+        period,
+        reference_price,
+        safe_floor,
+        Some(fallback_pct),
+    )
+}
+
+/// Computes Average True Range (ATR) over `period` OHLCV bars with a safe 40 bps price-fraction floor.
+/// Delegates to [`compute_atr_from_bars_with_floor`] (`R14-M28`).
 pub fn compute_atr_from_bars(
     bars: &[OhlcvBar],
     period: usize,
     reference_price: f64,
     default_pct: f64,
 ) -> f64 {
-    let fallback_pct = default_pct.max(0.005) / 2.2;
-    core_compute_atr(
-        bars,
-        period,
-        reference_price,
-        Some(0.004),
-        Some(fallback_pct),
-    )
+    compute_atr_from_bars_with_floor(bars, period, reference_price, default_pct, 0.004)
+}
+
+#[inline]
+fn effective_min_stop_frac(limits: &RiskLimitsConfig) -> f64 {
+    if limits.is_tradfi_sleeve_mode {
+        if limits.tradfi_min_stop_pct.is_finite() {
+            limits.tradfi_min_stop_pct.clamp(0.0005, 0.05)
+        } else {
+            0.0025
+        }
+    } else {
+        0.008
+    }
 }
 
 #[inline]
@@ -123,17 +162,19 @@ pub fn resolve_stop_distance(
             step * 2.0,
         );
     }
-    let min_stop_dist = (ref_px * 0.008).max(step * 2.0);
+    let min_stop_frac = effective_min_stop_frac(limits);
+    let min_stop_dist = (ref_px * min_stop_frac).max(step * 2.0);
     let raw_dist = match atr_opt.filter(|v| v.is_finite() && *v > 0.0) {
         Some(atr) => atr * limits.protective_stop_atr_mult,
         None => ref_px * limits.protective_stop_default_pct,
     };
-    let capped_dist =
-        if limits.max_protective_stop_pct.is_finite() && limits.max_protective_stop_pct > 0.008 {
-            raw_dist.min((ref_px * limits.max_protective_stop_pct).max(min_stop_dist))
-        } else {
-            raw_dist
-        };
+    let capped_dist = if limits.max_protective_stop_pct.is_finite()
+        && limits.max_protective_stop_pct > min_stop_frac
+    {
+        raw_dist.min((ref_px * limits.max_protective_stop_pct).max(min_stop_dist))
+    } else {
+        raw_dist
+    };
     capped_dist.max(min_stop_dist)
 }
 
@@ -162,7 +203,13 @@ pub fn resolve_take_profit_distance(
             step * 4.0,
         );
     }
-    let min_tp_dist = (ref_px * 0.012).max(step * 4.0);
+    let min_stop_frac = effective_min_stop_frac(limits);
+    let min_tp_frac = if limits.is_tradfi_sleeve_mode {
+        min_stop_frac * 1.5
+    } else {
+        0.012
+    };
+    let min_tp_dist = (ref_px * min_tp_frac).max(step * 4.0);
     let stop_dist = resolve_stop_distance(ref_px, atr_opt, tick_size, limits);
     let stop_floor = stop_dist * 1.25;
     let raw_dist = match atr_opt.filter(|v| v.is_finite() && *v > 0.0) {
@@ -170,7 +217,7 @@ pub fn resolve_take_profit_distance(
         None => ref_px * limits.take_profit_default_pct,
     };
     let capped_dist =
-        if limits.max_take_profit_pct.is_finite() && limits.max_take_profit_pct > 0.012 {
+        if limits.max_take_profit_pct.is_finite() && limits.max_take_profit_pct > min_tp_frac {
             raw_dist.min(
                 (ref_px * limits.max_take_profit_pct)
                     .max(min_tp_dist)
@@ -509,13 +556,15 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
     } else {
         0.80
     };
-    let eff_be_dist =
-        if limits.breakeven_trigger_max_pct.is_finite() && limits.breakeven_trigger_max_pct > 0.0 {
-            (be_trigger * r0)
-                .min((entry_price * limits.breakeven_trigger_max_pct).max(entry_price * 0.008))
-        } else {
-            be_trigger * r0
-        };
+    let min_stop_frac = effective_min_stop_frac(limits);
+    let eff_be_dist = if limits.breakeven_trigger_max_pct.is_finite()
+        && limits.breakeven_trigger_max_pct > 0.0
+    {
+        (be_trigger * r0)
+            .min((entry_price * limits.breakeven_trigger_max_pct).max(entry_price * min_stop_frac))
+    } else {
+        be_trigger * r0
+    };
 
     // 3. Stagnation Time-Stop (`P1-Strat`): exit low-MFE drifting positions after `stagnation_time_stop_hours`
     if !limits.is_carry_pair_mode
@@ -2938,5 +2987,438 @@ mod tests {
             ),
         ];
         assert!(evaluate_carry_pair_stops(&bad_price, 0.030).is_empty());
+    }
+
+    #[test]
+    fn test_compute_atr_from_bars_with_floor_and_crypto_40bps_delegation() {
+        // 15 bps true range around 1.1000 (EUR/USD scale)
+        let fx_px = 1.10;
+        let fx_tr = fx_px * 0.0015;
+        let fx_bars: Vec<OhlcvBar> = (0..16)
+            .map(|i| OhlcvBar {
+                id: i + 1,
+                asset_id: 100_001,
+                timestamp_ms: i * 14_400_000,
+                timeframe: "4h".to_string(),
+                open: fx_px,
+                high: fx_px + fx_tr * 0.5,
+                low: fx_px - fx_tr * 0.5,
+                close: fx_px,
+                volume: 1_000_000.0,
+                funding_rate: 0.0,
+                created_at_ms: i * 14_400_000,
+                updated_at_ms: i * 14_400_000,
+            })
+            .collect();
+
+        // Explicit 5 bps floor preserves exact 15 bps ATR for FX (also verifies crate-root re-export)
+        let fx_atr = crate::compute_atr_from_bars_with_floor(&fx_bars, 14, fx_px, 0.020, 0.0005);
+        assert!((fx_atr - fx_tr).abs() < 1e-12, "got {fx_atr}");
+
+        // Legacy compute_atr_from_bars still delegates with crypto 40 bps floor
+        let crypto_floored = compute_atr_from_bars(&fx_bars, 14, fx_px, 0.020);
+        assert!(
+            (crypto_floored - fx_px * 0.004).abs() < 1e-12,
+            "got {crypto_floored}"
+        );
+        assert_eq!(
+            crypto_floored,
+            compute_atr_from_bars_with_floor(&fx_bars, 14, fx_px, 0.020, 0.004)
+        );
+
+        // Empty bars fallback matches default_pct/2.2 and remains identical for crypto floor
+        let empty_crypto = compute_atr_from_bars(&[], 14, 100.0, 0.04);
+        let empty_crypto_explicit = compute_atr_from_bars_with_floor(&[], 14, 100.0, 0.04, 0.004);
+        assert_eq!(empty_crypto, empty_crypto_explicit);
+        assert!((empty_crypto - (100.0 * 0.04 / 2.2)).abs() < 1e-9);
+
+        let empty_small_fx = compute_atr_from_bars_with_floor(&[], 14, 1.10, 0.003, 0.0005);
+        assert!((empty_small_fx - (1.10 * 0.003 / 2.2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_tradfi_sleeve_stops_tp_breakeven_stagnation_and_cooldown() {
+        // A. Default wide trend mode (5.0 ATR SL, 12.0 ATR TP, 0.0 uncapped maxes, 1.50R BE, 0h stag, 25 bps FX floor)
+        let tradfi_wide = RiskLimitsConfig::default().for_tradfi_sleeve();
+        assert!(tradfi_wide.is_tradfi_sleeve_mode);
+        assert!(!tradfi_wide.partial_tp_1r_enabled);
+        assert_eq!(tradfi_wide.max_protective_stop_pct, 0.0);
+        assert_eq!(tradfi_wide.max_take_profit_pct, 0.0);
+        assert_eq!(tradfi_wide.stagnation_time_stop_hours, 0.0);
+
+        // FX with 15 bps ATR at 1.1000: 5.0 * 15 bps = 75 bps stop, 12.0 * 15 bps = 180 bps TP
+        let fx_px = 1.10;
+        let fx_atr = fx_px * 0.0015;
+        let fx_wide_stop = resolve_stop_distance(fx_px, Some(fx_atr), 0.0001, &tradfi_wide);
+        assert!(
+            (fx_wide_stop - fx_px * 0.0075).abs() < 1e-12,
+            "expected 75 bps stop under 5.0x ATR, got {fx_wide_stop}"
+        );
+        let fx_wide_tp = resolve_take_profit_distance(fx_px, Some(fx_atr), 0.0001, &tradfi_wide);
+        assert!(
+            (fx_wide_tp - fx_px * 0.0180).abs() < 1e-12,
+            "expected 180 bps TP under 12.0x ATR, got {fx_wide_tp}"
+        );
+
+        // Ultra-quiet FX (3 bps ATR) still hits TradFi 25 bps floor (not crypto 80 bps) and 37.5 bps TP floor
+        let ultra_quiet_atr = fx_px * 0.0003;
+        assert!(
+            (resolve_stop_distance(fx_px, Some(ultra_quiet_atr), 0.0001, &tradfi_wide)
+                - fx_px * 0.0025)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (resolve_take_profit_distance(fx_px, Some(ultra_quiet_atr), 0.0001, &tradfi_wide)
+                - fx_px * 0.00375)
+                .abs()
+                < 1e-12
+        );
+
+        // High-vol TradFi (2.5% ATR at 100.0): 0.0 max caps leave 12.5% SL and 30.0% TP uncapped
+        assert!((resolve_stop_distance(100.0, Some(2.5), 0.01, &tradfi_wide) - 12.5).abs() < 1e-9);
+        assert!(
+            (resolve_take_profit_distance(100.0, Some(2.5), 0.01, &tradfi_wide) - 30.0).abs()
+                < 1e-9
+        );
+
+        // Missing ATR uses wide TradFi defaults (8.0% stop, 25.0% TP)
+        assert!((resolve_stop_distance(100.0, None, 0.01, &tradfi_wide) - 8.0).abs() < 1e-9);
+        assert!(
+            (resolve_take_profit_distance(100.0, None, 0.01, &tradfi_wide) - 25.0).abs() < 1e-9
+        );
+
+        // Wide mode: 0.85R does NOT trigger breakeven (1.50R gate), and 48h low-MFE does NOT stagnation-exit (0h)
+        let wide_085 = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.85,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.40,
+                highest_price_seen: 100.85,
+                lowest_price_seen: 99.95,
+                atr_opt: Some(0.20),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(48 * 3_600_000),
+                entry_r0: Some(1.00),
+            },
+            &tradfi_wide,
+            false,
+        );
+        assert!(!wide_085.triggered);
+        assert!(!wide_085.stop_ratcheted);
+        assert!(!wide_085.partial_tp_1r_triggered);
+
+        let wide_stag_disabled = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.05,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.40,
+                highest_price_seen: 100.10,
+                lowest_price_seen: 99.80,
+                atr_opt: Some(0.20),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(72 * 3_600_000),
+                entry_r0: Some(1.00),
+            },
+            &tradfi_wide,
+        );
+        assert!(!wide_stag_disabled.triggered);
+
+        // B. Explicit capped/stagnation override mode (2.0 ATR / 3.0% max SL, 3.5 ATR / 6.0% max TP, 0.85R BE, 36h stag)
+        let tradfi = RiskLimitsConfig {
+            tradfi_stop_atr_mult: 2.0,
+            tradfi_stop_default_pct: 0.020,
+            tradfi_max_stop_pct: 0.030,
+            tradfi_min_stop_pct: 0.0025,
+            tradfi_tp_atr_mult: 3.5,
+            tradfi_tp_default_pct: 0.040,
+            tradfi_max_tp_pct: 0.060,
+            tradfi_breakeven_trigger_r: 0.85,
+            tradfi_stagnation_time_stop_hours: 36.0,
+            ..RiskLimitsConfig::default()
+        }
+        .for_tradfi_sleeve();
+
+        // 1. FX with 15 bps ATR at 1.1000: 2.0 * 15 bps = 30 bps stop, 3.5 * 15 bps = 52.5 bps TP
+        let fx_stop_dist = resolve_stop_distance(fx_px, Some(fx_atr), 0.0001, &tradfi);
+        assert!(
+            (fx_stop_dist - fx_px * 0.0030).abs() < 1e-12,
+            "expected ~30 bps stop, got {fx_stop_dist}"
+        );
+        let fx_tp_dist = resolve_take_profit_distance(fx_px, Some(fx_atr), 0.0001, &tradfi);
+        assert!(
+            (fx_tp_dist - fx_px * 0.00525).abs() < 1e-12,
+            "expected 52.5 bps TP, got {fx_tp_dist}"
+        );
+        let fx_long_sl =
+            compute_initial_protective_stop(OrderSide::Long, fx_px, Some(fx_atr), 0.0001, &tradfi);
+        let fx_short_sl =
+            compute_initial_protective_stop(OrderSide::Short, fx_px, Some(fx_atr), 0.0001, &tradfi);
+        assert!((fx_long_sl - 1.0967).abs() < 1e-9);
+        assert!((fx_short_sl - 1.1033).abs() < 1e-9);
+
+        // Quiet FX (5 bps ATR) hits TradFi 25 bps floor (not crypto 80 bps) and 37.5 bps TP floor
+        let quiet_atr = fx_px * 0.0005;
+        let quiet_stop = resolve_stop_distance(fx_px, Some(quiet_atr), 0.0001, &tradfi);
+        let quiet_tp = resolve_take_profit_distance(fx_px, Some(quiet_atr), 0.0001, &tradfi);
+        assert!((quiet_stop - fx_px * 0.0025).abs() < 1e-12);
+        assert!((quiet_tp - fx_px * 0.00375).abs() < 1e-12);
+
+        // 2. High-vol TradFi (2.5% ATR at 100.0): capped at 3.0% SL (`tradfi_max_stop_pct`) and 6.0% TP
+        let hi_vol_stop = resolve_stop_distance(100.0, Some(2.5), 0.01, &tradfi);
+        let hi_vol_tp = resolve_take_profit_distance(100.0, Some(2.5), 0.01, &tradfi);
+        assert!((hi_vol_stop - 3.0).abs() < 1e-9, "got {hi_vol_stop}");
+        assert!((hi_vol_tp - 6.0).abs() < 1e-9, "got {hi_vol_tp}");
+
+        // Missing ATR uses TradFi defaults (2.0% stop, 4.0% TP)
+        assert!((resolve_stop_distance(100.0, None, 0.01, &tradfi) - 2.0).abs() < 1e-9);
+        assert!((resolve_take_profit_distance(100.0, None, 0.01, &tradfi) - 4.0).abs() < 1e-9);
+
+        // 3. 0.85R breakeven trigger (0.82R does NOT lock; 0.85R DOES lock; partial 1R disabled)
+        let r0 = 1.00; // 1.0% on 100.0
+        let at_082 = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.82,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 101.75,
+                highest_price_seen: 100.82,
+                lowest_price_seen: 99.95,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(3_600_000),
+                entry_r0: Some(r0),
+            },
+            &tradfi,
+            false,
+        );
+        assert!(!at_082.stop_ratcheted);
+        assert!(!at_082.partial_tp_1r_triggered);
+
+        let at_085 = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.85,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 101.75,
+                highest_price_seen: 100.85,
+                lowest_price_seen: 99.95,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(3_600_000),
+                entry_r0: Some(r0),
+            },
+            &tradfi,
+            false,
+        );
+        assert!(at_085.stop_ratcheted);
+        assert!((at_085.new_protective_stop_px - 100.10).abs() < 1e-9);
+        assert!(!at_085.partial_tp_1r_triggered);
+
+        // When breakeven_trigger_max_pct > 0 (e.g. 0.004 = 40 bps) on a 1.0% stop (0.85R = 85 bps),
+        // TradFi must respect 40 bps instead of inflating eff_be_dist to crypto's 80 bps floor.
+        let tradfi_capped_be = RiskLimitsConfig {
+            breakeven_trigger_max_pct: 0.004,
+            ..tradfi.clone()
+        };
+        let be_at_45bps = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.60, // 0.60R (in [0.60R, 1.0R) Chandelier band), excursion 0.60 >= 0.40 (40 bps) < 0.80 (80 bps)
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.00,
+                highest_price_seen: 100.60,
+                lowest_price_seen: 99.95,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(3_600_000),
+                entry_r0: Some(1.00),
+            },
+            &tradfi_capped_be,
+            false,
+        );
+        assert!(
+            be_at_45bps.stop_ratcheted,
+            "TradFi breakeven_trigger_max_pct=40 bps must arm at 60 bps instead of crypto 80 bps floor"
+        );
+
+        let crypto_capped_be = RiskLimitsConfig {
+            breakeven_trigger_max_pct: 0.004,
+            ..RiskLimitsConfig::default()
+        };
+        let crypto_at_60bps = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.60,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.00,
+                highest_price_seen: 100.60,
+                lowest_price_seen: 99.95,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(3_600_000),
+                entry_r0: Some(1.00),
+            },
+            &crypto_capped_be,
+            false,
+        );
+        assert!(
+            !crypto_at_60bps.stop_ratcheted,
+            "Crypto must still enforce 80 bps floor on eff_be_dist"
+        );
+
+        // 4. 36h stagnation trigger (24h exempt, 36h with MFE < 0.40R triggers, MFE >= 0.40R exempt)
+        let stag_24h = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.05,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.00,
+                highest_price_seen: 100.38, // 0.38R < 0.40R
+                lowest_price_seen: 99.80,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(24 * 3_600_000),
+                entry_r0: Some(1.00),
+            },
+            &tradfi,
+        );
+        assert!(!stag_24h.triggered);
+
+        let stag_36h = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.05,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.00,
+                highest_price_seen: 100.38, // 0.38R < 0.40R
+                lowest_price_seen: 99.80,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(36 * 3_600_000),
+                entry_r0: Some(1.00),
+            },
+            &tradfi,
+        );
+        assert!(stag_36h.triggered);
+        assert_eq!(
+            stag_36h.exit_reason.as_deref(),
+            Some("STAGNATION_TIME_STOP_LONG")
+        );
+
+        let stag_36h_mfe_exempt = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 100.05,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.00,
+                highest_price_seen: 100.42, // 0.42R >= 0.40R
+                lowest_price_seen: 99.80,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(36 * 3_600_000),
+                entry_r0: Some(1.00),
+            },
+            &tradfi,
+        );
+        assert!(!stag_36h_mfe_exempt.triggered);
+
+        // 5. 4h (14_400s = 14_400_000 ms) stop-out cooldown
+        let stop_out = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 98.95,
+                quantity: 1.0,
+                current_stop_px: 99.00,
+                current_tp_px: 102.00,
+                highest_price_seen: 100.10,
+                lowest_price_seen: 98.95,
+                atr_opt: Some(0.50),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(1_800_000),
+                entry_r0: Some(1.00),
+            },
+            &tradfi,
+        );
+        assert!(stop_out.triggered);
+        assert_eq!(
+            stop_out.exit_reason.as_deref(),
+            Some("PROTECTIVE_STOP_LONG")
+        );
+        assert_eq!(stop_out.cooldown_duration_ms, 14_400_000);
+    }
+
+    #[test]
+    fn test_crypto_default_80bps_stop_and_120bps_tp_floors_unchanged() {
+        let crypto = RiskLimitsConfig::default();
+        assert!(!crypto.is_tradfi_sleeve_mode);
+
+        // 15 bps ATR at 100.0 and 1.10 still enforces exact 80 bps stop & 120 bps TP floors
+        for (px, tick) in [(100.0, 0.01), (1.10, 0.0001)] {
+            let atr_15bps = px * 0.0015;
+            let stop_dist = resolve_stop_distance(px, Some(atr_15bps), tick, &crypto);
+            let tp_dist = resolve_take_profit_distance(px, Some(atr_15bps), tick, &crypto);
+            assert!(
+                (stop_dist - px * 0.008).abs() < 1e-12,
+                "expected 80 bps floor for px={px}, got {stop_dist}"
+            );
+            assert!(
+                (tp_dist - px * 0.012).abs() < 1e-12,
+                "expected 120 bps floor for px={px}, got {tp_dist}"
+            );
+        }
+
+        // Crypto stop-out cooldown stays 1800s (1_800_000 ms)
+        let stop_out = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 99.15,
+                quantity: 1.0,
+                current_stop_px: 99.20,
+                current_tp_px: 101.20,
+                highest_price_seen: 100.0,
+                lowest_price_seen: 99.15,
+                atr_opt: Some(0.15),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(600_000),
+                entry_r0: Some(0.80),
+            },
+            &crypto,
+        );
+        assert!(stop_out.triggered);
+        assert_eq!(stop_out.cooldown_duration_ms, 1_800_000);
     }
 }

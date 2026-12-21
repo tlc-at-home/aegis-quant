@@ -222,7 +222,7 @@ fn finalize_asset_upsert_inputs(
         .get_f64("tradfi_min_day_volume_usdc", 500_000.0)
         .max(0.0);
     let tradfi_min_oi = cfg
-        .get_f64("tradfi_min_open_interest_usdc", 100_000.0)
+        .get_f64("tradfi_min_open_interest_usdc", 15_000_000.0)
         .max(0.0);
     let exit_mult = cfg
         .get_f64("eligibility_exit_hysteresis_mult", 0.75)
@@ -2909,7 +2909,7 @@ mod tests {
                     "prevDayPx": "1.07",
                     "funding": "0.00001",
                     "dayNtlVlm": "600000.0",
-                    "openInterest": "150000.0"
+                    "openInterest": "15000000.0"
                 },
                 {
                     "markPx": "10.0",
@@ -2946,7 +2946,7 @@ mod tests {
             .iter()
             .find(|a| a.raw_symbol_or_coin == "xyz:TINY")
             .unwrap();
-        // $600k vol / $162k OI passes TradFi $500k/$100k floors under PAPER + mainnet
+        // $600k vol / $16.2M OI passes TradFi $500k/$15M floors under PAPER + mainnet
         assert!(eur.is_core_eligible);
         assert!(eur.is_event_eligible);
         // $200k vol fails TradFi $500k floor

@@ -21,17 +21,18 @@ use crate::tpsl_sync::{sync_tpsl_batch_for_positions, TpslSyncRequest};
 use crate::ws_client::WsStateCache;
 use aegis_alerts::{format_position_closed_html, AlertEngine, PositionClosedAlert};
 use aegis_core::{
-    now_ms, parse_hl_f64, parse_hl_i64_opt, parse_hl_u64_opt, round_dp, AegisError, ConfigMap,
-    ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderSide, OrderedAssetView,
-    PriorityMonitorHealth, Result,
+    is_hip3_tradfi_coin, now_ms, parse_hl_f64, parse_hl_i64_opt, parse_hl_u64_opt, round_dp,
+    AegisError, ConfigMap, ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderSide,
+    OrderedAssetView, PriorityMonitorHealth, Result,
 };
 use aegis_db::DatabaseManager;
 use aegis_risk::{
     evaluate_1s_position_lifecycle_with_partial, evaluate_carry_pair_stops,
     find_linked_carry_peer_position_id, is_earning_chop_carry, CarryPairLegSnapshot, RiskEngine,
-    StopEvaluationInput, EXIT_REASON_CARRY_PAIR_STOP, EXIT_REASON_CARRY_PEER_STOPPED,
+    RiskLimitsConfig, StopEvaluationInput, EXIT_REASON_CARRY_PAIR_STOP,
+    EXIT_REASON_CARRY_PEER_STOPPED,
 };
-use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR};
+use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR, TRIGGER_TRADFI_REV_CARRY};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -117,6 +118,39 @@ pub fn compute_partial_tp_1r_quantities(
         return None;
     }
     Some((trim_qty, remaining_qty))
+}
+
+#[inline]
+pub(crate) fn is_tradfi_holding(
+    symbol: &str,
+    asset_opt: Option<&ExchangeAsset>,
+    is_chop: bool,
+    is_carry: bool,
+) -> bool {
+    !is_chop
+        && !is_carry
+        && (is_hip3_tradfi_coin(symbol) || asset_opt.is_some_and(|a| is_hip3_tradfi_coin(&a.coin)))
+}
+
+#[inline]
+pub(crate) fn resolve_stop_out_cooldown(
+    limits: &RiskLimitsConfig,
+    is_tradfi_pos: bool,
+    chop_cd: i64,
+) -> (Option<&'static str>, i64) {
+    if limits.is_tradfi_sleeve_mode || is_tradfi_pos {
+        let tradfi_cd = if limits.is_tradfi_sleeve_mode {
+            limits.stop_out_cooldown_sec.clamp(0, 86_400)
+        } else {
+            limits.tradfi_stop_out_cooldown_sec.clamp(0, 86_400)
+        };
+        ((tradfi_cd > 0).then_some("STOP_OUT"), tradfi_cd)
+    } else {
+        (
+            Some("STOP_OUT"),
+            limits.stop_out_cooldown_sec.max(60).max(chop_cd),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -709,6 +743,7 @@ impl PriorityMonitor {
         let mut assets_by_id: HashMap<i64, ExchangeAsset> = HashMap::new();
         let chop_pids: HashSet<i64>;
         let carry_pids: HashSet<i64>;
+        let mut tradfi_risk: Option<RiskEngine> = None;
         let mut ordered_for_carry: Vec<OrderedAssetView> = Vec::new();
         let mut passive_checks: Vec<(
             HeldAssetView,
@@ -741,14 +776,20 @@ impl PriorityMonitor {
                         } else {
                             h.entry_price
                         };
-                        let _ = crate::engine::resolve_signal_matched_atr_unlocked(
+                        let is_tradfi = is_hip3_tradfi_coin(&h.symbol);
+                        let _ = crate::engine::resolve_signal_matched_atr_unlocked_with_tradfi(
                             &self.db,
                             &self.http,
                             None,
                             h.asset_id,
                             &cfg,
                             ref_px,
-                            risk.limits.protective_stop_default_pct,
+                            if is_tradfi {
+                                risk.limits.tradfi_stop_default_pct
+                            } else {
+                                risk.limits.protective_stop_default_pct
+                            },
+                            is_tradfi,
                         );
                     }
                 }
@@ -817,6 +858,9 @@ impl PriorityMonitor {
                 (!chop_pids.is_empty()).then(|| RiskEngine::new(risk.limits.for_chop_carry_rv()));
             let carry_risk =
                 (!carry_pids.is_empty()).then(|| RiskEngine::new(risk.limits.for_carry_pair()));
+            if held.iter().any(|h| is_hip3_tradfi_coin(&h.symbol)) {
+                tradfi_risk = Some(RiskEngine::new(risk.limits.for_tradfi_sleeve()));
+            }
             for h in &held {
                 active_open_ids.insert(h.position_id);
                 if let Some(pending) = self.passive_closes.get(h.position_id) {
@@ -903,22 +947,27 @@ impl PriorityMonitor {
                     .unwrap_or(h.mark_price);
                 let is_chop = chop_pids.contains(&h.position_id);
                 let is_carry = !is_chop && carry_pids.contains(&h.position_id);
+                let is_tradfi = is_tradfi_holding(&h.symbol, asset_opt.as_ref(), is_chop, is_carry);
                 let eff_risk = if is_chop {
                     chop_risk.as_ref().unwrap_or(&risk)
                 } else if is_carry {
                     carry_risk.as_ref().unwrap_or(&risk)
+                } else if is_tradfi {
+                    tradfi_risk
+                        .get_or_insert_with(|| RiskEngine::new(risk.limits.for_tradfi_sleeve()))
                 } else {
                     &risk
                 };
                 let atr_opt = if is_chop || is_carry {
                     None
                 } else {
-                    crate::engine::resolve_signal_matched_atr_from_db(
+                    crate::engine::resolve_signal_matched_atr_from_db_with_tradfi(
                         &self.db,
                         h.asset_id,
                         &cfg,
                         live_mark,
                         eff_risk.limits.protective_stop_default_pct,
+                        is_tradfi,
                     )
                 };
                 let raw_held_duration_ms = ts
@@ -939,6 +988,7 @@ impl PriorityMonitor {
                 };
                 let already_taken_partial = is_chop
                     || is_carry
+                    || is_tradfi
                     || self.partial_tp_taken_pids.lock().contains(&h.position_id);
                 let eval = evaluate_1s_position_lifecycle_with_partial(
                     StopEvaluationInput {
@@ -1101,7 +1151,7 @@ impl PriorityMonitor {
                     if decision.count_ratchet {
                         report.stops_ratcheted += 1;
                     }
-                    if eval.partial_tp_1r_triggered && !is_chop && !is_carry {
+                    if eval.partial_tp_1r_triggered && !is_chop && !is_carry && !is_tradfi {
                         let lot = asset_opt.as_ref().map(|a| a.lot_step_size).unwrap_or(0.01);
                         let sz_dec = asset_opt.as_ref().map(|a| a.sz_decimals).unwrap_or(2);
                         if let Some((trim_qty, remaining_qty)) = compute_partial_tp_1r_quantities(
@@ -1288,6 +1338,17 @@ impl PriorityMonitor {
 
         // Phase 4B: Unlocked monitoring of pending PassiveFirst closes (`P1-Strat`)
         for (h, asset_opt, side, ref_px, pending) in passive_checks {
+            let is_tradfi_exit = is_tradfi_holding(
+                &h.symbol,
+                asset_opt.as_ref(),
+                chop_pids.contains(&h.position_id),
+                carry_pids.contains(&h.position_id),
+            );
+            let eff_exit_risk = if is_tradfi_exit {
+                tradfi_risk.get_or_insert_with(|| RiskEngine::new(risk.limits.for_tradfi_sleeve()))
+            } else {
+                &risk
+            };
             match self.process_pending_passive_close(
                 &h,
                 asset_opt.as_ref(),
@@ -1297,7 +1358,7 @@ impl PriorityMonitor {
                 passive_close_rest_sec,
                 emergency_ioc_breach_pct,
                 shared_ch_state.as_ref(),
-                &risk,
+                eff_exit_risk,
                 &cfg,
             ) {
                 Ok(true) => {
@@ -1324,6 +1385,17 @@ impl PriorityMonitor {
             if closed_in_phase_4c.contains(&item.held.position_id) {
                 continue;
             }
+            let is_tradfi_exit = is_tradfi_holding(
+                &item.held.symbol,
+                item.asset.as_ref(),
+                chop_pids.contains(&item.held.position_id),
+                carry_pids.contains(&item.held.position_id),
+            );
+            let eff_exit_risk = if is_tradfi_exit {
+                tradfi_risk.get_or_insert_with(|| RiskEngine::new(risk.limits.for_tradfi_sleeve()))
+            } else {
+                &risk
+            };
             match self.execute_exit_with_urgency_and_cooldown(
                 &item.held,
                 item.asset.as_ref(),
@@ -1333,7 +1405,7 @@ impl PriorityMonitor {
                 item.urgency,
                 shared_ch_state.as_ref(),
                 item.cooldown_sec_override,
-                &risk,
+                eff_exit_risk,
                 &cfg,
             ) {
                 Ok(Some(_realized_pnl)) => {
@@ -3315,12 +3387,18 @@ impl PriorityMonitor {
             {
                 return Ok(None);
             }
-            let is_chop_pos = self
+            let entry_reason_opt = self
                 .db
                 .get_position_entry_reason(held.position_id)
                 .ok()
-                .flatten()
-                .is_some_and(|r| r == TRIGGER_CHOP_CARRY_RV_PAIR);
+                .flatten();
+            let is_chop_pos = entry_reason_opt.as_deref() == Some(TRIGGER_CHOP_CARRY_RV_PAIR);
+            let is_carry_pos =
+                !is_chop_pos && entry_reason_opt.as_deref() == Some(TRIGGER_CARRY_PAIR);
+            let is_tradfi_pos = !is_chop_pos
+                && !is_carry_pos
+                && (is_hip3_tradfi_coin(&held.symbol)
+                    || entry_reason_opt.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY));
             if let Some(eoid) = live_close_oid {
                 let oid_num = eoid.strip_prefix("hl-").unwrap_or(eoid);
                 let coid = format!("hl-closed-{}-{oid_num}", held.coin.to_ascii_lowercase());
@@ -3372,9 +3450,11 @@ impl PriorityMonitor {
                         ),
                     )
                 } else {
+                    let (cd_type, cd_sec) =
+                        resolve_stop_out_cooldown(&risk.limits, is_tradfi_pos, chop_cd);
                     (
-                        Some("STOP_OUT"),
-                        risk.limits.stop_out_cooldown_sec.max(60).max(chop_cd),
+                        cd_type,
+                        cd_sec,
                         format!(
                             "Protective stop triggered on {} at ${:.4} (entry=${:.4}, PnL=${:+.2})",
                             held.symbol, eff_exit_price, held.entry_price, realized_pnl
@@ -5065,6 +5145,157 @@ mod tests {
         assert!(
             !trigger_orders_placed.lock().contains(&2),
             "Phase 4D tpsl_syncs must prune OPEN carry peer (ETH) closed in Phase 4C"
+        );
+    }
+
+    #[test]
+    fn test_s5_priority_monitor_tradfi_risk_lifecycle_and_cooldown() {
+        assert!(is_tradfi_holding("xyz:EUR-USDC", None, false, false));
+        assert!(!is_tradfi_holding("BTC-USDC", None, false, false));
+        assert!(!is_tradfi_holding("xyz:EUR-USDC", None, true, false));
+        assert!(!is_tradfi_holding("xyz:EUR-USDC", None, false, true));
+
+        let base_limits = RiskLimitsConfig::default();
+        let tradfi_limits = base_limits.for_tradfi_sleeve();
+        let fx_px = 1.10;
+        let fx_bars: Vec<aegis_core::OhlcvBar> = (0..20)
+            .map(|i| {
+                let ts = 1_700_000_000_000 + i * 14_400_000;
+                aegis_core::OhlcvBar {
+                    id: i + 1,
+                    asset_id: 77,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: ts,
+                    open: fx_px,
+                    high: fx_px * 1.00075,
+                    low: fx_px * 0.99925,
+                    close: fx_px,
+                    volume: 5_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                }
+            })
+            .collect();
+        let tradfi_atr = crate::engine::compute_scaled_atr_from_bars_with_tradfi(
+            &fx_bars,
+            14,
+            1.0,
+            fx_px,
+            tradfi_limits.protective_stop_default_pct,
+            true,
+        )
+        .unwrap();
+        let crypto_atr = crate::engine::compute_scaled_atr_from_bars_with_tradfi(
+            &fx_bars,
+            14,
+            1.0,
+            fx_px,
+            base_limits.protective_stop_default_pct,
+            false,
+        )
+        .unwrap();
+        assert!((tradfi_atr - fx_px * 0.0015).abs() < 1e-9);
+        assert!((crypto_atr - fx_px * 0.004).abs() < 1e-9);
+
+        // Round 2A wide trend defaults: 5.0 ATR SL (75 bps on 15 bps FX), 1.50R BE, 0h stagnation
+        assert!((tradfi_limits.protective_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((tradfi_limits.take_profit_atr_mult - 12.0).abs() < 1e-12);
+        assert!((tradfi_limits.breakeven_trigger_r - 1.50).abs() < 1e-12);
+        assert_eq!(tradfi_limits.stagnation_time_stop_hours, 0.0);
+
+        let r0_wide = fx_px * 0.0075;
+        let eval_no_be_no_stag = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: fx_px,
+                mark_price: fx_px + r0_wide * 0.86,
+                quantity: 100.0,
+                current_stop_px: fx_px - r0_wide,
+                current_tp_px: fx_px + r0_wide * 2.4,
+                highest_price_seen: fx_px + r0_wide * 0.86,
+                lowest_price_seen: fx_px,
+                atr_opt: Some(tradfi_atr),
+                tick_size: 0.00001,
+                check_tp: true,
+                held_duration_ms: Some(40 * 3_600_000),
+                entry_r0: Some(r0_wide),
+            },
+            &tradfi_limits,
+            false,
+        );
+        assert!(!eval_no_be_no_stag.triggered);
+        assert!(!eval_no_be_no_stag.partial_tp_1r_triggered);
+        assert!(eval_no_be_no_stag.new_protective_stop_px < fx_px);
+
+        let eval_be_wide = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: fx_px,
+                mark_price: fx_px + r0_wide * 1.51,
+                quantity: 100.0,
+                current_stop_px: fx_px - r0_wide,
+                current_tp_px: fx_px + r0_wide * 2.4,
+                highest_price_seen: fx_px + r0_wide * 1.51,
+                lowest_price_seen: fx_px,
+                atr_opt: Some(tradfi_atr),
+                tick_size: 0.00001,
+                check_tp: true,
+                held_duration_ms: Some(1_000_000),
+                entry_r0: Some(r0_wide),
+            },
+            &tradfi_limits,
+            false,
+        );
+        assert!(!eval_be_wide.triggered);
+        assert!(!eval_be_wide.partial_tp_1r_triggered);
+        assert!(eval_be_wide.new_protective_stop_px >= fx_px);
+
+        // Explicit tight-config overrides: 0.85R breakeven triggers while partial_tp_1r stays disabled
+        let mut tight_cfg = ConfigMap::from_defaults();
+        tight_cfg.insert("tradfi_stop_atr_mult", "2.0");
+        tight_cfg.insert("tradfi_max_stop_pct", "0.030");
+        tight_cfg.insert("tradfi_tp_atr_mult", "3.5");
+        tight_cfg.insert("tradfi_max_tp_pct", "0.060");
+        tight_cfg.insert("tradfi_breakeven_trigger_r", "0.85");
+        tight_cfg.insert("tradfi_stagnation_time_stop_hours", "36.0");
+        let tight_tradfi = RiskLimitsConfig::from_config_map(&tight_cfg).for_tradfi_sleeve();
+        let r0_tight = fx_px * 0.0030;
+        let eval_be_tight = evaluate_1s_position_lifecycle_with_partial(
+            StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: fx_px,
+                mark_price: fx_px + r0_tight * 0.86,
+                quantity: 100.0,
+                current_stop_px: fx_px - r0_tight,
+                current_tp_px: fx_px + r0_tight * 1.75,
+                highest_price_seen: fx_px + r0_tight * 0.86,
+                lowest_price_seen: fx_px,
+                atr_opt: Some(tradfi_atr),
+                tick_size: 0.00001,
+                check_tp: true,
+                held_duration_ms: Some(1_000_000),
+                entry_r0: Some(r0_tight),
+            },
+            &tight_tradfi,
+            false,
+        );
+        assert!(!eval_be_tight.triggered);
+        assert!(!eval_be_tight.partial_tp_1r_triggered);
+        assert!(eval_be_tight.new_protective_stop_px >= fx_px);
+
+        // Stop-out cooldown: 14_400s (4h) for TradFi vs 1800s (30m) for crypto
+        assert_eq!(
+            resolve_stop_out_cooldown(&tradfi_limits, true, 0),
+            (Some("STOP_OUT"), 14_400)
+        );
+        assert_eq!(
+            resolve_stop_out_cooldown(&base_limits, true, 0),
+            (Some("STOP_OUT"), 14_400)
+        );
+        assert_eq!(
+            resolve_stop_out_cooldown(&base_limits, false, 0),
+            (Some("STOP_OUT"), 1800)
         );
     }
 }

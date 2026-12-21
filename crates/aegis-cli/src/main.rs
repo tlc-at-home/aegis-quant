@@ -13,8 +13,8 @@ use aegis_backtest::{
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
     default_v2_system_config_seeds, is_immutable_security_config_key, is_sensitive_config_key,
-    now_ms, resolve_project_root, AegisError, AlertQueueRecord, ConfigMap, HyperliquidFeeTier,
-    Result, RiskTier, StrategyProfile, PLATFORM_VERSION,
+    now_ms, resolve_project_root, validate_core_config_key_value, AegisError, AlertQueueRecord,
+    ConfigMap, HyperliquidFeeTier, Result, RiskTier, StrategyProfile, PLATFORM_VERSION,
 };
 use aegis_db::{
     create_mariadb_backup, generate_fernet_key, master_key_file_for_db, validate_fernet_key,
@@ -89,7 +89,7 @@ impl BacktestBetaMode {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ConfigCommand {
-    /// Compare or sync non-secret strategy keys in `system_config` against v3.0 defaults (defaults to --dry-run)
+    /// Compare or sync non-secret strategy keys in `system_config` against v3.1.0 defaults (defaults to --dry-run)
     SyncRoadmap {
         /// Show diff of changed strategy keys without writing to MariaDB (default when neither flag is passed)
         #[arg(long)]
@@ -100,7 +100,7 @@ enum ConfigCommand {
         apply: bool,
     },
 
-    /// Apply a canonical v3.0 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
+    /// Apply a canonical v3.1.0 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
     ApplyProfile {
         /// Strategy profile name (e.g. `v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         profile: String,
@@ -119,7 +119,7 @@ enum ConfigCommand {
 #[command(
     name = "aegis-quant",
     version = PLATFORM_VERSION,
-    about = "Aegis Quant v3.0 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
+    about = "Aegis Quant v3.1.0 Autonomous Web3 DEX Quantitative Trading Platform (Hyperliquid L1 + MariaDB 13.0)"
 )]
 struct Cli {
     /// Path anchor for .aegis_master_key and optional legacy SQLite migration; MariaDB DSN is configured via AEGIS_DB_URL
@@ -210,7 +210,7 @@ enum Commands {
         test: bool,
     },
 
-    /// Inspect, sync, or apply non-secret v3.0 strategy presets in MariaDB `system_config`
+    /// Inspect, sync, or apply non-secret v3.1.0 strategy presets in MariaDB `system_config`
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
@@ -398,13 +398,37 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         enable_corr_cluster_div: Option<bool>,
 
-        /// Optional v3.0 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
+        /// Optional v3.1.0 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         #[arg(long)]
         profile: Option<String>,
 
         /// Optional HIP-3 `xyz` TradFi Sleeve S5 toggle (`true` or `false`)
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         enable_hip3_xyz: Option<bool>,
+
+        /// Optional Sleeve 5 TradFi signal construction mode (`pullback_carry`, `trend_carry`, or `reversion_carry`)
+        #[arg(long)]
+        tradfi_signal_mode: Option<String>,
+
+        /// Optional Sleeve 5 HIP-3 TradFi gross weight budget (`0.0..=1.50`)
+        #[arg(long)]
+        s5_tradfi_budget: Option<f64>,
+
+        /// Optional Sleeve 1 Carry-Momentum gross weight budget (`0.0..=1.50`)
+        #[arg(long)]
+        s1_budget: Option<f64>,
+
+        /// Optional hard portfolio gross leverage ceiling (`0.20..=5.00`; also sets custom target leverage unless `--risk-tier` is given)
+        #[arg(long)]
+        max_gross_leverage: Option<f64>,
+
+        /// Optional minimum open interest in USDC for Sleeve 5 HIP-3 TradFi eligibility (`0.0..=1_000_000_000.0`)
+        #[arg(long)]
+        tradfi_min_oi: Option<f64>,
+
+        /// Optional maximum concurrent Sleeve 5 HIP-3 TradFi positions (`1..=20`)
+        #[arg(long)]
+        tradfi_max_positions: Option<usize>,
     },
 
     /// Print live MariaDB 13.0 health, 7 SQL Views summary, risk tier, and portfolio snapshot status
@@ -1188,6 +1212,12 @@ struct BacktestRunOptions {
     enable_corr_cluster_div: Option<bool>,
     profile: Option<String>,
     enable_hip3_xyz: Option<bool>,
+    tradfi_signal_mode: Option<String>,
+    s5_tradfi_budget: Option<f64>,
+    s1_budget: Option<f64>,
+    max_gross_leverage: Option<f64>,
+    tradfi_min_oi: Option<f64>,
+    tradfi_max_positions: Option<usize>,
 }
 
 enum BacktestCommandOutcome {
@@ -1486,6 +1516,62 @@ fn apply_backtest_config_overrides(cfg: &mut ConfigMap, opts: &BacktestRunOption
     if let Some(v) = opts.enable_hip3_xyz {
         cfg.insert("enable_hip3_xyz_tradfi", if v { "true" } else { "false" });
     }
+    if let Some(ref mode_raw) = opts.tradfi_signal_mode {
+        let normalized = mode_raw.trim().to_ascii_lowercase();
+        validate_core_config_key_value("tradfi_signal_mode", &normalized)?;
+        cfg.insert("tradfi_signal_mode", normalized);
+    }
+    if let Some(v) = opts.s5_tradfi_budget {
+        if !v.is_finite() || !(0.0..=1.50).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --s5-tradfi-budget '{v}': must be finite and within 0.0..=1.50"
+            )));
+        }
+        cfg.insert("s5_tradfi_budget", format!("{v}"));
+    }
+    if let Some(v) = opts.s1_budget {
+        if !v.is_finite() || !(0.0..=1.50).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --s1-budget '{v}': must be finite and within 0.0..=1.50"
+            )));
+        }
+        cfg.insert("s1_carry_mom_budget", format!("{v}"));
+    }
+    if let Some(v) = opts.max_gross_leverage {
+        if !v.is_finite() || !(0.20..=5.00).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --max-gross-leverage '{v}': must be finite and within 0.20..=5.00"
+            )));
+        }
+        cfg.insert("max_gross_leverage_x", format!("{v}"));
+        let allow_custom_tier = opts
+            .risk_tier
+            .as_deref()
+            .is_none_or(|t| RiskTier::parse(t) == RiskTier::Custom);
+        if allow_custom_tier {
+            cfg.insert("risk_tier", "custom");
+            cfg.insert(
+                "target_leverage_multiplier",
+                format!("{}", v.clamp(0.10, 3.00)),
+            );
+        }
+    }
+    if let Some(v) = opts.tradfi_min_oi {
+        if !v.is_finite() || !(0.0..=1_000_000_000.0).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --tradfi-min-oi '{v}': must be finite and within 0.0..=1000000000.0"
+            )));
+        }
+        cfg.insert("tradfi_min_open_interest_usdc", format!("{v}"));
+    }
+    if let Some(v) = opts.tradfi_max_positions {
+        if !(1..=20).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --tradfi-max-positions '{v}': must be within 1..=20"
+            )));
+        }
+        cfg.insert("tradfi_max_positions", v.to_string());
+    }
     Ok(())
 }
 
@@ -1717,6 +1803,12 @@ fn run_backtest_blocking(
             enable_corr_cluster_div: None,
             profile: None,
             enable_hip3_xyz: None,
+            tradfi_signal_mode: None,
+            s5_tradfi_budget: None,
+            s1_budget: None,
+            max_gross_leverage: None,
+            tradfi_min_oi: None,
+            tradfi_max_positions: None,
         },
     )
 }
@@ -2283,6 +2375,12 @@ async fn main() -> anyhow::Result<()> {
         enable_corr_cluster_div,
         profile,
         enable_hip3_xyz,
+        tradfi_signal_mode,
+        s5_tradfi_budget,
+        s1_budget,
+        max_gross_leverage,
+        tradfi_min_oi,
+        tradfi_max_positions,
     }) = cli.command.clone()
     {
         let anchor_clone = cli.db.clone();
@@ -2347,6 +2445,12 @@ async fn main() -> anyhow::Result<()> {
                         enable_corr_cluster_div,
                         profile,
                         enable_hip3_xyz,
+                        tradfi_signal_mode,
+                        s5_tradfi_budget,
+                        s1_budget,
+                        max_gross_leverage,
+                        tradfi_min_oi,
+                        tradfi_max_positions,
                     },
                 )?;
                 Ok(outcome)
@@ -2939,6 +3043,12 @@ mod tests {
                 enable_corr_cluster_div: None,
                 profile: None,
                 enable_hip3_xyz: None,
+                tradfi_signal_mode: None,
+                s5_tradfi_budget: None,
+                s1_budget: None,
+                max_gross_leverage: None,
+                tradfi_min_oi: None,
+                tradfi_max_positions: None,
             })
         ));
 
@@ -3035,6 +3145,18 @@ mod tests {
             "--profile",
             "v3-meds1-with-xyz",
             "--enable-hip3-xyz",
+            "--tradfi-signal-mode",
+            "trend_carry",
+            "--s5-tradfi-budget",
+            "0.15",
+            "--s1-budget",
+            "0.85",
+            "--max-gross-leverage",
+            "1.15",
+            "--tradfi-min-oi",
+            "250000",
+            "--tradfi-max-positions",
+            "5",
         ])
         .unwrap();
         match cli_bt_mainnet.command {
@@ -3086,6 +3208,12 @@ mod tests {
                 enable_corr_cluster_div,
                 profile,
                 enable_hip3_xyz,
+                tradfi_signal_mode,
+                s5_tradfi_budget,
+                s1_budget,
+                max_gross_leverage,
+                tradfi_min_oi,
+                tradfi_max_positions,
             }) => {
                 assert_eq!(s1_horizon_mode.as_deref(), Some("medium"));
                 assert_eq!(corr_cluster_threshold, Some(0.75));
@@ -3094,6 +3222,12 @@ mod tests {
                 assert_eq!(enable_corr_cluster_div, Some(true));
                 assert_eq!(profile.as_deref(), Some("v3-meds1-with-xyz"));
                 assert_eq!(enable_hip3_xyz, Some(true));
+                assert_eq!(tradfi_signal_mode.as_deref(), Some("trend_carry"));
+                assert_eq!(s5_tradfi_budget, Some(0.15));
+                assert_eq!(s1_budget, Some(0.85));
+                assert_eq!(max_gross_leverage, Some(1.15));
+                assert_eq!(tradfi_min_oi, Some(250_000.0));
+                assert_eq!(tradfi_max_positions, Some(5));
                 assert_eq!(days, 7);
                 assert_eq!(source, BacktestSource::Mainnet);
                 assert_eq!(timeframe, BacktestTimeframe::H4);
@@ -3213,6 +3347,12 @@ mod tests {
             enable_corr_cluster_div: None,
             profile: None,
             enable_hip3_xyz: None,
+            tradfi_signal_mode: None,
+            s5_tradfi_budget: None,
+            s1_budget: None,
+            max_gross_leverage: None,
+            tradfi_min_oi: None,
+            tradfi_max_positions: None,
         };
 
         let mut cfg = ConfigMap::from_defaults();
@@ -4088,6 +4228,12 @@ mod tests {
             enable_corr_cluster_div: None,
             profile: None,
             enable_hip3_xyz: None,
+            tradfi_signal_mode: None,
+            s5_tradfi_budget: None,
+            s1_budget: None,
+            max_gross_leverage: None,
+            tradfi_min_oi: None,
+            tradfi_max_positions: None,
         };
 
         let mut cfg_ok = ConfigMap::from_defaults();
@@ -4442,7 +4588,7 @@ mod tests {
         assert!(!div_by_key.contains_key("execution_mode"));
         assert!(!div_by_key.contains_key("paper_market_data_source"));
 
-        // Verify V3MedS1WithXyz enables HIP-3 xyz and raises position slots to 10
+        // Verify V3MedS1WithXyz enables HIP-3 xyz and sets 6 crypto + 3 TradFi slots (0.88 S1 / 0.12 S5)
         let xyz_diff = compute_apply_profile_diff(StrategyProfile::V3MedS1WithXyz, &db_cfg, false);
         let xyz_by_key: BTreeMap<&str, &SyncRoadmapDiffItem> = xyz_diff
             .changes
@@ -4451,10 +4597,15 @@ mod tests {
             .collect();
         assert_eq!(xyz_by_key["enable_hip3_xyz_tradfi"].action, "UPDATE");
         assert_eq!(xyz_by_key["enable_hip3_xyz_tradfi"].target_value, "true");
-        assert_eq!(xyz_by_key["max_open_positions"].target_value, "10");
+        assert_eq!(xyz_by_key["s1_carry_mom_budget"].target_value, "0.88");
+        assert_eq!(xyz_by_key["s5_tradfi_budget"].target_value, "0.12");
+        assert_eq!(xyz_by_key["tradfi_max_positions"].target_value, "3");
+        assert_eq!(xyz_by_key["max_single_asset_weight"].target_value, "0.18");
+        assert!(!xyz_by_key.contains_key("max_open_positions")); // matches default 6
 
         // Idempotence after applying profile in-memory: 0 diffs and protected keys stay intact
         StrategyProfile::V3MedS1WithXyz.apply_to(&mut db_cfg);
+        assert_eq!(db_cfg.get_usize("max_open_positions", 0), 6);
         let after = compute_apply_profile_diff(StrategyProfile::V3MedS1WithXyz, &db_cfg, false);
         assert!(after.changes.is_empty());
         assert_eq!(after.unchanged_keys, after.total_profile_keys);
@@ -4513,6 +4664,12 @@ mod tests {
             enable_corr_cluster_div: None,
             profile: None,
             enable_hip3_xyz: None,
+            tradfi_signal_mode: None,
+            s5_tradfi_budget: None,
+            s1_budget: None,
+            max_gross_leverage: None,
+            tradfi_min_oi: None,
+            tradfi_max_positions: None,
         };
 
         // 1. Profile alone applies canonical MedS1_pos6_cap75_k2 settings
@@ -4570,8 +4727,267 @@ mod tests {
             ..base()
         };
         apply_backtest_config_overrides(&mut cfg_xyz_disabled, &opts_xyz_disabled).unwrap();
-        assert_eq!(cfg_xyz_disabled.get_usize("max_open_positions", 0), 10);
+        assert_eq!(cfg_xyz_disabled.get_usize("max_open_positions", 0), 6);
+        assert!((cfg_xyz_disabled.get_f64("s1_carry_mom_budget", -1.0) - 0.88).abs() < 1e-9);
+        assert!((cfg_xyz_disabled.get_f64("s5_tradfi_budget", -1.0) - 0.12).abs() < 1e-9);
+        assert_eq!(cfg_xyz_disabled.get_usize("tradfi_max_positions", 0), 3);
+        assert!((cfg_xyz_disabled.get_f64("max_single_asset_weight", -1.0) - 0.18).abs() < 1e-9);
         assert!(!cfg_xyz_disabled.get_bool("enable_hip3_xyz_tradfi", true));
+    }
+
+    #[test]
+    fn test_v30_backtest_tradfi_and_leverage_cli_flags_and_precedence() {
+        let base = || BacktestRunOptions {
+            days: 14,
+            source: BacktestSource::Synthetic,
+            timeframe: BacktestTimeframe::H4,
+            max_assets: 30,
+            warmup_bars: 72,
+            risk_tier: None,
+            equity: None,
+            profit_gate: None,
+            max_open_positions: None,
+            min_entry_interval_sec: None,
+            stagnation_hours: None,
+            risk_per_trade_pct: None,
+            save_dataset: None,
+            load_dataset: None,
+            eval_start_ms: None,
+            eval_end_ms: None,
+            walk_forward_folds: None,
+            train_days: 14,
+            test_days: 7,
+            sensitivity_grid: false,
+            regime_budget_mult: None,
+            exit_confirm_bars: None,
+            suppress_flips: None,
+            net_exposure_cap: None,
+            maker_first_entries: None,
+            funding_timing: None,
+            max_entries_per_bar: None,
+            chop_exit_counter_breadth: None,
+            chop_short_exit_breadth: None,
+            regime_confirm_bars: None,
+            max_entry_72h_ext: None,
+            cost_stress_suite: false,
+            capacity_curve: false,
+            compare_carry: false,
+            beta_mode: None,
+            compare_beta_modes: false,
+            trials: 1,
+            fee_tier: None,
+            maker_rebate_bps: None,
+            maker_volume_share_pct: None,
+            s1_horizon_mode: None,
+            corr_cluster_threshold: None,
+            corr_cluster_max_same_side: None,
+            carry_min_pair_corr: None,
+            enable_corr_cluster_div: None,
+            profile: None,
+            enable_hip3_xyz: None,
+            tradfi_signal_mode: None,
+            s5_tradfi_budget: None,
+            s1_budget: None,
+            max_gross_leverage: None,
+            tradfi_min_oi: None,
+            tradfi_max_positions: None,
+        };
+
+        // 1. CLI parsing for all 6 flags
+        let parsed = Cli::try_parse_from([
+            "aegis-quant",
+            "backtest",
+            "--profile",
+            "v3-meds1-with-xyz",
+            "--tradfi-signal-mode",
+            "REVERSION_CARRY",
+            "--s5-tradfi-budget",
+            "0.22",
+            "--s1-budget",
+            "0.93",
+            "--max-gross-leverage",
+            "1.15",
+            "--tradfi-min-oi",
+            "250000",
+            "--tradfi-max-positions",
+            "5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Backtest {
+                ref profile,
+                ref tradfi_signal_mode,
+                s5_tradfi_budget: Some(b5),
+                s1_budget: Some(b1),
+                max_gross_leverage: Some(lev),
+                tradfi_min_oi: Some(min_oi),
+                tradfi_max_positions: Some(max_pos),
+                ..
+            }) if profile.as_deref() == Some("v3-meds1-with-xyz")
+                && tradfi_signal_mode.as_deref() == Some("REVERSION_CARRY")
+                && (b5 - 0.22).abs() < 1e-9
+                && (b1 - 0.93).abs() < 1e-9
+                && (lev - 1.15).abs() < 1e-9
+                && (min_oi - 250_000.0).abs() < 1e-9
+                && max_pos == 5
+        ));
+
+        // 2. Explicit flags override V3MedS1WithXyz and --max-gross-leverage 1.15 sets Custom 1.15x
+        let mut cfg = ConfigMap::from_defaults();
+        let opts = BacktestRunOptions {
+            profile: Some("v3-meds1-with-xyz".to_string()),
+            tradfi_signal_mode: Some("TREND_CARRY".to_string()),
+            s5_tradfi_budget: Some(0.22),
+            s1_budget: Some(0.93),
+            max_gross_leverage: Some(1.15),
+            tradfi_min_oi: Some(0.0),
+            tradfi_max_positions: Some(5),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg, &opts).unwrap();
+        assert_eq!(cfg.get_str("tradfi_signal_mode", ""), "trend_carry");
+        assert!((cfg.get_f64("s5_tradfi_budget", -1.0) - 0.22).abs() < 1e-9);
+        assert!((cfg.get_f64("s1_carry_mom_budget", -1.0) - 0.93).abs() < 1e-9);
+        assert!((cfg.get_f64("max_gross_leverage_x", -1.0) - 1.15).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_min_open_interest_usdc", -1.0) - 0.0).abs() < 1e-9);
+        assert_eq!(cfg.get_usize("tradfi_max_positions", 0), 5);
+        assert_eq!(cfg.get_str("risk_tier", ""), "custom");
+        assert!((cfg.target_leverage_multiplier() - 1.15).abs() < 1e-9);
+        // Preserves profile's crypto position slots and single-asset cap:
+        assert_eq!(cfg.get_usize("max_open_positions", 0), 6);
+        assert!((cfg.get_f64("max_single_asset_weight", -1.0) - 0.18).abs() < 1e-9);
+
+        let alloc = aegis_signals::AllocatorConfig::from_config_map(&cfg);
+        assert_eq!(alloc.risk_tier, RiskTier::Custom);
+        assert!((alloc.effective_leverage_multiplier() - 1.15).abs() < 1e-9);
+        assert!((alloc.max_gross_leverage_x - 1.15).abs() < 1e-9);
+        assert!((alloc.s1_carry_mom_budget - 0.93).abs() < 1e-9);
+        assert!((alloc.tradfi_sleeve.budget - 0.22).abs() < 1e-9);
+        assert_eq!(alloc.tradfi_sleeve.max_positions, 5);
+
+        let mut cfg_oi = ConfigMap::from_defaults();
+        let opts_oi = BacktestRunOptions {
+            profile: Some("v3-meds1-with-xyz".to_string()),
+            tradfi_min_oi: Some(1_000_000_000.0),
+            tradfi_max_positions: Some(1),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_oi, &opts_oi).unwrap();
+        assert!(
+            (cfg_oi.get_f64("tradfi_min_open_interest_usdc", -1.0) - 1_000_000_000.0).abs() < 1e-6
+        );
+        assert_eq!(cfg_oi.get_usize("tradfi_max_positions", 0), 1);
+
+        let mut cfg_max_pos = ConfigMap::from_defaults();
+        let opts_max_pos = BacktestRunOptions {
+            tradfi_max_positions: Some(20),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_max_pos, &opts_max_pos).unwrap();
+        assert_eq!(cfg_max_pos.get_usize("tradfi_max_positions", 0), 20);
+
+        let risk = aegis_risk::RiskLimitsConfig::from_config_map(&cfg);
+        assert!((risk.target_leverage_multiplier - 1.15).abs() < 1e-9);
+        assert!((risk.max_gross_leverage_x - 1.15).abs() < 1e-9);
+
+        // 3. Explicit --risk-tier takes precedence over --max-gross-leverage for risk_tier & target_leverage_multiplier
+        let mut cfg_tier = ConfigMap::from_defaults();
+        let opts_tier = BacktestRunOptions {
+            risk_tier: Some("aggressive".to_string()),
+            max_gross_leverage: Some(1.15),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_tier, &opts_tier).unwrap();
+        assert_eq!(cfg_tier.get_str("risk_tier", ""), "aggressive");
+        assert!((cfg_tier.target_leverage_multiplier() - 1.35).abs() < 1e-9);
+        assert!((cfg_tier.get_f64("max_gross_leverage_x", -1.0) - 1.15).abs() < 1e-9);
+
+        // 4. Explicit --risk-tier custom WITH --max-gross-leverage lifts custom target multiplier too
+        let mut cfg_custom_tier = ConfigMap::from_defaults();
+        let opts_custom_tier = BacktestRunOptions {
+            risk_tier: Some("custom".to_string()),
+            max_gross_leverage: Some(1.25),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg_custom_tier, &opts_custom_tier).unwrap();
+        assert_eq!(cfg_custom_tier.get_str("risk_tier", ""), "custom");
+        assert!((cfg_custom_tier.target_leverage_multiplier() - 1.25).abs() < 1e-9);
+        assert!((cfg_custom_tier.get_f64("max_gross_leverage_x", -1.0) - 1.25).abs() < 1e-9);
+
+        // 5. Bounds & enum validation errors
+        for bad in [
+            BacktestRunOptions {
+                tradfi_signal_mode: Some("invalid_mode".to_string()),
+                ..base()
+            },
+            BacktestRunOptions {
+                tradfi_signal_mode: Some("".to_string()),
+                ..base()
+            },
+            BacktestRunOptions {
+                s5_tradfi_budget: Some(-0.01),
+                ..base()
+            },
+            BacktestRunOptions {
+                s5_tradfi_budget: Some(1.51),
+                ..base()
+            },
+            BacktestRunOptions {
+                s5_tradfi_budget: Some(f64::NAN),
+                ..base()
+            },
+            BacktestRunOptions {
+                s1_budget: Some(-0.01),
+                ..base()
+            },
+            BacktestRunOptions {
+                s1_budget: Some(1.51),
+                ..base()
+            },
+            BacktestRunOptions {
+                s1_budget: Some(f64::INFINITY),
+                ..base()
+            },
+            BacktestRunOptions {
+                max_gross_leverage: Some(0.19),
+                ..base()
+            },
+            BacktestRunOptions {
+                max_gross_leverage: Some(5.01),
+                ..base()
+            },
+            BacktestRunOptions {
+                max_gross_leverage: Some(f64::NAN),
+                ..base()
+            },
+            BacktestRunOptions {
+                tradfi_min_oi: Some(-1.0),
+                ..base()
+            },
+            BacktestRunOptions {
+                tradfi_min_oi: Some(1_000_000_000.1),
+                ..base()
+            },
+            BacktestRunOptions {
+                tradfi_min_oi: Some(f64::NAN),
+                ..base()
+            },
+            BacktestRunOptions {
+                tradfi_max_positions: Some(0),
+                ..base()
+            },
+            BacktestRunOptions {
+                tradfi_max_positions: Some(21),
+                ..base()
+            },
+        ] {
+            let mut c = ConfigMap::from_defaults();
+            assert!(matches!(
+                apply_backtest_config_overrides(&mut c, &bad),
+                Err(AegisError::Validation(_))
+            ));
+        }
     }
 
     #[test]

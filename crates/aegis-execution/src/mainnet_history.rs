@@ -4,7 +4,7 @@
 //! directly from Hyperliquid Mainnet (`is_testnet = false`) under the host-keyed
 //! [`RestWeightGovernor`] using blocking backfill pacing (`RequestOptions::historical_backfill()`).
 
-use crate::http_client::{HyperliquidHttpClient, RequestOptions};
+use crate::http_client::{parse_perp_dex_index, HyperliquidHttpClient, RequestOptions};
 use crate::market_watcher::MarketWatcher;
 use aegis_core::indicators::timeframe_to_ms;
 use aegis_core::{
@@ -13,7 +13,8 @@ use aegis_core::{
 };
 use aegis_db::AssetUpsertInput;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 /// Options controlling Hyperliquid Mainnet historical dataset fetching.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +50,136 @@ pub struct MainnetRawHistory {
     pub assets: Vec<ExchangeAsset>,
     pub bars_by_asset: HashMap<i64, Vec<OhlcvBar>>,
     pub funding_events: HashMap<i64, Vec<(i64, f64)>>,
+}
+
+/// Qualifies unprefixed HIP-3 universe names with `{dex_name}:` while keeping all universe
+/// indices intact (including `isDelisted` entries) so `asset_index = offset + idx` matches Hyperliquid.
+fn qualify_dex_meta_ctxs(meta_ctxs: &Value, dex_name: &str) -> Value {
+    let mut cloned = meta_ctxs.clone();
+    if let Some(arr) = cloned.as_array_mut() {
+        if let Some(universe) = arr
+            .get_mut(0)
+            .and_then(|meta| meta.get_mut("universe"))
+            .and_then(Value::as_array_mut)
+        {
+            for entry in universe {
+                let raw_name_opt = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(raw_name) = raw_name_opt {
+                    if !raw_name.contains(':') {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert(
+                                "name".to_string(),
+                                Value::String(format!("{dex_name}:{raw_name}")),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cloned
+}
+
+/// Ensures `allMids` map entries from a HIP-3 builder DEX are resolvable both with and without `{dex_name}:`.
+fn qualify_dex_mids(raw_mids: HashMap<String, f64>, dex_name: &str) -> HashMap<String, f64> {
+    let mut out = HashMap::with_capacity(raw_mids.len().saturating_mul(2));
+    for (k, v) in raw_mids {
+        if !k.contains(':') {
+            out.insert(format!("{dex_name}:{k}"), v);
+            out.insert(format!("{}:{}", dex_name, k.to_ascii_uppercase()), v);
+        }
+        out.insert(k, v);
+    }
+    out
+}
+
+/// Fetches eligible Mainnet HIP-3 DEX assets (`hip3_tradfi_dex_name`, default `"xyz"`)
+/// using the exact Mainnet liquidity thresholds and `100_000 + dex_idx * 10_000` index offset.
+fn fetch_hip3_dex_eligible_inputs(
+    http: &HyperliquidHttpClient,
+    mainnet_cfg: &ConfigMap,
+    backfill_opts: RequestOptions,
+) -> Result<(usize, usize, usize, Vec<AssetUpsertInput>)> {
+    let dex_raw = mainnet_cfg.get_str("hip3_tradfi_dex_name", "xyz");
+    let dex_name = if dex_raw.trim().is_empty() {
+        "xyz".to_string()
+    } else {
+        dex_raw.trim().to_ascii_lowercase()
+    };
+
+    let raw_perp_dexs = http.post_info_for_network_with_options(
+        &json!({ "type": "perpDexs" }),
+        mainnet_cfg,
+        false,
+        backfill_opts,
+    )?;
+    let dex_idx = parse_perp_dex_index(&raw_perp_dexs, &dex_name).ok_or_else(|| {
+        AegisError::Execution(format!(
+            "HIP-3 builder DEX '{dex_name}' not found in Hyperliquid Mainnet perpDexs response"
+        ))
+    })?;
+
+    let dex_meta_ctxs = http.post_info_for_network_with_options(
+        &json!({ "type": "metaAndAssetCtxs", "dex": dex_name.as_str() }),
+        mainnet_cfg,
+        false,
+        backfill_opts,
+    )?;
+    let valid_shape = dex_meta_ctxs.as_array().is_some_and(|arr| {
+        arr.len() >= 2
+            && arr[0].get("universe").and_then(Value::as_array).is_some()
+            && arr[1].is_array()
+    });
+    if !valid_shape {
+        return Err(AegisError::Execution(format!(
+            "Failed to parse Hyperliquid Mainnet metaAndAssetCtxs for HIP-3 DEX '{dex_name}'"
+        )));
+    }
+
+    let qualified_meta_ctxs = qualify_dex_meta_ctxs(&dex_meta_ctxs, &dex_name);
+    let has_all_ctx_mids = qualified_meta_ctxs
+        .as_array()
+        .and_then(|arr| arr.get(1))
+        .and_then(Value::as_array)
+        .is_some_and(|ctxs| {
+            !ctxs.is_empty()
+                && ctxs
+                    .iter()
+                    .all(|c| parse_hl_f64_opt(c.get("midPx")).is_some_and(|p| p > 0.0))
+        });
+    let dex_mids = if has_all_ctx_mids {
+        HashMap::new()
+    } else {
+        let raw_mids = http
+            .fetch_all_mids_for_dex(&dex_name, mainnet_cfg)
+            .unwrap_or_default();
+        qualify_dex_mids(raw_mids, &dex_name)
+    };
+
+    let mut dex_parsed =
+        MarketWatcher::parse_live_asset_inputs(&qualified_meta_ctxs, &dex_mids, mainnet_cfg)
+            .unwrap_or_default();
+    let offset = 100_000u32.saturating_add(dex_idx.saturating_mul(10_000));
+    for item in &mut dex_parsed {
+        item.asset_index = offset.saturating_add(item.asset_index);
+    }
+
+    let dex_total = dex_parsed.len();
+    let dex_core = dex_parsed.iter().filter(|a| a.is_core_eligible).count();
+    let dex_event = dex_parsed.iter().filter(|a| a.is_event_eligible).count();
+
+    let mut dex_eligible: Vec<AssetUpsertInput> = dex_parsed
+        .into_iter()
+        .filter(|a| a.is_core_eligible || a.is_event_eligible)
+        .collect();
+    dex_eligible.sort_by(|a, b| b.day_volume_usdc.total_cmp(&a.day_volume_usdc));
+
+    Ok((dex_total, dex_core, dex_event, dex_eligible))
 }
 
 /// Fetches Hyperliquid Mainnet public market metadata, completed OHLCV candles, and funding history.
@@ -95,9 +226,9 @@ pub fn fetch_mainnet_raw_history_at(
             )
         })?;
 
-    let total_exchange_perps = parsed.len();
-    let total_core_eligible = parsed.iter().filter(|a| a.is_core_eligible).count();
-    let total_event_eligible = parsed.iter().filter(|a| a.is_event_eligible).count();
+    let mut total_exchange_perps = parsed.len();
+    let mut total_core_eligible = parsed.iter().filter(|a| a.is_core_eligible).count();
+    let mut total_event_eligible = parsed.iter().filter(|a| a.is_event_eligible).count();
 
     let mut eligible: Vec<AssetUpsertInput> = parsed
         .into_iter()
@@ -122,6 +253,30 @@ pub fn fetch_mainnet_raw_history_at(
             }
         } else {
             eligible.truncate(max_assets);
+        }
+    }
+
+    if mainnet_cfg.get_bool("enable_hip3_xyz_tradfi", false) {
+        let (dex_total, dex_core, dex_event, dex_eligible) =
+            fetch_hip3_dex_eligible_inputs(http, &mainnet_cfg, backfill_opts)?;
+        total_exchange_perps += dex_total;
+        total_core_eligible += dex_core;
+        total_event_eligible += dex_event;
+
+        let mut seen_coins: HashSet<String> = eligible
+            .iter()
+            .filter_map(|a| {
+                normalize_hyperliquid_symbol(&a.raw_symbol_or_coin)
+                    .ok()
+                    .map(|(_, c)| c.to_ascii_uppercase())
+            })
+            .collect();
+        for item in dex_eligible {
+            if let Ok((_, coin)) = normalize_hyperliquid_symbol(&item.raw_symbol_or_coin) {
+                if seen_coins.insert(coin.to_ascii_uppercase()) {
+                    eligible.push(item);
+                }
+            }
         }
     }
 
@@ -442,5 +597,260 @@ mod tests {
             .expect("mainnet raw history with 600 warmup_bars clamps to 500");
         assert_eq!(raw_1h.eval_start_ms, eval_start_1h);
         assert_eq!(raw_1h.fetch_since_ms, eval_start_1h - 500 * bar_ms_1h);
+    }
+
+    #[test]
+    fn test_fetch_mainnet_raw_history_truncates_native_then_appends_hip3_xyz() {
+        use std::sync::{Arc, Mutex};
+        type RecordedRequestLog = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+        let bar_ms = 14_400_000i64;
+        let now_ts = 1_750_000_000_000i64 + 1_800_000;
+        let until_ms = (now_ts / bar_ms) * bar_ms;
+        let fetch_since_ms = until_ms - (5 * 86_400_000 + 24 * bar_ms);
+
+        let recorded_reqs: RecordedRequestLog = Arc::new(Mutex::new(Vec::new()));
+        let recorded_reqs_srv = Arc::clone(&recorded_reqs);
+
+        let srv = MockHttpServer::start_json(move |_path, body| {
+            let typ = body
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let dex = body.get("dex").and_then(Value::as_str).map(str::to_string);
+            let coin = body
+                .pointer("/req/coin")
+                .or_else(|| body.get("coin"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            recorded_reqs_srv
+                .lock()
+                .unwrap()
+                .push((typ.clone(), dex.clone(), coin.clone()));
+
+            match (typ.as_str(), dex.as_deref()) {
+                ("perpDexs", _) => (200, json!([null, { "name": "xyz" }, { "name": "flx" }])),
+                ("metaAndAssetCtxs", None) => (
+                    200,
+                    json!([
+                        {
+                            "universe": [
+                                { "name": "ETH", "szDecimals": 4, "maxLeverage": 25 },
+                                { "name": "SOL", "szDecimals": 2, "maxLeverage": 20 },
+                                { "name": "DOGE", "szDecimals": 0, "maxLeverage": 10 },
+                                { "name": "BTC", "szDecimals": 5, "maxLeverage": 40 },
+                                { "name": "DUST", "szDecimals": 2, "maxLeverage": 10 }
+                            ]
+                        },
+                        [
+                            {
+                                "markPx": "3000.0", "midPx": "3000.0", "oraclePx": "3000.0",
+                                "prevDayPx": "2950.0", "funding": "0.00001",
+                                "dayNtlVlm": "90000000.0", "openInterest": "2000.0"
+                            },
+                            {
+                                "markPx": "150.0", "midPx": "150.0", "oraclePx": "150.0",
+                                "prevDayPx": "148.0", "funding": "0.00001",
+                                "dayNtlVlm": "60000000.0", "openInterest": "30000.0"
+                            },
+                            {
+                                "markPx": "0.2", "midPx": "0.2", "oraclePx": "0.2",
+                                "prevDayPx": "0.19", "funding": "0.00001",
+                                "dayNtlVlm": "30000000.0", "openInterest": "10000000.0"
+                            },
+                            {
+                                "markPx": "60000.0", "midPx": "60000.0", "oraclePx": "60000.0",
+                                "prevDayPx": "59500.0", "funding": "0.0000125",
+                                "dayNtlVlm": "20000000.0", "openInterest": "200.0"
+                            },
+                            {
+                                "markPx": "1.0", "midPx": "1.0", "oraclePx": "1.0",
+                                "prevDayPx": "1.0", "funding": "0.00001",
+                                "dayNtlVlm": "100000.0", "openInterest": "50000.0"
+                            }
+                        ]
+                    ]),
+                ),
+                ("metaAndAssetCtxs", Some("xyz")) => (
+                    200,
+                    json!([
+                        {
+                            "universe": [
+                                { "name": "xyz:NVDA", "szDecimals": 2, "maxLeverage": 10 },
+                                { "name": "DELISTED", "szDecimals": 2, "maxLeverage": 10, "isDelisted": true },
+                                { "name": "EUR", "szDecimals": 1, "maxLeverage": 20 },
+                                { "name": "xyz:LOWVOL", "szDecimals": 2, "maxLeverage": 10 }
+                            ]
+                        },
+                        [
+                            {
+                                "markPx": "135.5", "midPx": "135.5", "oraclePx": "135.5",
+                                "prevDayPx": "134.0", "funding": "-0.00001",
+                                "dayNtlVlm": "8000000.0", "openInterest": "150000.0"
+                            },
+                            {
+                                "markPx": "10.0", "midPx": "10.0", "oraclePx": "10.0",
+                                "prevDayPx": "10.0", "funding": "0.0",
+                                "dayNtlVlm": "5000000.0", "openInterest": "50000.0"
+                            },
+                            {
+                                "markPx": "1.08", "midPx": null, "oraclePx": "1.08",
+                                "prevDayPx": "1.078", "funding": "-0.000005",
+                                "dayNtlVlm": "700000.0", "openInterest": "15000000.0"
+                            },
+                            {
+                                "markPx": "50.0", "midPx": "50.0", "oraclePx": "50.0",
+                                "prevDayPx": "50.0", "funding": "0.0",
+                                "dayNtlVlm": "200000.0", "openInterest": "1000.0"
+                            }
+                        ]
+                    ]),
+                ),
+                ("allMids", Some("xyz")) => (200, json!({ "EUR": "1.082", "xyz:NVDA": "135.5" })),
+                ("candleSnapshot", _) => {
+                    let req_coin = coin.as_deref().unwrap_or("BTC");
+                    let px = match req_coin {
+                        "ETH" => "3000.0",
+                        "BTC" => "60000.0",
+                        "xyz:NVDA" => "135.5",
+                        "xyz:EUR" => "1.08",
+                        _ => "10.0",
+                    };
+                    let mut candles = Vec::new();
+                    let total_completed = (until_ms - fetch_since_ms) / bar_ms;
+                    for i in 0..total_completed {
+                        let t = fetch_since_ms + i * bar_ms;
+                        candles.push(json!({
+                            "t": t,
+                            "T": t + bar_ms - 1,
+                            "s": req_coin,
+                            "i": "4h",
+                            "o": px,
+                            "h": px,
+                            "l": px,
+                            "c": px,
+                            "v": "500.0"
+                        }));
+                    }
+                    (200, Value::Array(candles))
+                }
+                ("fundingHistory", _) => {
+                    let req_coin = coin.as_deref().unwrap_or("BTC");
+                    (
+                        200,
+                        json!([
+                            {
+                                "coin": req_coin,
+                                "fundingRate": "-0.00001",
+                                "time": fetch_since_ms + 3_600_000
+                            }
+                        ]),
+                    )
+                }
+                _ => (404, json!({})),
+            }
+        });
+
+        let client = HyperliquidHttpClient::new(5);
+        let opts = MainnetHistoryFetchOptions {
+            days: 5,
+            timeframe: "4h".to_string(),
+            warmup_bars: 24,
+            max_assets: 2,
+        };
+
+        // 1. Pure-crypto (enable_hip3_xyz_tradfi = false): truncates native to 2 (ETH + BTC preserved), zero perpDexs calls
+        let mut cfg_crypto = ConfigMap::from_defaults();
+        cfg_crypto.insert("execution_mode", "PAPER");
+        cfg_crypto.insert("paper_market_data_source", "testnet");
+        cfg_crypto.insert("hyperliquid_mainnet_url", srv.base_url());
+        cfg_crypto.insert("hyperliquid_allowed_hosts", "127.0.0.1");
+        cfg_crypto.insert("enable_hip3_xyz_tradfi", "false");
+
+        let raw_crypto = fetch_mainnet_raw_history_at(&client, &cfg_crypto, &opts, now_ts)
+            .expect("pure-crypto fetch succeeds");
+        assert_eq!(raw_crypto.total_exchange_perps, 5);
+        assert_eq!(raw_crypto.total_core_eligible, 4);
+        assert_eq!(raw_crypto.total_event_eligible, 4);
+        let crypto_coins: Vec<&str> = raw_crypto.assets.iter().map(|a| a.coin.as_str()).collect();
+        assert_eq!(crypto_coins, vec!["ETH", "BTC"]);
+        assert!(
+            recorded_reqs
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(t, _, _)| t != "perpDexs"),
+            "pure-crypto mode must never call perpDexs"
+        );
+
+        // 2. HIP-3 enabled: truncates native to max_assets=2 (ETH + BTC) then appends ALL eligible xyz assets (2) -> 4 total!
+        recorded_reqs.lock().unwrap().clear();
+        let mut cfg_xyz = cfg_crypto.clone();
+        cfg_xyz.insert("enable_hip3_xyz_tradfi", "true");
+
+        let raw_combined = fetch_mainnet_raw_history_at(&client, &cfg_xyz, &opts, now_ts)
+            .expect("combined native + xyz fetch succeeds");
+        assert_eq!(raw_combined.total_exchange_perps, 8);
+        assert_eq!(raw_combined.total_core_eligible, 6);
+        assert_eq!(raw_combined.total_event_eligible, 6);
+
+        let combined_coins: Vec<&str> = raw_combined
+            .assets
+            .iter()
+            .map(|a| a.coin.as_str())
+            .collect();
+        assert_eq!(
+            combined_coins,
+            vec!["ETH", "BTC", "xyz:NVDA", "xyz:EUR"],
+            "must preserve truncated native=2 and append all eligible xyz=2 for total 4"
+        );
+
+        let nvda = raw_combined
+            .assets
+            .iter()
+            .find(|a| a.coin == "xyz:NVDA")
+            .unwrap();
+        assert_eq!(nvda.symbol, "xyz:NVDA-USDC");
+        assert_eq!(nvda.asset_index, 110_000);
+
+        let eur = raw_combined
+            .assets
+            .iter()
+            .find(|a| a.coin == "xyz:EUR")
+            .unwrap();
+        assert_eq!(eur.symbol, "xyz:EUR-USDC");
+        // Index 2 in universe (after 1 delisted slot at idx 1) -> 110_002, with allMids fallback
+        assert_eq!(eur.asset_index, 110_002);
+        assert!((eur.mid_price - 1.082).abs() < 1e-9);
+
+        for asset in &raw_combined.assets {
+            assert_eq!(
+                raw_combined.bars_by_asset.get(&asset.id).map(Vec::len),
+                Some(5 * 6 + 24),
+                "missing completed bars for {}",
+                asset.coin
+            );
+            assert_eq!(
+                raw_combined.funding_events.get(&asset.id).map(Vec::len),
+                Some(1),
+                "missing funding history for {}",
+                asset.coin
+            );
+        }
+
+        let reqs = recorded_reqs.lock().unwrap();
+        assert!(reqs
+            .iter()
+            .any(|(t, _, c)| t == "candleSnapshot" && c.as_deref() == Some("xyz:NVDA")));
+        assert!(reqs
+            .iter()
+            .any(|(t, _, c)| t == "fundingHistory" && c.as_deref() == Some("xyz:NVDA")));
+        assert!(reqs
+            .iter()
+            .any(|(t, _, c)| t == "candleSnapshot" && c.as_deref() == Some("xyz:EUR")));
+        assert!(reqs
+            .iter()
+            .any(|(t, _, c)| t == "fundingHistory" && c.as_deref() == Some("xyz:EUR")));
     }
 }
