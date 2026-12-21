@@ -5411,9 +5411,13 @@ mod tests {
         // 5. In-memory slot deduplication & bounded retention
         let mut seen = HashSet::new();
         for i in 0..MAX_IN_MEMORY_DIGEST_SLOTS {
-            record_sent_digest_slot(&mut seen, format!("2026-12-{i:02}T08"));
+            record_sent_digest_slot(&mut seen, format!("2026-11-{i:02}T08"));
         }
         assert_eq!(seen.len(), MAX_IN_MEMORY_DIGEST_SLOTS);
+        // Re-recording an existing slot does not trigger eviction
+        record_sent_digest_slot(&mut seen, "2026-11-22T08".to_string());
+        assert_eq!(seen.len(), MAX_IN_MEMORY_DIGEST_SLOTS);
+        // Recording a 65th distinct slot clears older entries and retains the new slot
         record_sent_digest_slot(&mut seen, "2026-12-22T08".to_string());
         assert!(seen.contains("2026-12-22T08"));
         assert_eq!(seen.len(), 1);
