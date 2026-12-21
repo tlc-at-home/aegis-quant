@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — 100% DOM-NODE DATA TABLES, DIRTY-CHECKING & OUTAGE SAFETY
+   AEGIS QUANT v3.1.1 — 100% DOM-NODE DATA TABLES, DIRTY-CHECKING & OUTAGE SAFETY
    ============================================================================ */
 
 import {
@@ -41,6 +41,12 @@ import {
   createSleeveTag,
   createEmptyRow,
 } from '/js/format.js';
+
+function isTradfiRow(item) {
+  if (item && typeof item.is_tradfi === 'boolean') return item.is_tradfi;
+  const sym = String(item?.coin || item?.symbol || '');
+  return sym.includes(':');
+}
 
 export const VAULT_SORT_EXTRACTORS = {
   name: (v) => String(v?.name || v?.vault_address || ''),
@@ -87,7 +93,8 @@ const HELD_SORT_EXTRACTORS = {
     Math.abs(toFiniteNumber(heldItem?.s1_weight_contrib) ?? 0) +
     Math.abs(toFiniteNumber(heldItem?.s2_weight_contrib) ?? 0) +
     Math.abs(toFiniteNumber(heldItem?.s3_weight_contrib) ?? 0) +
-    Math.abs(toFiniteNumber(heldItem?.s4_weight_contrib) ?? 0),
+    Math.abs(toFiniteNumber(heldItem?.s4_weight_contrib) ?? 0) +
+    Math.abs(toFiniteNumber(heldItem?.s5_weight_contrib) ?? 0),
 };
 
 const CLOSED_SORT_EXTRACTORS = {
@@ -182,6 +189,21 @@ const S4_SORT_EXTRACTORS = {
   current_weight: (r) => toFiniteNumber(r?.current_weight),
 };
 
+const S5_SORT_EXTRACTORS = {
+  symbol: (r) => String(r?.symbol ?? ''),
+  mark_price: (r) => toFiniteNumber(r?.mark_price),
+  day_volume_usdc: (r) => toFiniteNumber(r?.day_volume_usdc),
+  open_interest_usdc: (r) => toFiniteNumber(r?.open_interest_usdc),
+  funding_rate_hourly: (r) => toFiniteNumber(r?.funding_rate_hourly),
+  funding_apr_pct: (r) => toFiniteNumber(r?.funding_apr_pct),
+  is_core_eligible: (r) => (r?.is_core_eligible ? 2 : r?.is_event_eligible ? 1 : 0),
+  direction: (r) => (r?.direction ? String(r.direction) : null),
+  event_trigger: (r) => (r?.event_trigger ? String(r.event_trigger) : null),
+  w_s5_tradfi: (r) => toFiniteNumber(r?.w_s5_tradfi),
+  target_weight: (r) => toFiniteNumber(r?.target_weight),
+  current_weight: (r) => toFiniteNumber(r?.current_weight),
+};
+
 const SCANNER_SORT_EXTRACTORS = {
   symbol: (a) => String(a?.symbol ?? ''),
   coin: (a) => String(a?.coin ?? ''),
@@ -193,10 +215,11 @@ const SCANNER_SORT_EXTRACTORS = {
   funding_rate_hourly: (a) => toFiniteNumber(a?.funding_rate_hourly),
   max_leverage: (a) => toFiniteNumber(a?.max_leverage),
   eligibility_rank: (a) =>
-    (a?.is_priority_watched ? 8 : 0) +
-    (a?.is_core_eligible ? 4 : 0) +
-    (a?.is_event_eligible ? 2 : 0) +
-    (a?._is_carry_eligible ? 1 : 0),
+    (a?.is_priority_watched ? 16 : 0) +
+    (a?.is_core_eligible ? 8 : 0) +
+    (a?.is_event_eligible ? 4 : 0) +
+    (a?._is_carry_eligible ? 2 : 0) +
+    (isTradfiRow(a) ? 1 : 0),
 };
 
 const AUDIT_SORT_EXTRACTORS = {
@@ -583,18 +606,26 @@ export function renderPriorityAndWorkingTable(dash, forceRender = false) {
       !state.closingSymbols.has(String(p.symbol))
     );
   });
-  const heldInWatch = prio.filter((p) => {
+  const heldInWatchItems = prio.filter((p) => {
     const aid = Number(p.asset_id);
     const st = String(p.position_status || '').toUpperCase();
     return heldAssetIds.has(aid) || st === 'OPEN';
-  }).length;
+  });
+  const heldInWatch = heldInWatchItems.length;
+  const tradfiHeldInWatch = heldInWatchItems.filter((p) => isTradfiRow(p)).length;
+  const cryptoHeldInWatch = Math.max(0, heldInWatch - tradfiHeldInWatch);
   const splitNoteEl = getEl('watch-split-note');
   if (splitNoteEl) {
     if (heldInWatch > 0) {
       splitNoteEl.textContent = `${passiveWatched.length} Watching · ${heldInWatch} Held`;
+      splitNoteEl.title =
+        tradfiHeldInWatch > 0
+          ? `${passiveWatched.length} passive watching · ${heldInWatch} open holdings in watchlist (${cryptoHeldInWatch} Crypto · ${tradfiHeldInWatch} TradFi)`
+          : `${passiveWatched.length} passive watching · ${heldInWatch} open holdings in watchlist`;
       splitNoteEl.hidden = false;
     } else {
       splitNoteEl.textContent = '';
+      splitNoteEl.title = '';
       splitNoteEl.hidden = true;
     }
   }
@@ -706,6 +737,12 @@ export function renderPriorityAndWorkingTable(dash, forceRender = false) {
       const oS2 = toFiniteNumber(o.s2_weight_contrib) ?? 0;
       const oS3 = toFiniteNumber(o.s3_weight_contrib) ?? 0;
       const oS4 = toFiniteNumber(o.s4_weight_contrib) ?? 0;
+      const oS5 = toFiniteNumber(o.s5_weight_contrib) ?? 0;
+      if (Math.abs(oS5) > 1e-4) {
+        stateNodes.push(
+          createSleeveTag('s5', `Sleeve 5 HIP-3 TradFi (${fmtPct(oS5)})`, 'TRADFI S5')
+        );
+      }
       if (Math.abs(oS4) > 1e-4) {
         stateNodes.push(
           createSleeveTag('s4', `Sleeve 4 Funding Carry Pairs (${fmtPct(oS4)})`, 'CARRY S4')
@@ -727,10 +764,19 @@ export function renderPriorityAndWorkingTable(dash, forceRender = false) {
         );
       }
 
+      const oSymWrap = h(
+        'div',
+        { className: 'holding-symbol-cell' },
+        h('span', { className: 'sym-badge', text: String(o.symbol ?? '') }),
+        isTradfiRow(o)
+          ? createSleeveTag('s5', 'Sleeve 5 HIP-3 TradFi Market', 'S5')
+          : null
+      );
+
       return h(
         'tr',
         null,
-        h('td', null, h('span', { className: 'sym-badge', text: String(o.symbol ?? '') })),
+        h('td', null, oSymWrap),
         h('td', null, h('div', { className: 'sleeve-mix-pills' }, ...stateNodes)),
         h(
           'td',
@@ -771,8 +817,22 @@ export function renderPriorityAndWorkingTable(dash, forceRender = false) {
 
     const p = entry.item;
     const statusLabel = String(p.event_trigger || 'PRIORITY_WATCH');
-    const isCarryWatch = statusLabel.toUpperCase() === 'CARRY_PAIR';
-    const watchStateCell = isCarryWatch
+    const statusUpper = statusLabel.toUpperCase();
+    const isCarryWatch = statusUpper === 'CARRY_PAIR';
+    const isTradfiWatch = statusUpper === 'TRADFI_REV_CARRY';
+    const pIsTradfi = isTradfiRow(p);
+    const watchStateCell = isTradfiWatch
+      ? h(
+          'td',
+          null,
+          h(
+            'div',
+            { className: 'sleeve-mix-pills' },
+            h('span', { className: 'status-pill tradfi', text: statusLabel }),
+            createSleeveTag('s5', 'Sleeve 5 HIP-3 TradFi', 'S5')
+          )
+        )
+      : isCarryWatch
       ? h(
           'td',
           null,
@@ -784,10 +844,16 @@ export function renderPriorityAndWorkingTable(dash, forceRender = false) {
           )
         )
       : h('td', null, h('span', { className: 'status-pill watch', text: statusLabel }));
+    const pSymWrap = h(
+      'div',
+      { className: 'holding-symbol-cell' },
+      h('span', { className: 'sym-badge', text: String(p.symbol ?? '') }),
+      pIsTradfi ? createSleeveTag('s5', 'Sleeve 5 HIP-3 TradFi Market', 'S5') : null
+    );
     return h(
       'tr',
       null,
-      h('td', null, h('span', { className: 'sym-badge', text: String(p.symbol ?? '') })),
+      h('td', null, pSymWrap),
       watchStateCell,
       h('td', null, h('span', { className: 'pnl-flat', text: '—' })),
       h(
@@ -863,6 +929,13 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
     dash?.max_open_positions,
     dash?.active_cap_open_count,
     dash?.pre_cap_open_count,
+    dash?.enable_hip3_xyz_tradfi,
+    dash?.crypto_max_positions,
+    dash?.tradfi_max_positions,
+    dash?.crypto_open_count,
+    dash?.tradfi_open_count,
+    dash?.crypto_active_cap_open_count,
+    dash?.tradfi_active_cap_open_count,
     dash?.execution_mode,
     pmHealth.failed_symbols,
     pmHealth.unfilled_stop_breach_symbols,
@@ -883,10 +956,25 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
   tbody.dataset.truncated = 'false';
 
   const capEpochMs = Number(dash?.risk_capital_cap_updated_at_ms ?? 0);
-  const maxOpenPositions = Math.max(
+  const cryptoMaxPositions = Math.max(
     1,
-    Number(dash?.max_open_positions ?? getConfigFloatFromDash(dash, 'max_open_positions', 6))
+    Number(
+      dash?.crypto_max_positions ??
+        dash?.max_open_positions ??
+        getConfigFloatFromDash(dash, 'max_open_positions', 6)
+    )
   );
+  const tradfiMaxPositions = Math.max(
+    0,
+    Number(
+      dash?.tradfi_max_positions ??
+        getConfigFloatFromDash(dash, 'tradfi_max_positions', 0)
+    )
+  );
+  const tradfiEnabled = Boolean(
+    dash?.enable_hip3_xyz_tradfi ?? state.health?.enable_hip3_xyz_tradfi
+  );
+
   const hasServerCounts =
     typeof dash?.active_cap_open_count === 'number' &&
     typeof dash?.pre_cap_open_count === 'number' &&
@@ -897,14 +985,57 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
   const activeCapCount = hasServerCounts
     ? dash.active_cap_open_count
     : held.length - preCapCount;
+
+  const hasServerPartitioned =
+    typeof dash?.crypto_open_count === 'number' &&
+    typeof dash?.tradfi_open_count === 'number' &&
+    typeof dash?.crypto_active_cap_open_count === 'number' &&
+    typeof dash?.tradfi_active_cap_open_count === 'number' &&
+    held.length === rawHeld.length;
+  const tradfiHeldItems = held.filter((heldItem) => isTradfiRow(heldItem));
+  const cryptoHeldItems = held.filter((heldItem) => !isTradfiRow(heldItem));
+  const tradfiTotalCount = hasServerPartitioned
+    ? dash.tradfi_open_count
+    : tradfiHeldItems.length;
+  const cryptoTotalCount = hasServerPartitioned
+    ? dash.crypto_open_count
+    : cryptoHeldItems.length;
+  const tradfiActiveCount = hasServerPartitioned
+    ? dash.tradfi_active_cap_open_count
+    : tradfiHeldItems.filter((hItem) => !isPreCapHolding(hItem, capEpochMs)).length;
+  const cryptoActiveCount = hasServerPartitioned
+    ? dash.crypto_active_cap_open_count
+    : cryptoHeldItems.filter((hItem) => !isPreCapHolding(hItem, capEpochMs)).length;
   const totalHeldCount = activeCapCount + preCapCount;
 
   if (pill) {
-    pill.textContent =
-      preCapCount > 0
-        ? `${activeCapCount}/${maxOpenPositions} Cap · ${preCapCount} Pre-Cap (${totalHeldCount} Total)`
-        : `${activeCapCount}/${maxOpenPositions} Cap`;
-    pill.classList.toggle('cap-exceeded', activeCapCount > maxOpenPositions);
+    if (tradfiEnabled || tradfiTotalCount > 0) {
+      const capLabel = `${cryptoActiveCount}/${cryptoMaxPositions} C · ${tradfiActiveCount}/${tradfiMaxPositions} T`;
+      pill.textContent =
+        preCapCount > 0
+          ? `${capLabel} · ${preCapCount} Pre-Cap (${totalHeldCount} Total)`
+          : capLabel;
+      const cryptoExceeded = cryptoActiveCount > cryptoMaxPositions;
+      const tradfiExceeded = tradfiActiveCount > tradfiMaxPositions;
+      pill.classList.toggle('cap-exceeded', cryptoExceeded || tradfiExceeded);
+      const cryptoTip = `Crypto: ${cryptoActiveCount}/${cryptoMaxPositions}${
+        cryptoTotalCount > cryptoActiveCount ? ` (${cryptoTotalCount} total)` : ''
+      }`;
+      const tradfiTip = `TradFi: ${tradfiActiveCount}/${tradfiMaxPositions}${
+        tradfiTotalCount > tradfiActiveCount ? ` (${tradfiTotalCount} total)` : ''
+      }`;
+      pill.title =
+        cryptoExceeded || tradfiExceeded
+          ? `${cryptoTip} · ${tradfiTip} (Cap Exceeded)`
+          : `${cryptoTip} · ${tradfiTip}`;
+    } else {
+      pill.textContent =
+        preCapCount > 0
+          ? `${activeCapCount}/${cryptoMaxPositions} Cap · ${preCapCount} Pre-Cap (${totalHeldCount} Total)`
+          : `${activeCapCount}/${cryptoMaxPositions} Cap`;
+      pill.classList.toggle('cap-exceeded', activeCapCount > cryptoMaxPositions);
+      pill.title = `Crypto: ${activeCapCount}/${cryptoMaxPositions}`;
+    }
   }
   if (closeAllBtn) {
     closeAllBtn.hidden = held.length === 0;
@@ -975,11 +1106,17 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
     if (rowAlert) rowClasses.push('row-surveillance-alert');
     if (rowClasses.length > 0) tr.className = rowClasses.join(' ');
 
+    const hIsTradfi = isTradfiRow(heldItem);
     const symWrap = h(
       'div',
       { className: 'holding-symbol-cell' },
       h('span', { className: 'sym-badge', text: String(heldItem.symbol ?? '') })
     );
+    if (hIsTradfi) {
+      symWrap.appendChild(
+        createSleeveTag('s5', 'Sleeve 5 HIP-3 TradFi Position', 'S5 TradFi')
+      );
+    }
     if (isPreCap) {
       symWrap.appendChild(h('span', { className: 'pre-cap-badge', text: 'PRE-CAP' }));
     }
@@ -1064,17 +1201,41 @@ export function renderOpenHoldingsTable(dash, forceRender = false) {
       state.activePnlHoverKey
     );
 
+    const hS1 = toFiniteNumber(heldItem.s1_weight_contrib) ?? 0;
+    const hS2 = toFiniteNumber(heldItem.s2_weight_contrib) ?? 0;
+    const hS3 = toFiniteNumber(heldItem.s3_weight_contrib) ?? 0;
+    const hS4 = toFiniteNumber(heldItem.s4_weight_contrib) ?? 0;
+    const hS5 = toFiniteNumber(heldItem.s5_weight_contrib) ?? 0;
+    const sleeveTags = [];
+    if (hIsTradfi) {
+      if (Math.abs(hS1) > 1e-4) {
+        sleeveTags.push(createSleeveTag('s1', 'Sleeve 1 Carry-Momentum', `S1 ${fmtPct(hS1)}`));
+      }
+      if (Math.abs(hS2) > 1e-4) {
+        sleeveTags.push(createSleeveTag('s2', 'Sleeve 2 Trend-Breakout', `S2 ${fmtPct(hS2)}`));
+      }
+      if (Math.abs(hS3) > 1e-4) {
+        sleeveTags.push(createSleeveTag('s3', 'Sleeve 3 Event-Reversion', `S3 ${fmtPct(hS3)}`));
+      }
+      if (Math.abs(hS4) > 1e-4) {
+        sleeveTags.push(createSleeveTag('s4', 'Sleeve 4 Funding Carry Pairs', `S4 ${fmtPct(hS4)}`));
+      }
+      sleeveTags.push(createSleeveTag('s5', 'Sleeve 5 HIP-3 TradFi', `S5 ${fmtPct(hS5)}`));
+    } else {
+      sleeveTags.push(
+        createSleeveTag('s1', 'Sleeve 1 Carry-Momentum', `S1 ${fmtPct(hS1)}`),
+        createSleeveTag('s2', 'Sleeve 2 Trend-Breakout', `S2 ${fmtPct(hS2)}`),
+        createSleeveTag('s3', 'Sleeve 3 Event-Reversion', `S3 ${fmtPct(hS3)}`),
+        createSleeveTag('s4', 'Sleeve 4 Funding Carry Pairs', `S4 ${fmtPct(hS4)}`)
+      );
+      if (Math.abs(hS5) > 1e-4) {
+        sleeveTags.push(createSleeveTag('s5', 'Sleeve 5 HIP-3 TradFi', `S5 ${fmtPct(hS5)}`));
+      }
+    }
     const tdSleeves = h(
       'td',
       null,
-      h(
-        'div',
-        { className: 'sleeve-mix-pills' },
-        createSleeveTag('s1', 'Sleeve 1 Carry-Momentum', `S1 ${fmtPct(heldItem.s1_weight_contrib || 0)}`),
-        createSleeveTag('s2', 'Sleeve 2 Trend-Breakout', `S2 ${fmtPct(heldItem.s2_weight_contrib || 0)}`),
-        createSleeveTag('s3', 'Sleeve 3 Event-Reversion', `S3 ${fmtPct(heldItem.s3_weight_contrib || 0)}`),
-        createSleeveTag('s4', 'Sleeve 4 Funding Carry Pairs', `S4 ${fmtPct(heldItem.s4_weight_contrib || 0)}`)
-      )
+      h('div', { className: 'sleeve-mix-pills' }, ...sleeveTags)
     );
 
     const tdAction = h(
@@ -1507,6 +1668,131 @@ function renderSleeveS4Table(s4, dash, force) {
   attachRowSortData(tbS4, sliced, S4_SORT_EXTRACTORS);
 }
 
+function renderSleeveS5Table(s5, dash, force, query = '') {
+  const tbS5 = getEl('tbody-sleeve-s5');
+  if (!tbS5) return;
+  const sortSpec = state.tableSort['table-sleeve-s5'];
+  const degraded = hasDegradedSection(dash, 'v_assets_sleeve_s5');
+  const tradfiEnabled = Boolean(
+    dash?.enable_hip3_xyz_tradfi ?? state.health?.enable_hip3_xyz_tradfi
+  );
+  const minOi = toFiniteNumber(
+    dash?.tradfi_min_open_interest_usdc ?? state.health?.tradfi_min_open_interest_usdc
+  );
+  const fp = computeFingerprint([s5, sortSpec, degraded, tradfiEnabled, minOi, query]);
+  if (!force && !isSectionDirty('tab-s5', fp)) return;
+
+  if (degraded && s5.length === 0) {
+    tbS5.dataset.truncated = 'false';
+    tbS5.replaceChildren(
+      createEmptyRow(
+        12,
+        '⚠ v_assets_sleeve_s5 query unavailable — Sleeve 5 TradFi telemetry degraded',
+        'table-error-cell'
+      )
+    );
+    return;
+  }
+
+  const sorted = sortItemsForTable(s5, 'table-sleeve-s5', S5_SORT_EXTRACTORS);
+  const sliced = sorted.slice(0, 100);
+  tbS5.dataset.truncated = sorted.length > sliced.length ? 'true' : 'false';
+
+  if (sliced.length === 0) {
+    const emptyMsg = !tradfiEnabled && s5.length === 0 && !query
+      ? 'HIP-3 TradFi Sleeve 5 is disabled (enable_hip3_xyz_tradfi = false).'
+      : query
+      ? 'No Sleeve 5 TradFi assets matching filter.'
+      : 'No eligible Sleeve 5 TradFi assets found yet — waiting for scanner refresh.';
+    tbS5.replaceChildren(createEmptyRow(12, emptyMsg));
+    return;
+  }
+
+  const oiHint = minOi !== null && minOi > 0 ? ` (OI threshold: ${fmtUsd(minOi, 0)})` : '';
+  const rows = sliced.map((r) => {
+    const fundingApr = toFiniteNumber(r.funding_apr_pct);
+    const wCls = pnlToneClass(r.w_s5_tradfi, 0.0005);
+    const triggerStr = r.event_trigger ? String(r.event_trigger) : '';
+    const isTradfiTrigger = triggerStr.toUpperCase() === 'TRADFI_REV_CARRY';
+    const dirStr = r.direction ? String(r.direction).toUpperCase() : '';
+    const maxLev = toFiniteNumber(r.max_leverage);
+    const annVol = toFiniteNumber(r.annualized_vol);
+    const beta = toFiniteNumber(r.market_beta);
+    const symTitleParts = [];
+    if (maxLev !== null && maxLev > 0) symTitleParts.push(`Max Leverage: ${maxLev.toFixed(0)}x`);
+    if (annVol !== null) symTitleParts.push(`Ann Vol: ${(annVol * 100).toFixed(1)}%`);
+    if (beta !== null) symTitleParts.push(`Beta: ${beta.toFixed(2)}`);
+
+    const eligNode = r.is_core_eligible
+      ? h('span', {
+          className: 'sp-tag s2',
+          title: `Meets core TradFi eligibility${oiHint}`,
+          text: 'CORE ELIGIBLE',
+        })
+      : r.is_event_eligible
+      ? h('span', {
+          className: 'sp-tag s3',
+          title: `Event eligible only${oiHint}`,
+          text: 'EVENT',
+        })
+      : h('span', {
+          className: 'pnl-flat',
+          title: `Below core eligibility${oiHint}`,
+          text: 'SCAN',
+        });
+
+    const dirNode =
+      dirStr === 'LONG'
+        ? h('span', { className: 'side-pill long', text: 'LONG' })
+        : dirStr === 'SHORT'
+        ? h('span', { className: 'side-pill short', text: 'SHORT' })
+        : h('span', { className: 'pnl-flat', text: '—' });
+
+    return h(
+      'tr',
+      null,
+      h(
+        'td',
+        null,
+        h('span', {
+          className: 'sym-badge',
+          text: String(r.symbol ?? ''),
+          title: symTitleParts.join(' · '),
+        })
+      ),
+      h('td', { className: 'num-cell', text: fmtPrice(r.mark_price) }),
+      h('td', { className: 'num-cell', text: fmtUsd(r.day_volume_usdc, 0) }),
+      h('td', { className: 'num-cell', text: fmtUsd(r.open_interest_usdc, 0) }),
+      h('td', {
+        className: 'num-cell',
+        text: `${(Number(r.funding_rate_hourly || 0) * 100).toFixed(4)}%`,
+      }),
+      h('td', {
+        className: `num-cell ${pnlToneClass(fundingApr, 0.005)}`,
+        text: fmtSignedPct(fundingApr, 2) ?? '—',
+      }),
+      h('td', null, eligNode),
+      h('td', null, dirNode),
+      h(
+        'td',
+        null,
+        triggerStr
+          ? h('span', {
+              className: isTradfiTrigger ? 'status-pill tradfi' : 'status-pill watch',
+              text: triggerStr,
+            })
+          : '—'
+      ),
+      h('td', { className: `num-cell ${wCls}`, text: fmtPct(r.w_s5_tradfi) }),
+      h('td', { className: 'num-cell text-strong-white', text: fmtPct(r.target_weight) }),
+      h('td', { className: 'num-cell', text: fmtPct(r.current_weight) })
+    );
+  });
+
+  tbS5.replaceChildren(...rows);
+  attachRowSortData(tbS5, sliced, S5_SORT_EXTRACTORS);
+}
+
 function renderPerpScannerTable(scanner, dash, force) {
   const tbScan = getEl('tbody-perp-scanner');
   if (!tbScan) return;
@@ -1541,13 +1827,16 @@ function renderPerpScannerTable(scanner, dash, force) {
 
   if (sliced.length === 0) {
     tbScan.replaceChildren(
-      createEmptyRow(10, 'No Hyperliquid perp assets matching search filter.')
+      createEmptyRow(10, 'No Hyperliquid market assets matching search filter.')
     );
     return;
   }
 
   const rows = sliced.map((a) => {
     const mixDiv = h('div', { className: 'sleeve-mix-pills' });
+    if (isTradfiRow(a)) {
+      mixDiv.appendChild(createSleeveTag('s5', 'Sleeve 5 HIP-3 TradFi Market', 'TRADFI S5'));
+    }
     if (a.is_priority_watched) {
       mixDiv.appendChild(h('span', { className: 'sp-tag s1', text: '1s PRIORITY' }));
     }
@@ -1695,6 +1984,7 @@ export function renderExplorerTabs(dash, forceRender = false) {
   const s2 = (dash.v_assets_sleeve_s2 || []).filter(matchSym);
   const s3 = (dash.v_assets_sleeve_s3 || []).filter(matchSym);
   const s4 = (dash.v_assets_sleeve_s4 || []).filter(matchSym);
+  const s5 = (dash.v_assets_sleeve_s5 || []).filter(matchSym);
   const scanner = (dash.exchange_assets || []).filter(matchSym);
   const audits = dash.order_audit || [];
   const logs = dash.telemetry_logs || [];
@@ -1707,6 +1997,7 @@ export function renderExplorerTabs(dash, forceRender = false) {
   setCnt('tab-count-s2', s2.length);
   setCnt('tab-count-s3', s3.length);
   setCnt('tab-count-s4', s4.length);
+  setCnt('tab-count-s5', s5.length);
   setCnt('tab-count-scanner', scanner.length);
   setCnt('tab-count-console', audits.length + logs.length);
 
@@ -1722,6 +2013,9 @@ export function renderExplorerTabs(dash, forceRender = false) {
       break;
     case 's4':
       renderSleeveS4Table(s4, dash, forceRender);
+      break;
+    case 's5':
+      renderSleeveS5Table(s5, dash, forceRender, query);
       break;
     case 'scanner':
       renderPerpScannerTable(scanner, dash, forceRender);

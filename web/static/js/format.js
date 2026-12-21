@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — FORMATTERS, SAFE DOM BUILDER & SORT COMPARATORS
+   AEGIS QUANT v3.1.1 — FORMATTERS, SAFE DOM BUILDER & SORT COMPARATORS
    ============================================================================ */
 
 export const OFFICIAL_HLP_TESTNET = '0xa15099a30bbf2e68942d6f4c43d70d04faeab0a0';

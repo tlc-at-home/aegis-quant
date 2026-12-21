@@ -39,7 +39,7 @@ use aegis_core::{
     compute_atr, extract_hl_oid, is_hip3_tradfi_coin, normalize_hyperliquid_symbol, now_ms,
     parse_hl_f64, round_dp, timeframe_to_ms, AegisError, ClosedPositionView, ConfigMap,
     ExchangeAsset, ExecutionMode, HeldAssetView, OhlcvBar, OrderSide, OrderedAssetView,
-    PortfolioSnapshot, PositionRecord, PositionStatus, Result, TradingRunMode,
+    PortfolioSnapshot, PositionRecord, PositionStatus, Result, TradingRunMode, PLATFORM_VERSION,
 };
 use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput, WorkingOrderInput};
 use aegis_risk::{
@@ -2875,7 +2875,7 @@ impl ExecutionEngine {
                 self.db
                     .log_telemetry("CRITICAL", "execution.engine", &msg, Some(details.clone()));
             let html = format!(
-                "🔴 <b>AEGIS v2.2 // AUTO_DELEVERAGE_LIQ_BUFFER</b>\n\
+                "🔴 <b>AEGIS v{PLATFORM_VERSION} // AUTO_DELEVERAGE_LIQ_BUFFER</b>\n\
                 Live Equity: <code>${live_eq_for_mm:.2}</code> · Maint Margin: <code>${maint_margin_usdc:.2}</code>\n\
                 Buffer: <code>{ratio:.2}x</code> &lt; <code>{min_mm_buffer_mult:.2}x</code>"
             );
@@ -3981,7 +3981,7 @@ impl ExecutionEngine {
                                 symbol = %h.symbol,
                                 side = side.as_str(),
                                 funding_rate_hourly = sig.funding_rate_hourly,
-                                "v2.2: Deferring non-urgent signal exit before favorable UTC :00 funding settlement"
+                                "Deferring non-urgent signal exit before favorable UTC :00 funding settlement"
                             );
                             continue;
                         }
@@ -3991,7 +3991,7 @@ impl ExecutionEngine {
                                 symbol = %h.symbol,
                                 side = side.as_str(),
                                 funding_rate_hourly = sig.funding_rate_hourly,
-                                "v2.2: Accelerating non-urgent signal exit to ImmediateIoc before adverse UTC :00 funding"
+                                "Accelerating non-urgent signal exit to ImmediateIoc before adverse UTC :00 funding"
                             );
                             accelerate_ioc = true;
                         }
@@ -4402,7 +4402,7 @@ impl ExecutionEngine {
                 tracing::warn!(
                     position_id = pid,
                     max_hold_hours = carry_unhedged_max_hold_hours,
-                    "v2.2: Auto-closing stale unhedged CARRY_PAIR leg"
+                    "Auto-closing stale unhedged CARRY_PAIR leg"
                 );
                 match self.close_or_cancel_position(pid, "CARRY_UNHEDGED_TIMEOUT", Some(300)) {
                     Ok(close_res) if close_res.final_status != "OPEN" => {
@@ -5240,7 +5240,7 @@ impl ExecutionEngine {
                             tracing::debug!(
                                 symbol = %asset.symbol,
                                 reason = %reason,
-                                "v2.2: Blocking candidate due to empirical 30d portfolio covariance sigma cap"
+                                "Blocking candidate due to empirical 30d portfolio covariance sigma cap"
                             );
                             continue;
                         }
@@ -5286,7 +5286,7 @@ impl ExecutionEngine {
                         side = plan.side.as_str(),
                         expected_hourly_funding = expected_hourly_funding,
                         hold_hours = expected_directional_hold_hours,
-                        "v2.2: Skipping S1/S2 directional entry where projected funding hold cost exceeds 50% gross edge"
+                        "Skipping S1/S2 directional entry where projected funding hold cost exceeds 50% gross edge"
                     );
                     continue;
                 }
@@ -5537,7 +5537,7 @@ impl ExecutionEngine {
                             symbol = %asset.symbol,
                             capped_notional = single_shot_capped_notional,
                             min_notional = eff_risk.limits.min_order_notional_usdc,
-                            "v2.2: Walk-cost cap reduced notional below min_order_notional_usdc; skipping candidate"
+                            "Walk-cost cap reduced notional below min_order_notional_usdc; skipping candidate"
                         );
                         continue;
                     }
@@ -6833,7 +6833,7 @@ impl ExecutionEngine {
         let safe_eff = escape_html(&report.effective_mode);
         let safe_reason = escape_html(&clean_reason);
         let html = format!(
-            "{} <b>AEGIS v2.2 // RUN MODE: {safe_eff}</b>\n\
+            "{} <b>AEGIS v{PLATFORM_VERSION} // RUN MODE: {safe_eff}</b>\n\
             Transition: <code>{safe_prev}</code> → <code>{safe_eff}</code>\n\
             Working Cancelled: <code>{working_orders_cancelled}</code> · Open Closed: <code>{open_positions_closed}</code>\n\
             Remaining: <code>{rem_open}</code> OPEN · <code>{rem_working}</code> WORKING · PnL: <code>${:.2}</code>\n\

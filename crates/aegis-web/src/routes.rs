@@ -16,7 +16,7 @@ use axum::{
     Router,
 };
 
-/// Builds the complete Aegis Quant v2.0 Axum `Router` backed by MariaDB 13.0 and the 7 SQL Views.
+/// Builds the complete Aegis Quant Axum `Router` backed by MariaDB 13.0 and the 7 SQL Views.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         // Static Showroom UI Assets (web/static/)
@@ -27,7 +27,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/app.js", get(serve_app_js))
         .route("/static/app.js", get(serve_app_js))
         .route("/js/:filename", get(serve_js_module))
-        // v2.0 REST API & Real-Time SSE Stream
+        // REST API & Real-Time SSE Stream
         .route("/api/v1/health", get(get_health_handler))
         .route("/api/v1/dashboard", get(get_dashboard_handler))
         .route("/api/v1/state", get(get_dashboard_handler))

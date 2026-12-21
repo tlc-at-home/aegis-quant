@@ -1,9 +1,10 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — FLAGSHIP OBSIDIAN GLASSMORPHISM THEME
+   AEGIS QUANT v3.1.1 — FLAGSHIP OBSIDIAN GLASSMORPHISM THEME
    Hyperliquid L1 Multi-Sleeve Real-Time Quantitative Terminal
    ============================================================================ */
 
 :root {
+  color-scheme: dark;
   --bg-void: #060911;
   --bg-deep: #0a0f1d;
   --bg-glass: rgba(14, 21, 38, 0.72);
@@ -15,6 +16,7 @@
   --border-glow-amber: rgba(245, 158, 11, 0.42);
   --border-glow-rose: rgba(244, 63, 94, 0.45);
   --border-glow-violet: rgba(139, 92, 246, 0.45);
+  --border-glow-pink: rgba(244, 114, 182, 0.45);
 
   --text-primary: #f8fafc;
   --text-secondary: #cbd5e1;
@@ -31,6 +33,8 @@
   --neon-rose-soft: rgba(244, 63, 94, 0.16);
   --neon-violet: #8b5cf6;
   --neon-violet-soft: rgba(139, 92, 246, 0.16);
+  --neon-pink: #f472b6;
+  --neon-pink-soft: rgba(244, 114, 182, 0.16);
 
   /* Semantic PnL Palette (Obsidian Glassmorphism · WCAG AA+/AAA) */
   --pnl-profit: #34d399;
@@ -1092,14 +1096,39 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   gap: 8px;
 }
 
-@container (min-width: 520px) {
+/* 2-col narrow mobile: keep 5th card balanced full-width */
+@container (max-width: 359px) {
+  .sleeve-bars-list .sleeve-stat-box.s5 {
+    grid-column: 1 / -1;
+  }
+}
+
+/* 3+2 balanced bento grid at medium panel widths (e.g. 1280px split view) */
+@container (min-width: 360px) and (max-width: 479px) {
   .sleeve-bars-list {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .sleeve-bars-list .sleeve-stat-box.s1,
+  .sleeve-bars-list .sleeve-stat-box.s2,
+  .sleeve-bars-list .sleeve-stat-box.s3 {
+    grid-column: span 2;
+  }
+  .sleeve-bars-list .sleeve-stat-box.s4,
+  .sleeve-bars-list .sleeve-stat-box.s5 {
+    grid-column: span 3;
+  }
+}
+
+/* Single crisp 5-column row at >= 480px panel width (1440px+ desktop & stacked tablet) */
+@container (min-width: 480px) {
+  .sleeve-bars-list {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
   }
 }
 
 .sleeve-stat-box {
-  padding: 9px 10px;
+  padding: 8px 9px;
   border-radius: 8px;
   background: rgba(6, 9, 17, 0.55);
   border: 1px solid var(--border-subtle);
@@ -1111,6 +1140,7 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
 .sleeve-stat-box.s2 { border-left: 3px solid var(--neon-emerald); }
 .sleeve-stat-box.s3 { border-left: 3px solid var(--neon-amber); }
 .sleeve-stat-box.s4 { border-left: 3px solid var(--neon-violet); }
+.sleeve-stat-box.s5 { border-left: 3px solid var(--neon-pink); }
 
 .sleeve-stat-name {
   font-size: 9.5px;
@@ -1122,10 +1152,21 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
 }
 
 .sleeve-stat-val {
-  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 13px;
   font-weight: 800;
   margin-top: 3px;
   font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.sleeve-stat-share {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 /* ============================================================================
@@ -1442,6 +1483,12 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   border: 1px solid var(--border-glow-violet);
 }
 
+.status-pill.tradfi {
+  background: var(--neon-pink-soft);
+  color: #f9a8d4;
+  border: 1px solid var(--border-glow-pink);
+}
+
 .sleeve-mix-pills {
   display: inline-flex;
   align-items: center;
@@ -1479,6 +1526,12 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   border: 1px solid rgba(139, 92, 246, 0.42);
 }
 
+.sp-tag.s5 {
+  background: var(--neon-pink-soft);
+  color: #f9a8d4;
+  border: 1px solid rgba(244, 114, 182, 0.44);
+}
+
 .pnl-pos { color: var(--pnl-profit); font-weight: 700; }
 .pnl-neg { color: var(--pnl-loss); font-weight: 700; }
 .pnl-flat { color: var(--pnl-flat); }
@@ -1502,7 +1555,7 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
 }
 
 /* ============================================================================
-   MULTI-SLEEVE EXPLORER TABS & 150+ PERP SCANNER
+   MULTI-SLEEVE EXPLORER TABS & CRYPTO / TRADFI MARKET SCANNER
    ============================================================================ */
 .explorer-tabs-bar {
   display: flex;
@@ -1580,6 +1633,14 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   border-color: var(--border-glow-violet);
   color: #c4b5fd;
   box-shadow: 0 0 14px rgba(139, 92, 246, 0.22);
+}
+
+.tab-btn[data-tab="s5"].active,
+.tab-btn[data-tab="s5"][aria-selected="true"] {
+  background: linear-gradient(135deg, rgba(244, 114, 182, 0.24), rgba(139, 92, 246, 0.12));
+  border-color: var(--border-glow-pink);
+  color: #f9a8d4;
+  box-shadow: 0 0 14px rgba(244, 114, 182, 0.22);
 }
 
 .tab-count {
@@ -3162,14 +3223,17 @@ dialog.aegis-native-dialog.run-mode-modal {
 .text-amber-bold { color: #fbbf24; font-weight: 700; }
 .text-violet { color: #c4b5fd; }
 .text-violet-bold { color: #c4b5fd; font-weight: 700; }
+.text-pink { color: #f9a8d4; }
+.text-pink-bold { color: #f9a8d4; font-weight: 700; }
 .text-strong-white { font-weight: 700; color: #fff; }
 
 .swatch-cyan { background: #00f2fe; }
 .swatch-emerald { background: #10b981; }
 .swatch-amber { background: #f59e0b; }
 .swatch-violet { background: #8b5cf6; }
+.swatch-pink { background: #f472b6; }
 
-.canvas-wrapper-sleeve { height: 184px; }
+.canvas-wrapper-sleeve { height: 214px; }
 .glass-panel-compact { padding: 12px 18px; gap: 10px; }
 .panel-header-compact { padding-bottom: 8px; }
 .console-subhead-cyan { margin-bottom: 8px; font-weight: 700; color: var(--neon-cyan); }

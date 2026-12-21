@@ -1,4 +1,4 @@
-//! Aegis Quant v2.0 Commercial Web Dashboard & Real-Time REST/SSE Server (`aegis-web`).
+//! Aegis Quant Commercial Web Dashboard & Real-Time REST/SSE Server (`aegis-web`).
 //! Strict module manifest adhering to the zero-logic `lib.rs` policy (Rule 9 of `PLAN_V2.md`).
 
 pub mod assets;

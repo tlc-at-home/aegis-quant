@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — APPLICATION STATE, DOM REGISTRY & FINGERPRINT CACHE
+   AEGIS QUANT v3.1.1 — APPLICATION STATE, DOM REGISTRY & FINGERPRINT CACHE
    ============================================================================ */
 
 import { compareSortValues } from '/js/format.js';
@@ -213,6 +213,7 @@ const STATIC_ELEMENT_IDS = [
   'sleeve-s2-weight',
   'sleeve-s3-weight',
   'sleeve-s4-weight',
+  'sleeve-s5-weight',
   'watch-split-note',
   'btn-toggle-watch-all',
   'table-priority-ordered',
@@ -232,6 +233,7 @@ const STATIC_ELEMENT_IDS = [
   'tab-count-s2',
   'tab-count-s3',
   'tab-count-s4',
+  'tab-count-s5',
   'tab-count-scanner',
   'tab-count-console',
   'scanner-search-input',
@@ -243,6 +245,8 @@ const STATIC_ELEMENT_IDS = [
   'tbody-sleeve-s3',
   'table-sleeve-s4',
   'tbody-sleeve-s4',
+  'table-sleeve-s5',
+  'tbody-sleeve-s5',
   'table-perp-scanner',
   'tbody-perp-scanner',
   'table-order-audit',

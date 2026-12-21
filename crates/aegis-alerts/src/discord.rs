@@ -5,7 +5,7 @@ use crate::formatter::{
 };
 #[cfg(test)]
 use crate::telegram::is_loopback_url;
-use aegis_core::{sanitize_telemetry_message, AegisError, Result};
+use aegis_core::{sanitize_telemetry_message, AegisError, Result, PLATFORM_VERSION};
 #[cfg(test)]
 use parking_lot::Mutex;
 use reqwest::blocking::Client as BlockingClient;
@@ -217,7 +217,7 @@ pub struct DiscordSendOutcome {
 
 fn dispatch_discord_post(client: &BlockingClient, url: &str, markdown: &str) -> DiscordSendOutcome {
     let payload = json!({
-        "username": "Aegis Quant v2.0",
+        "username": format!("Aegis Quant v{PLATFORM_VERSION}"),
         "content": markdown,
         "allowed_mentions": {
             "parse": []
@@ -542,7 +542,7 @@ mod tests {
         let requests = srv.requests();
         assert_eq!(requests.len(), 1);
         let body = &requests[0].json_body;
-        assert_eq!(body["username"], "Aegis Quant v2.0");
+        assert_eq!(body["username"], format!("Aegis Quant v{PLATFORM_VERSION}"));
         assert_eq!(body["allowed_mentions"], json!({ "parse": [] }));
         assert!(body["content"]
             .as_str()

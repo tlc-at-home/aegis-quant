@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v2.0 — MODALS (AUTH, VAULT <dialog>, TOAST, ALERT BANNERS)
+   AEGIS QUANT v3.1.1 — MODALS (AUTH, VAULT <dialog>, TOAST, ALERT BANNERS)
    ============================================================================ */
 
 import { state, getEl, SUPPORTS_INVOKER_COMMANDS } from '/js/state.js';
@@ -1672,7 +1672,7 @@ const RUN_MODE_DESCRIPTIONS = {
   DRAIN: {
     title: '🟡 DRAIN MODE ACTIVE — GRACEFUL WIND-DOWN (CLOSE-ONLY)',
     summary:
-      'Resting WORKING entry orders cancelled and new entries blocked. Existing OPEN holdings remain guarded by 1s SL/TP and close normally on S1/S2/S3/S4 exit signals.',
+      'Resting WORKING entry orders cancelled and new entries blocked. Existing OPEN holdings remain guarded by 1s SL/TP and close normally on S1–S5 exit signals.',
   },
   PAUSED: {
     title: '🟠 STRATEGY PAUSED — HOLD & GUARD MODE',
