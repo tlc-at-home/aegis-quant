@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v3.1.1 — ENTRYPOINT, KPI/HEADER RENDERERS & EVENT ORCHESTRATION
+   AEGIS QUANT v3.1.2 — ENTRYPOINT, KPI/HEADER RENDERERS & EVENT ORCHESTRATION
    ============================================================================ */
 
 import {
@@ -36,6 +36,7 @@ import {
   switchRiskTier,
   switchTradingRunMode,
   triggerTelegramTestAlert,
+  sendPortfolioDigest,
   triggerHyperliquidReconcile,
   closePositionOrOrder,
   closeAllOpenPositions,
@@ -96,7 +97,7 @@ function renderHealthAndTopBar(health, dash) {
   const platformVer =
     (health && health.platform_version) ||
     (activeDash && activeDash.platform_version) ||
-    '3.1.1';
+    '3.1.2';
   const verPill = getEl('platform-version-pill');
   if (verPill) verPill.textContent = `v${platformVer}`;
   const expectedTitle = `AEGIS QUANT v${platformVer} // Hyperliquid L1 Multi-Sleeve Real-Time Quantitative Terminal`;
@@ -1250,6 +1251,10 @@ document.addEventListener('click', (evt) => {
   }
   if (target.closest('#btn-telegram-test')) {
     triggerTelegramTestAlert();
+    return;
+  }
+  if (target.closest('#btn-telegram-digest')) {
+    sendPortfolioDigest();
     return;
   }
   if (target.closest('#btn-open-config-modal')) {

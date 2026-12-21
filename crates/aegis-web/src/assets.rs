@@ -90,6 +90,36 @@ pub static ASSET_JS_MAIN: StaticAssetEntry = StaticAssetEntry::new(
     "application/javascript; charset=utf-8",
     include_bytes!("../../../web/static/js/main.js"),
 );
+pub static ASSET_FAVICON_ICO: StaticAssetEntry = StaticAssetEntry::new(
+    "favicon.ico",
+    "image/x-icon",
+    include_bytes!("../../../web/static/favicon.ico"),
+);
+pub static ASSET_FAVICON_32: StaticAssetEntry = StaticAssetEntry::new(
+    "favicon-32x32.png",
+    "image/png",
+    include_bytes!("../../../web/static/favicon-32x32.png"),
+);
+pub static ASSET_APPLE_TOUCH_ICON: StaticAssetEntry = StaticAssetEntry::new(
+    "apple-touch-icon.png",
+    "image/png",
+    include_bytes!("../../../web/static/apple-touch-icon.png"),
+);
+pub static ASSET_ICON_192: StaticAssetEntry = StaticAssetEntry::new(
+    "assets/aegis-icon-192.png",
+    "image/png",
+    include_bytes!("../../../web/static/assets/aegis-icon-192.png"),
+);
+pub static ASSET_ICON_512: StaticAssetEntry = StaticAssetEntry::new(
+    "assets/aegis-icon-512.png",
+    "image/png",
+    include_bytes!("../../../web/static/assets/aegis-icon-512.png"),
+);
+pub static ASSET_SITE_WEBMANIFEST: StaticAssetEntry = StaticAssetEntry::new(
+    "site.webmanifest",
+    "application/manifest+json; charset=utf-8",
+    include_bytes!("../../../web/static/site.webmanifest"),
+);
 
 /// Strict allowlist mapping `/js/:filename` exclusively to the 8 ES module assets.
 /// Rejects path traversal (`..`), arbitrary extensions, and unknown filenames with `None` (`404`).
@@ -103,6 +133,16 @@ pub fn resolve_js_module_asset(filename: &str) -> Option<&'static StaticAssetEnt
         "config.js" => Some(&ASSET_JS_CONFIG),
         "modals.js" => Some(&ASSET_JS_MODALS),
         "main.js" => Some(&ASSET_JS_MAIN),
+        _ => None,
+    }
+}
+
+/// Strict allowlist mapping `/assets/:filename` exclusively to the embedded AQ brand icon assets.
+/// Rejects path traversal (`..`), arbitrary extensions, and unknown filenames with `None` (`404`).
+pub fn resolve_brand_asset(filename: &str) -> Option<&'static StaticAssetEntry> {
+    match filename {
+        "aegis-icon-192.png" => Some(&ASSET_ICON_192),
+        "aegis-icon-512.png" => Some(&ASSET_ICON_512),
         _ => None,
     }
 }
@@ -211,4 +251,61 @@ pub async fn serve_static_asset(
         resp.headers_mut().insert(header::ETAG, hv);
     }
     resp.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brand_assets_are_embedded_with_expected_signatures_and_types() {
+        assert_eq!(ASSET_FAVICON_ICO.rel_path, "favicon.ico");
+        assert_eq!(ASSET_FAVICON_ICO.content_type, "image/x-icon");
+        assert!(ASSET_FAVICON_ICO
+            .bytes
+            .starts_with(&[0x00, 0x00, 0x01, 0x00]));
+        assert!(ASSET_FAVICON_ICO.etag().starts_with('"'));
+
+        for (asset, rel) in [
+            (&ASSET_FAVICON_32, "favicon-32x32.png"),
+            (&ASSET_APPLE_TOUCH_ICON, "apple-touch-icon.png"),
+            (&ASSET_ICON_192, "assets/aegis-icon-192.png"),
+            (&ASSET_ICON_512, "assets/aegis-icon-512.png"),
+        ] {
+            assert_eq!(asset.rel_path, rel);
+            assert_eq!(asset.content_type, "image/png");
+            assert!(
+                asset.bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{rel} must be a valid PNG"
+            );
+            assert!(asset.etag().ends_with('"'));
+        }
+
+        assert_eq!(ASSET_SITE_WEBMANIFEST.rel_path, "site.webmanifest");
+        assert_eq!(
+            ASSET_SITE_WEBMANIFEST.content_type,
+            "application/manifest+json; charset=utf-8"
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(ASSET_SITE_WEBMANIFEST.bytes).expect("valid webmanifest JSON");
+        assert_eq!(manifest["name"], "Aegis Quant");
+        assert_eq!(manifest["theme_color"], "#0a1624");
+        assert_eq!(manifest["background_color"], "#060b14");
+    }
+
+    #[test]
+    fn resolve_brand_asset_enforces_strict_allowlist() {
+        assert_eq!(
+            resolve_brand_asset("aegis-icon-192.png").map(|a| a.rel_path),
+            Some("assets/aegis-icon-192.png")
+        );
+        assert_eq!(
+            resolve_brand_asset("aegis-icon-512.png").map(|a| a.rel_path),
+            Some("assets/aegis-icon-512.png")
+        );
+        assert!(resolve_brand_asset("../index.html").is_none());
+        assert!(resolve_brand_asset("favicon.ico").is_none());
+        assert!(resolve_brand_asset("").is_none());
+        assert!(resolve_brand_asset("aegis-icon-192.png/").is_none());
+    }
 }

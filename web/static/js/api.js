@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v3.1.1 — REST API CLIENT, REFRESH DEDUP & REAL-TIME SSE STREAM
+   AEGIS QUANT v3.1.2 — REST API CLIENT, REFRESH DEDUP & REAL-TIME SSE STREAM
    ============================================================================ */
 
 import { state, getEl, invalidateSection } from '/js/state.js';
@@ -181,34 +181,63 @@ export async function switchRiskTier(tier) {
   }
 }
 
-export async function triggerTelegramTestAlert() {
-  const btn = getEl('btn-telegram-test');
+async function dispatchAlertRequest({
+  buttonId,
+  endpoint,
+  pendingMessage,
+  successPrefix,
+  failurePrefix,
+  errorPrefix,
+}) {
+  const btn = getEl(buttonId);
   if (btn) btn.disabled = true;
   try {
-    hooks.onToast('Dispatching formatted HTML Telegram test alert...');
-    const res = await apiFetch('/api/v1/alerts/test', {
+    hooks.onToast(pendingMessage);
+    const res = await apiFetch(endpoint, {
       method: 'POST',
       body: JSON.stringify({}),
     });
     const data = await res.json();
     if (!res.ok || data.delivered === false) {
       hooks.onToast(
-        `Telegram alert status: ${data.detail || data.error || 'Check bot credentials'}`,
+        `${failurePrefix}: ${data.detail || data.error || 'Check bot credentials'}`,
         true
       );
     } else {
       hooks.onToast(
-        `Telegram HTML alert delivered (${data.provider || 'telegram'} · HTTP ${
+        `${successPrefix} (${data.provider || 'telegram'} · HTTP ${
           data.http_status || 200
         })`
       );
     }
     await refreshAll(false);
   } catch (err) {
-    hooks.onToast(`Telegram test request error: ${err.message}`, true);
+    hooks.onToast(`${errorPrefix}: ${err.message}`, true);
   } finally {
     if (btn) btn.disabled = false;
   }
+}
+
+export async function triggerTelegramTestAlert() {
+  return dispatchAlertRequest({
+    buttonId: 'btn-telegram-test',
+    endpoint: '/api/v1/alerts/test',
+    pendingMessage: 'Dispatching formatted HTML Telegram test alert...',
+    successPrefix: 'Telegram HTML alert delivered',
+    failurePrefix: 'Telegram alert status',
+    errorPrefix: 'Telegram test request error',
+  });
+}
+
+export async function sendPortfolioDigest() {
+  return dispatchAlertRequest({
+    buttonId: 'btn-telegram-digest',
+    endpoint: '/api/v1/alerts/digest',
+    pendingMessage: 'Dispatching live Portfolio Digest alert...',
+    successPrefix: 'Portfolio digest delivered',
+    failurePrefix: 'Portfolio digest status',
+    errorPrefix: 'Portfolio digest request error',
+  });
 }
 
 export async function triggerHyperliquidReconcile() {
