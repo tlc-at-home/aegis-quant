@@ -1,8 +1,8 @@
 //! MariaDB `alert_queue` poller, persistent retry state machine, and delivery receipt tracking (`aegis-alerts::queue`).
 
 use crate::engine::{
-    is_duplicate_alert_within_window, record_alert_dedup_timestamp_with_ts, AlertEngine,
-    DEFAULT_ALERT_DEDUP_WINDOW_MS,
+    is_alert_event_enabled, is_duplicate_alert_within_window, record_alert_dedup_timestamp_with_ts,
+    AlertEngine, DEFAULT_ALERT_DEDUP_WINDOW_MS,
 };
 use aegis_core::{now_ms, AegisError, AlertQueueRecord, Result};
 use aegis_db::DatabaseManager;
@@ -125,7 +125,8 @@ fn row_to_alert_queue_record(r: mysql::Row) -> AlertQueueRecord {
 }
 
 /// Enqueues a rich HTML alert card into MariaDB `alert_queue` with `status = "PENDING"`,
-/// enforcing the 5-minute (300,000 ms) deduplication cooldown guard (excluding `SYSTEM_TEST_ALERT`).
+/// gating disabled alert categories (`Ok(0)`) and enforcing the 5-minute (300,000 ms)
+/// deduplication cooldown guard (excluding `SYSTEM_TEST_ALERT` and `PORTFOLIO_DIGEST_MANUAL`).
 /// Records the dedup timestamp *after* the database insert succeeds.
 pub fn enqueue_pending_alert(
     db: &DatabaseManager,
@@ -135,6 +136,9 @@ pub fn enqueue_pending_alert(
     payload_json: Option<&Value>,
 ) -> Result<i64> {
     let cfg = db.load_config_or_default();
+    if !is_alert_event_enabled(&cfg, event_type) {
+        return Ok(0);
+    }
     let window_ms = cfg
         .get_i64("alert_dedup_window_ms", DEFAULT_ALERT_DEDUP_WINDOW_MS)
         .max(0);
