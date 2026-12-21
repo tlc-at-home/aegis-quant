@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Rich HTML Telegram Card Templates & Config-Switchable Discord Alert Engine for Aegis Quant v2.0"
+description = "Rich HTML Telegram Card Templates & Config-Switchable Discord Alert Engine for Aegis Quant v3.1.2"
 
 [dependencies]
 aegis-core = { workspace = true }

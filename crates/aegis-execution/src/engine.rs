@@ -32,14 +32,19 @@ use crate::ws_client::{
     HyperliquidWsManager, WsStateCache, WsSubscriptionSet, WsTimingConfig,
 };
 use aegis_alerts::{
-    escape_html, format_cutover_reconcile_html, format_position_closed_html, AlertEngine,
-    CutoverReconcileAlert, PositionClosedAlert,
+    format_auto_deleverage_alert_html, format_cap_epoch_warning_alert_html,
+    format_cutover_reconcile_html, format_daily_drawdown_halt_alert_html,
+    format_drawdown_tier_alert_html, format_position_closed_html, format_ruin_halt_alert_html,
+    format_run_mode_alert_html, format_s5_dd_brake_alert_html, is_alert_event_enabled,
+    resolve_five_sleeve_weights, AlertContext, AlertEngine, AutoDeleverageAlert,
+    CapEpochWarningAlert, CutoverReconcileAlert, DailyDrawdownHaltAlert, DrawdownTierAlert,
+    PositionClosedAlert, RuinHaltAlert, RunModeAlert, S5DrawdownBrakeAlert,
 };
 use aegis_core::{
     compute_atr, extract_hl_oid, is_hip3_tradfi_coin, normalize_hyperliquid_symbol, now_ms,
     parse_hl_f64, round_dp, timeframe_to_ms, AegisError, ClosedPositionView, ConfigMap,
     ExchangeAsset, ExecutionMode, HeldAssetView, OhlcvBar, OrderSide, OrderedAssetView,
-    PortfolioSnapshot, PositionRecord, PositionStatus, Result, TradingRunMode, PLATFORM_VERSION,
+    PortfolioSnapshot, PositionRecord, PositionStatus, Result, TradingRunMode,
 };
 use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput, WorkingOrderInput};
 use aegis_risk::{
@@ -768,15 +773,31 @@ pub(crate) fn validate_cap_epoch_with_db(
 ) -> Result<Vec<String>> {
     let held = db.get_assets_held()?;
     let warnings = validate_cap_epoch_on_startup(cfg, &held, now_ms());
-    if emit_alert && !warnings.is_empty() {
+    if emit_alert && !warnings.is_empty() && is_alert_event_enabled(cfg, "CAP_EPOCH_WARNING") {
         let alerts = AlertEngine::new(db.clone());
-        let body = warnings.join("\n");
-        let _ = alerts.enqueue_html_alert(
-            "CAP_EPOCH_WARNING",
-            "WARNING",
-            &format!("<b>CAP EPOCH WARNING</b>\n<pre>{body}</pre>"),
-            Some(&json!({ "warnings": warnings })),
-        );
+        let cap_epoch_ms = if cfg.execution_mode().is_live_or_testnet() {
+            cfg.get_i64("risk_capital_cap_updated_at_ms", 0)
+        } else {
+            0
+        };
+        let excluded_positions: Vec<String> = if cap_epoch_ms > 0 {
+            held.iter()
+                .filter(|h| !is_deleverage_eligible_holding(h, cap_epoch_ms))
+                .map(|h| format!("{}#{}", h.symbol, h.position_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let alert = CapEpochWarningAlert {
+            cap_epoch_ms,
+            excluded_positions,
+            warnings: warnings.clone(),
+            timestamp_ms: now_ms(),
+            ctx: Some(AlertContext::from_config(cfg)),
+        };
+        let html = format_cap_epoch_warning_alert_html(&alert);
+        let payload = serde_json::to_value(&alert).ok();
+        let _ = alerts.enqueue_html_alert("CAP_EPOCH_WARNING", "WARNING", &html, payload.as_ref());
     }
     Ok(warnings)
 }
@@ -2232,6 +2253,133 @@ struct OpenPositionCloseOutcome {
     exchange_close_unfilled: bool,
 }
 
+fn weakest_sleeve_label(idx_opt: Option<usize>) -> Option<String> {
+    match idx_opt {
+        Some(0) => Some("S1 Carry".to_string()),
+        Some(1) => Some("S2 Trend".to_string()),
+        Some(2) => Some("S3 Event".to_string()),
+        Some(3) => Some("S4 Carry Pairs".to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn evaluate_drawdown_tier_transition_alert(
+    prev_tier: DrawdownTier,
+    next_tier: DrawdownTier,
+    uncapped_eq: f64,
+    next_wm: f64,
+    weakest_sleeve_idx: Option<usize>,
+    cfg: &ConfigMap,
+    timestamp_ms: i64,
+) -> Option<(&'static str, DrawdownTierAlert, String)> {
+    if prev_tier == next_tier {
+        return None;
+    }
+    let drawdown_pct = if next_wm.is_finite() && next_wm > 0.0 && uncapped_eq.is_finite() {
+        (((next_wm - uncapped_eq) / next_wm) * 100.0).max(0.0)
+    } else {
+        0.0
+    };
+    let frozen_sleeve = if next_tier.freeze_weakest_sleeve() {
+        weakest_sleeve_label(weakest_sleeve_idx)
+    } else {
+        None
+    };
+    let severity = match next_tier {
+        DrawdownTier::Normal => "INFO",
+        DrawdownTier::Tier1HalfGross | DrawdownTier::Tier2QuarterGrossFreezeWeakest => "WARNING",
+        DrawdownTier::Tier3Halted => "CRITICAL",
+    };
+    let alert = DrawdownTierAlert {
+        previous_tier: prev_tier.as_str().to_string(),
+        new_tier: next_tier.as_str().to_string(),
+        gross_multiplier: next_tier.gross_multiplier(),
+        uncapped_equity_usdc: uncapped_eq,
+        high_watermark_usdc: next_wm,
+        drawdown_pct,
+        frozen_sleeve,
+        timestamp_ms,
+        ctx: Some(AlertContext::from_config(cfg)),
+    };
+    let html = format_drawdown_tier_alert_html(&alert);
+    Some((severity, alert, html))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_s5_dd_brake_transition_alert(
+    prev_halted: &mut bool,
+    halted: bool,
+    s5_total_pnl_usdc: f64,
+    high_watermark_usdc: f64,
+    max_drawdown_pct: f64,
+    effective_equity_usdc: f64,
+    cooldown_until_ms: Option<i64>,
+    cfg: &ConfigMap,
+    timestamp_ms: i64,
+) -> Option<(&'static str, S5DrawdownBrakeAlert, String)> {
+    if *prev_halted == halted {
+        return None;
+    }
+    *prev_halted = halted;
+    let drawdown_usdc = if high_watermark_usdc.is_finite() && s5_total_pnl_usdc.is_finite() {
+        (high_watermark_usdc - s5_total_pnl_usdc).max(0.0)
+    } else {
+        0.0
+    };
+    let drawdown_pct_of_equity = if effective_equity_usdc.is_finite() && effective_equity_usdc > 0.0
+    {
+        (drawdown_usdc / effective_equity_usdc) * 100.0
+    } else {
+        0.0
+    };
+    let alert = S5DrawdownBrakeAlert {
+        tripped: halted,
+        s5_total_pnl_usdc,
+        high_watermark_usdc,
+        drawdown_usdc,
+        drawdown_pct_of_equity,
+        max_drawdown_pct: max_drawdown_pct * 100.0,
+        effective_equity_usdc,
+        cooldown_until_ms,
+        timestamp_ms,
+        ctx: Some(AlertContext::from_config(cfg)),
+    };
+    let severity = if halted { "WARNING" } else { "INFO" };
+    let html = format_s5_dd_brake_alert_html(&alert);
+    Some((severity, alert, html))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_daily_dd_halt_transition_alert(
+    prev_halted: &mut bool,
+    tripped: bool,
+    drawdown_pct: f64,
+    max_daily_drawdown_pct: f64,
+    peak_24h_equity_usdc: f64,
+    latest_equity_usdc: f64,
+    basis: &str,
+    cfg: &ConfigMap,
+    timestamp_ms: i64,
+) -> Option<(&'static str, DailyDrawdownHaltAlert, String)> {
+    if *prev_halted == tripped {
+        return None;
+    }
+    *prev_halted = tripped;
+    let alert = DailyDrawdownHaltAlert {
+        recovered: !tripped,
+        drawdown_pct,
+        max_daily_drawdown_pct,
+        peak_24h_equity_usdc,
+        latest_equity_usdc,
+        basis: basis.to_string(),
+        timestamp_ms,
+        ctx: Some(AlertContext::from_config(cfg)),
+    };
+    let severity = if tripped { "CRITICAL" } else { "INFO" };
+    let html = format_daily_drawdown_halt_alert_html(&alert);
+    Some((severity, alert, html))
+}
+
 /// Primary Aegis Quant v2.0 Execution Engine.
 #[derive(Clone)]
 pub struct ExecutionEngine {
@@ -2251,6 +2399,8 @@ pub struct ExecutionEngine {
     signal_engine: Arc<Mutex<SignalEngine>>,
     drawdown_tier: Arc<Mutex<DrawdownTier>>,
     s5_dd_state: Arc<Mutex<(f64, Option<i64>)>>,
+    s5_dd_halted_prev: Arc<Mutex<bool>>,
+    daily_dd_halted_prev: Arc<Mutex<bool>>,
     weakest_sleeve_idx: Arc<Mutex<Option<usize>>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
     ws_sub_tx: Arc<tokio::sync::watch::Sender<WsSubscriptionSet>>,
@@ -2316,6 +2466,8 @@ impl ExecutionEngine {
             signal_engine: Arc::new(Mutex::new(SignalEngine::default())),
             drawdown_tier: Arc::new(Mutex::new(DrawdownTier::Normal)),
             s5_dd_state: Arc::new(Mutex::new((0.0, None))),
+            s5_dd_halted_prev: Arc::new(Mutex::new(false)),
+            daily_dd_halted_prev: Arc::new(Mutex::new(false)),
             weakest_sleeve_idx: Arc::new(Mutex::new(None)),
             alert_wakeup_tx,
             ws_sub_tx,
@@ -2324,7 +2476,7 @@ impl ExecutionEngine {
 
     /// Evaluates the graduated drawdown state machine against `uncapped_eq`, updating
     /// `self.drawdown_tier` and persisting `drawdown_high_watermark_usdc` in `system_config`
-    /// whenever the high-watermark advances.
+    /// whenever the high-watermark advances. Emits `DRAWDOWN_TIER_CHANGED` strictly on state transition.
     fn sync_graduated_drawdown_state(
         &self,
         cfg: &ConfigMap,
@@ -2336,16 +2488,20 @@ impl ExecutionEngine {
         let tier3_pct = cfg
             .get_f64("max_daily_drawdown_pct", 0.15)
             .clamp(0.01, 0.90);
-        let prev_tier = *self.drawdown_tier.lock();
-        let (next_tier, next_wm) = evaluate_graduated_drawdown(
-            uncapped_eq,
-            stored_wm,
-            prev_tier,
-            tier1_pct,
-            tier2_pct,
-            tier3_pct,
-        );
-        *self.drawdown_tier.lock() = next_tier;
+        let (prev_tier, next_tier, next_wm) = {
+            let mut tier_guard = self.drawdown_tier.lock();
+            let prev = *tier_guard;
+            let (next, wm) = evaluate_graduated_drawdown(
+                uncapped_eq,
+                stored_wm,
+                prev,
+                tier1_pct,
+                tier2_pct,
+                tier3_pct,
+            );
+            *tier_guard = next;
+            (prev, next, wm)
+        };
         if next_wm.is_finite() && next_wm > 0.0 && (next_wm - stored_wm).abs() > 1e-4 {
             let _ = self.db.set_config_value(
                 "drawdown_high_watermark_usdc",
@@ -2353,12 +2509,121 @@ impl ExecutionEngine {
                 None,
             );
         }
+        if prev_tier != next_tier && is_alert_event_enabled(cfg, "DRAWDOWN_TIER_CHANGED") {
+            let weakest = *self.weakest_sleeve_idx.lock();
+            if let Some((severity, alert, html)) = evaluate_drawdown_tier_transition_alert(
+                prev_tier,
+                next_tier,
+                uncapped_eq,
+                next_wm,
+                weakest,
+                cfg,
+                now_ms(),
+            ) {
+                let payload = serde_json::to_value(&alert).ok();
+                self.enqueue_non_blocking_alert(
+                    "DRAWDOWN_TIER_CHANGED",
+                    severity,
+                    &html,
+                    payload.as_ref(),
+                );
+            }
+        }
         (next_tier, next_wm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_s5_dd_brake_alert(
+        &self,
+        cfg: &ConfigMap,
+        halted: bool,
+        s5_total_pnl_usdc: f64,
+        high_watermark_usdc: f64,
+        max_drawdown_pct: f64,
+        effective_equity_usdc: f64,
+        cooldown_until_ms: Option<i64>,
+        timestamp_ms: i64,
+    ) -> bool {
+        let transition_opt = {
+            let mut prev_guard = self.s5_dd_halted_prev.lock();
+            evaluate_s5_dd_brake_transition_alert(
+                &mut prev_guard,
+                halted,
+                s5_total_pnl_usdc,
+                high_watermark_usdc,
+                max_drawdown_pct,
+                effective_equity_usdc,
+                cooldown_until_ms,
+                cfg,
+                timestamp_ms,
+            )
+        };
+        if let Some((severity, alert, html)) = transition_opt {
+            if is_alert_event_enabled(cfg, "S5_DD_BRAKE") {
+                let payload = serde_json::to_value(&alert).ok();
+                self.enqueue_non_blocking_alert("S5_DD_BRAKE", severity, &html, payload.as_ref());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_daily_drawdown_halt_alert(
+        &self,
+        cfg: &ConfigMap,
+        tripped: bool,
+        drawdown_pct: f64,
+        max_daily_drawdown_pct: f64,
+        peak_24h_equity_usdc: f64,
+        latest_equity_usdc: f64,
+        basis: &str,
+        timestamp_ms: i64,
+    ) -> bool {
+        let transition_opt = {
+            let mut prev_guard = self.daily_dd_halted_prev.lock();
+            evaluate_daily_dd_halt_transition_alert(
+                &mut prev_guard,
+                tripped,
+                drawdown_pct,
+                max_daily_drawdown_pct,
+                peak_24h_equity_usdc,
+                latest_equity_usdc,
+                basis,
+                cfg,
+                timestamp_ms,
+            )
+        };
+        if let Some((severity, alert, html)) = transition_opt {
+            if is_alert_event_enabled(cfg, "DAILY_DRAWDOWN_HALT") {
+                let payload = serde_json::to_value(&alert).ok();
+                self.enqueue_non_blocking_alert(
+                    "DAILY_DRAWDOWN_HALT",
+                    severity,
+                    &html,
+                    payload.as_ref(),
+                );
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the currently tracked graduated drawdown tier.
     pub fn current_drawdown_tier(&self) -> DrawdownTier {
         *self.drawdown_tier.lock()
+    }
+
+    /// Returns whether the Sleeve 5 drawdown brake is currently tracked as halted.
+    pub fn current_s5_dd_halted(&self) -> bool {
+        *self.s5_dd_halted_prev.lock()
+    }
+
+    /// Returns whether the 24h daily drawdown breaker is currently tracked as halted.
+    pub fn current_daily_dd_halted(&self) -> bool {
+        *self.daily_dd_halted_prev.lock()
     }
 
     pub fn ws_cache(&self) -> &Arc<WsStateCache> {
@@ -2491,6 +2756,21 @@ impl ExecutionEngine {
             .db
             .server_version()
             .unwrap_or_else(|_| "13.0.2-MariaDB".to_string());
+        let held_after = self.db.get_assets_held().unwrap_or_default();
+        let exchange_assets = self.db.list_exchange_assets().unwrap_or_default();
+        let tradfi_markets = exchange_assets
+            .iter()
+            .filter(|a| is_hip3_tradfi_coin(&a.coin) || is_hip3_tradfi_coin(&a.symbol))
+            .count();
+        let crypto_markets = exchange_assets.len().saturating_sub(tradfi_markets);
+        let open_counts = count_partitioned_open_positions(&held_after);
+        let crypto_cap = post_reconcile_cfg.get_usize("max_open_positions", 6).max(1);
+        let tradfi_enabled = post_reconcile_cfg.get_bool("enable_hip3_xyz_tradfi", false);
+        let tradfi_cap = (tradfi_enabled || open_counts.tradfi > 0).then(|| {
+            post_reconcile_cfg
+                .get_usize("tradfi_max_positions", 3)
+                .max(1)
+        });
         let cutover_alert = CutoverReconcileAlert {
             execution_mode: post_reconcile_cfg.execution_mode().as_str().to_string(),
             mariadb_version: mariadb_ver,
@@ -2503,6 +2783,14 @@ impl ExecutionEngine {
             total_equity_usdc: snapshot.total_equity_usdc,
             available_cash_usdc: snapshot.available_cash_usdc,
             timestamp_ms: now_ms(),
+            crypto_open: Some(open_counts.crypto),
+            crypto_cap: Some(crypto_cap),
+            tradfi_open: Some(open_counts.tradfi),
+            tradfi_cap,
+            crypto_markets: (!exchange_assets.is_empty()).then_some(crypto_markets),
+            tradfi_markets: (!exchange_assets.is_empty()).then_some(tradfi_markets),
+            drawdown_tier: Some(self.current_drawdown_tier().as_str().to_string()),
+            ctx: Some(AlertContext::from_config(&post_reconcile_cfg)),
         };
         let html = format_cutover_reconcile_html(&cutover_alert);
         let payload = serde_json::to_value(&cutover_alert).ok();
@@ -2874,17 +3162,6 @@ impl ExecutionEngine {
             let _ =
                 self.db
                     .log_telemetry("CRITICAL", "execution.engine", &msg, Some(details.clone()));
-            let html = format!(
-                "🔴 <b>AEGIS v{PLATFORM_VERSION} // AUTO_DELEVERAGE_LIQ_BUFFER</b>\n\
-                Live Equity: <code>${live_eq_for_mm:.2}</code> · Maint Margin: <code>${maint_margin_usdc:.2}</code>\n\
-                Buffer: <code>{ratio:.2}x</code> &lt; <code>{min_mm_buffer_mult:.2}x</code>"
-            );
-            self.enqueue_non_blocking_alert(
-                "AUTO_DELEVERAGE_LIQ_BUFFER",
-                "CRITICAL",
-                &html,
-                Some(&details),
-            );
 
             // Cancel eligible WORKING orders immediately so no new margin commits
             for o in all_ordered
@@ -2955,6 +3232,43 @@ impl ExecutionEngine {
                         closed_reports.push(rep);
                     }
                 }
+            }
+
+            if is_alert_event_enabled(&cfg, "AUTO_DELEVERAGE_LIQ_BUFFER") {
+                let working_cancelled = closed_reports
+                    .iter()
+                    .filter(|r| r.final_status == "CANCELLED")
+                    .count();
+                let open_closed = closed_reports
+                    .iter()
+                    .filter(|r| r.final_status == "CLOSED")
+                    .count();
+                let affected_symbols: Vec<String> =
+                    closed_reports.iter().map(|r| r.symbol.clone()).collect();
+                let adl_alert = AutoDeleverageAlert {
+                    trigger_kind: "AUTO_DELEVERAGE_LIQ_BUFFER".to_string(),
+                    live_equity_usdc: live_eq_for_mm,
+                    threshold_usdc: maint_margin_usdc * min_mm_buffer_mult,
+                    maintenance_margin_usdc: Some(maint_margin_usdc),
+                    buffer_ratio_x: Some(ratio),
+                    min_buffer_mult: Some(min_mm_buffer_mult),
+                    working_cancelled,
+                    open_closed,
+                    affected_symbols,
+                    detail: format!(
+                        "Buffer {ratio:.2}x < {min_mm_buffer_mult:.2}x maintenance margin"
+                    ),
+                    timestamp_ms: now_ms(),
+                    ctx: Some(AlertContext::from_config(&cfg)),
+                };
+                let html = format_auto_deleverage_alert_html(&adl_alert);
+                let payload = serde_json::to_value(&adl_alert).unwrap_or(details);
+                self.enqueue_non_blocking_alert(
+                    "AUTO_DELEVERAGE_LIQ_BUFFER",
+                    "CRITICAL",
+                    &html,
+                    Some(&payload),
+                );
             }
 
             if !closed_reports.is_empty() {
@@ -4511,16 +4825,22 @@ impl ExecutionEngine {
                         min_equity_halt_usdc = min_equity_halt_usdc,
                         "RUIN_HALT triggered: uncapped equity fell below min_equity_halt_usdc; halting all new entries"
                     );
-                    let html = format!(
-                        "<b>RUIN_HALT CRITICAL</b>\n\
-                        Live uncapped equity <code>${uncapped_eq:.2}</code> fell below \
-                        floor <code>${min_equity_halt_usdc:.2}</code>. All new entries blocked; CLOSE/REDUCE only."
+                    let alert = RuinHaltAlert {
+                        uncapped_equity_usdc: uncapped_eq,
+                        min_equity_halt_usdc,
+                        open_positions: all_held.len(),
+                        working_orders: all_ordered.len(),
+                        timestamp_ms: now_ms(),
+                        ctx: Some(AlertContext::from_config(&cfg)),
+                    };
+                    let html = format_ruin_halt_alert_html(&alert);
+                    let payload = serde_json::to_value(&alert).ok();
+                    self.enqueue_non_blocking_alert(
+                        "RUIN_HALT",
+                        "CRITICAL",
+                        &html,
+                        payload.as_ref(),
                     );
-                    let details = json!({
-                        "uncapped_equity_usdc": uncapped_eq,
-                        "min_equity_halt_usdc": min_equity_halt_usdc,
-                    });
-                    self.enqueue_non_blocking_alert("RUIN_HALT", "CRITICAL", &html, Some(&details));
                     return Ok(report);
                 }
             }
@@ -4557,15 +4877,16 @@ impl ExecutionEngine {
                 .unwrap_or_default();
             let s5_total_pnl =
                 compute_s5_sleeve_total_pnl(&all_held, &s5_closed, &chop_pids, &carry_pids);
-            let halted = {
+            let (halted, s5_peak, s5_cooldown_until) = {
                 let mut s5_state = self.s5_dd_state.lock();
-                evaluate_s5_sleeve_dd_brake(
+                let h = evaluate_s5_sleeve_dd_brake(
                     s5_total_pnl,
                     eff_equity,
                     max_s5_dd_pct,
                     rebalance_now,
                     &mut s5_state,
-                )
+                );
+                (h, s5_state.0, s5_state.1)
             };
             if halted {
                 tracing::warn!(
@@ -4575,8 +4896,19 @@ impl ExecutionEngine {
                     "Sleeve 5 TradFi drawdown brake active; halting new TradFi entries (crypto S1 unaffected)"
                 );
             }
+            self.sync_s5_dd_brake_alert(
+                &cfg,
+                halted,
+                s5_total_pnl,
+                s5_peak,
+                max_s5_dd_pct,
+                eff_equity,
+                s5_cooldown_until,
+                rebalance_now,
+            );
             halted
         } else {
+            *self.s5_dd_halted_prev.lock() = false;
             false
         };
         let min_entry_interval_sec = cfg.get_i64("min_entry_interval_sec", 150).max(0);
@@ -4609,7 +4941,18 @@ impl ExecutionEngine {
                 && latest_equity > 0.0
             {
                 let dd_pct = (peak_24h - latest_equity) / peak_24h;
-                if dd_pct >= max_dd_pct {
+                let tripped = dd_pct >= max_dd_pct;
+                self.sync_daily_drawdown_halt_alert(
+                    &cfg,
+                    tripped,
+                    dd_pct.max(0.0) * 100.0,
+                    max_dd_pct * 100.0,
+                    peak_24h,
+                    latest_equity,
+                    "UNCAPPED_WALLET_EQUITY",
+                    rebalance_now,
+                );
+                if tripped {
                     tracing::warn!(
                         latest_equity = latest_equity,
                         peak_24h = peak_24h,
@@ -6522,6 +6865,27 @@ impl ExecutionEngine {
                         Err(e) => return Err(e),
                     };
                     if let Some(side) = side_opt {
+                        let is_carry_pos = self
+                            .db
+                            .get_position_entry_reason(position_id)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(TRIGGER_CARRY_PAIR);
+                        let (raw_s3, raw_s4) = if is_carry_pos {
+                            (0.0, pos.s3_weight_contrib)
+                        } else {
+                            (pos.s3_weight_contrib, 0.0)
+                        };
+                        let (s1_weight, s2_weight, s3_weight, s4_weight, s5_weight) =
+                            resolve_five_sleeve_weights(
+                                &asset.symbol,
+                                pos.s1_weight_contrib,
+                                pos.s2_weight_contrib,
+                                raw_s3,
+                                raw_s4,
+                                0.0,
+                            );
                         pending_close_alert = Some(PositionClosedAlert {
                             symbol: asset.symbol.clone(),
                             side,
@@ -6534,6 +6898,17 @@ impl ExecutionEngine {
                             cooldown_type: (cd_sec > 0).then(|| "MANUAL".to_string()),
                             cooldown_seconds: cd_sec,
                             timestamp_ms: now_ms(),
+                            position_id: Some(position_id),
+                            committed_notional_usdc: pos.committed_notional_usdc,
+                            fees_paid_usdc: pos.fees_paid_usdc + fee_usdc,
+                            funding_accrued_usdc: pos.funding_accrued_usdc,
+                            opened_at_ms: pos.opened_at_ms.or(Some(pos.created_at_ms)),
+                            s1_weight,
+                            s2_weight,
+                            s3_weight,
+                            s4_weight,
+                            s5_weight,
+                            ctx: Some(AlertContext::from_config(&cfg)),
                         });
                     }
                 }
@@ -6573,9 +6948,19 @@ impl ExecutionEngine {
             if let Some(ref snap) = snap_opt {
                 alert.available_cash_usdc = snap.available_cash_usdc;
             }
+            let severity = if alert.realized_pnl_usdc >= 0.0 {
+                "INFO"
+            } else {
+                "WARNING"
+            };
             let html = format_position_closed_html(&alert);
             let payload_val = serde_json::to_value(&alert).ok();
-            self.enqueue_non_blocking_alert("POSITION_CLOSED", "INFO", &html, payload_val.as_ref());
+            self.enqueue_non_blocking_alert(
+                "POSITION_CLOSED",
+                severity,
+                &html,
+                payload_val.as_ref(),
+            );
         }
 
         Ok(ManualCloseReport {
@@ -6829,18 +7214,20 @@ impl ExecutionEngine {
         } else {
             "INFO"
         };
-        let safe_prev = escape_html(&report.previous_mode);
-        let safe_eff = escape_html(&report.effective_mode);
-        let safe_reason = escape_html(&clean_reason);
-        let html = format!(
-            "{} <b>AEGIS v{PLATFORM_VERSION} // RUN MODE: {safe_eff}</b>\n\
-            Transition: <code>{safe_prev}</code> → <code>{safe_eff}</code>\n\
-            Working Cancelled: <code>{working_orders_cancelled}</code> · Open Closed: <code>{open_positions_closed}</code>\n\
-            Remaining: <code>{rem_open}</code> OPEN · <code>{rem_working}</code> WORKING · PnL: <code>${:.2}</code>\n\
-            Reason: <i>{safe_reason}</i>",
-            if effective_mode == TradingRunMode::Halted { "🔴" } else { "🎛️" },
-            report.realized_pnl_usdc
-        );
+        let cfg_for_alert = self.db.load_config_or_default();
+        let run_mode_alert = RunModeAlert {
+            previous_mode: report.previous_mode.clone(),
+            effective_mode: report.effective_mode.clone(),
+            working_orders_cancelled,
+            open_positions_closed,
+            remaining_open: rem_open,
+            remaining_working: rem_working,
+            realized_pnl_usdc: report.realized_pnl_usdc,
+            reason: clean_reason,
+            timestamp_ms: final_ts,
+            ctx: Some(AlertContext::from_config(&cfg_for_alert)),
+        };
+        let html = format_run_mode_alert_html(&run_mode_alert);
         self.enqueue_non_blocking_alert(
             event_type,
             severity,
@@ -9662,5 +10049,272 @@ mod tests {
                 &tradfi_heat,
             )
             .is_err());
+    }
+
+    #[test]
+    fn test_drawdown_transition_alert_gating_and_br_free_cards() {
+        let br_tag = concat!("<", "br");
+        let mut cfg = ConfigMap::from_defaults();
+        cfg.insert("execution_mode", "LIVE");
+        cfg.insert("alert_instance_label", "PROD-ALPHA");
+        let ts = 1_700_000_000_000_i64;
+
+        // 1. DRAWDOWN_TIER_CHANGED strictly gates identical states and emits on transitions
+        assert!(evaluate_drawdown_tier_transition_alert(
+            DrawdownTier::Normal,
+            DrawdownTier::Normal,
+            10_000.0,
+            10_000.0,
+            None,
+            &cfg,
+            ts,
+        )
+        .is_none());
+
+        let (sev1, a1, html1) = evaluate_drawdown_tier_transition_alert(
+            DrawdownTier::Normal,
+            DrawdownTier::Tier1HalfGross,
+            9_400.0,
+            10_000.0,
+            None,
+            &cfg,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(sev1, "WARNING");
+        assert_eq!(a1.previous_tier, "NORMAL");
+        assert_eq!(a1.new_tier, "TIER1_HALF_GROSS");
+        assert!(!html1.to_ascii_lowercase().contains(br_tag));
+        assert!(html1.starts_with("🟡 "));
+        assert!(html1.contains("LIVE·PROD-ALPHA"));
+
+        assert!(evaluate_drawdown_tier_transition_alert(
+            DrawdownTier::Tier1HalfGross,
+            DrawdownTier::Tier1HalfGross,
+            9_350.0,
+            10_000.0,
+            None,
+            &cfg,
+            ts,
+        )
+        .is_none());
+
+        let (sev2, a2, html2) = evaluate_drawdown_tier_transition_alert(
+            DrawdownTier::Tier1HalfGross,
+            DrawdownTier::Tier2QuarterGrossFreezeWeakest,
+            8_900.0,
+            10_000.0,
+            Some(1),
+            &cfg,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(sev2, "WARNING");
+        assert_eq!(a2.frozen_sleeve.as_deref(), Some("S2 Trend"));
+        assert!(!html2.to_ascii_lowercase().contains(br_tag));
+        assert!(html2.contains("S2 Trend"));
+
+        let (sev3, _, html3) = evaluate_drawdown_tier_transition_alert(
+            DrawdownTier::Tier2QuarterGrossFreezeWeakest,
+            DrawdownTier::Tier3Halted,
+            8_400.0,
+            10_000.0,
+            Some(1),
+            &cfg,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(sev3, "CRITICAL");
+        assert!(!html3.to_ascii_lowercase().contains(br_tag));
+        assert!(html3.starts_with("🔴 "));
+
+        let (sev_rec, _, html_rec) = evaluate_drawdown_tier_transition_alert(
+            DrawdownTier::Tier3Halted,
+            DrawdownTier::Normal,
+            10_100.0,
+            10_100.0,
+            None,
+            &cfg,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(sev_rec, "INFO");
+        assert!(!html_rec.to_ascii_lowercase().contains(br_tag));
+        assert!(html_rec.starts_with("🟢 "));
+
+        // 2. S5_DD_BRAKE strictly gates on trip/recovery transitions
+        let mut s5_prev = false;
+        assert!(evaluate_s5_dd_brake_transition_alert(
+            &mut s5_prev,
+            false,
+            100.0,
+            150.0,
+            0.05,
+            10_000.0,
+            None,
+            &cfg,
+            ts,
+        )
+        .is_none());
+        let (s5_sev_trip, s5_trip, s5_html_trip) = evaluate_s5_dd_brake_transition_alert(
+            &mut s5_prev,
+            true,
+            -550.0,
+            0.0,
+            0.05,
+            10_000.0,
+            Some(ts + 604_800_000),
+            &cfg,
+            ts,
+        )
+        .unwrap();
+        assert!(s5_prev);
+        assert_eq!(s5_sev_trip, "WARNING");
+        assert!(s5_trip.tripped);
+        assert!(!s5_html_trip.to_ascii_lowercase().contains(br_tag));
+        assert!(s5_html_trip.starts_with("🟠 "));
+
+        // Repeated true does not spam
+        assert!(evaluate_s5_dd_brake_transition_alert(
+            &mut s5_prev,
+            true,
+            -560.0,
+            0.0,
+            0.05,
+            10_000.0,
+            Some(ts + 604_800_000),
+            &cfg,
+            ts + 3_000,
+        )
+        .is_none());
+
+        let (s5_sev_rec, s5_rec, s5_html_rec) = evaluate_s5_dd_brake_transition_alert(
+            &mut s5_prev,
+            false,
+            10.0,
+            10.0,
+            0.05,
+            10_000.0,
+            None,
+            &cfg,
+            ts + 604_800_001,
+        )
+        .unwrap();
+        assert!(!s5_prev);
+        assert_eq!(s5_sev_rec, "INFO");
+        assert!(!s5_rec.tripped);
+        assert!(!s5_html_rec.to_ascii_lowercase().contains(br_tag));
+        assert!(s5_html_rec.starts_with("🟢 "));
+
+        // 3. DAILY_DRAWDOWN_HALT strictly gates on trip/recovery transitions
+        let mut daily_prev = false;
+        assert!(evaluate_daily_dd_halt_transition_alert(
+            &mut daily_prev,
+            false,
+            2.0,
+            15.0,
+            10_000.0,
+            9_800.0,
+            "UNCAPPED_WALLET_EQUITY",
+            &cfg,
+            ts,
+        )
+        .is_none());
+        let (dd_sev_trip, dd_trip, dd_html_trip) = evaluate_daily_dd_halt_transition_alert(
+            &mut daily_prev,
+            true,
+            15.5,
+            15.0,
+            10_000.0,
+            8_450.0,
+            "UNCAPPED_WALLET_EQUITY",
+            &cfg,
+            ts,
+        )
+        .unwrap();
+        assert!(daily_prev);
+        assert_eq!(dd_sev_trip, "CRITICAL");
+        assert!(!dd_trip.recovered);
+        assert!(!dd_html_trip.to_ascii_lowercase().contains(br_tag));
+        assert!(dd_html_trip.starts_with("🔴 "));
+
+        assert!(evaluate_daily_dd_halt_transition_alert(
+            &mut daily_prev,
+            true,
+            16.0,
+            15.0,
+            10_000.0,
+            8_400.0,
+            "UNCAPPED_WALLET_EQUITY",
+            &cfg,
+            ts + 3_000,
+        )
+        .is_none());
+
+        let (dd_sev_rec, dd_rec, dd_html_rec) = evaluate_daily_dd_halt_transition_alert(
+            &mut daily_prev,
+            false,
+            4.0,
+            15.0,
+            10_000.0,
+            9_600.0,
+            "UNCAPPED_WALLET_EQUITY",
+            &cfg,
+            ts + 86_400_000,
+        )
+        .unwrap();
+        assert!(!daily_prev);
+        assert_eq!(dd_sev_rec, "INFO");
+        assert!(dd_rec.recovered);
+        assert!(!dd_html_rec.to_ascii_lowercase().contains(br_tag));
+        assert!(dd_html_rec.starts_with("🟢 "));
+
+        // 4. Centralized engine cards remain break-tag-free with instance context
+        let ctx = Some(AlertContext::from_config(&cfg));
+        let cap_html = format_cap_epoch_warning_alert_html(&CapEpochWarningAlert {
+            cap_epoch_ms: ts,
+            excluded_positions: vec!["BTC-USDC#1".to_string()],
+            warnings: vec!["1 excluded".to_string()],
+            timestamp_ms: ts,
+            ctx: ctx.clone(),
+        });
+        let adl_html = format_auto_deleverage_alert_html(&AutoDeleverageAlert {
+            trigger_kind: "AUTO_DELEVERAGE_LIQ_BUFFER".to_string(),
+            live_equity_usdc: 1_000.0,
+            threshold_usdc: 1_200.0,
+            maintenance_margin_usdc: Some(400.0),
+            buffer_ratio_x: Some(2.5),
+            min_buffer_mult: Some(3.0),
+            working_cancelled: 1,
+            open_closed: 1,
+            affected_symbols: vec!["SOL-USDC".to_string()],
+            detail: "Buffer 2.50x < 3.00x".to_string(),
+            timestamp_ms: ts,
+            ctx: ctx.clone(),
+        });
+        let ruin_html = format_ruin_halt_alert_html(&RuinHaltAlert {
+            uncapped_equity_usdc: 40.0,
+            min_equity_halt_usdc: 50.0,
+            open_positions: 1,
+            working_orders: 0,
+            timestamp_ms: ts,
+            ctx: ctx.clone(),
+        });
+        let run_mode_html = format_run_mode_alert_html(&RunModeAlert {
+            previous_mode: "ACTIVE".to_string(),
+            effective_mode: "HALTED".to_string(),
+            working_orders_cancelled: 1,
+            open_positions_closed: 2,
+            remaining_open: 0,
+            remaining_working: 0,
+            realized_pnl_usdc: -12.5,
+            reason: "OPERATOR_HALT".to_string(),
+            timestamp_ms: ts,
+            ctx,
+        });
+        for card in [cap_html, adl_html, ruin_html, run_mode_html] {
+            assert!(!card.to_ascii_lowercase().contains(br_tag));
+            assert!(card.contains("LIVE·PROD-ALPHA"));
+        }
     }
 }

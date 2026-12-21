@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "3.1.1";
+pub const PLATFORM_VERSION: &str = "3.1.2";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
 /// Seeded by default at `Standard (1.00x)` per Rev 3.1 architecture spec.
@@ -923,7 +923,7 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "3.1.1", "string", "Aegis Quant v3.1.1 Modular Five-Sleeve Engine"),
+        ("platform_version", "3.1.2", "string", "Aegis Quant v3.1.2 Modular Five-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
         ("paper_market_data_source", "offline", "string", "Market-data feed for PAPER mode: offline (local DB only), testnet, or mainnet (read-only public feeds; /exchange and User WS stay blocked)"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
@@ -1202,10 +1202,25 @@ pub fn default_v2_system_config_seeds(
         ("taker_fee_bps", "4.5", "float", "Hyperliquid perpetual taker fee in basis points (4.5 bps)"),
         ("maker_rebate_bps", "0.0", "float", "Maker rebate in basis points credited on passive resting fills (0.0 at base Wood tier; 0.1/0.2/0.3 bps at 0.5%/1.5%/3.0% maker volume share)"),
         ("alert_provider", "telegram", "string", "Primary real-time alert provider: telegram (HTML cards), discord, or both"),
+        ("alert_instance_label", "", "string", "Optional short instance label appended to alert headers (max 32 printable ASCII chars)"),
+        ("alert_timezone_offset", "+10:00", "string", "Local timezone offset for alert footer timestamps (e.g. +10:00, AEST, UTC, -05:00)"),
+        ("alert_silent_info", "true", "bool", "Send routine INFO Telegram alerts silently (disable_notification=true); closes and warnings remain audible"),
+        ("alert_on_working_order", "false", "bool", "Emit alerts when working ALO orders are placed/reserved"),
+        ("alert_on_open_fill", "true", "bool", "Emit alerts when an order fills into an OPEN position"),
+        ("alert_on_partial_tp", "true", "bool", "Emit alerts on 1R partial take-profit trims"),
+        ("alert_on_position_close", "true", "bool", "Emit alerts when a position closes"),
+        ("alert_on_risk_events", "true", "bool", "Emit alerts for drawdown, S5 brake, ADL, run-mode, cap-epoch, and monitor events"),
+        ("alert_digest_enabled", "true", "bool", "Enable scheduled local-time portfolio digest alerts"),
+        ("alert_digest_hours_local", "08,20", "string", "Comma-separated local hours (0-23) when scheduled portfolio digests are dispatched"),
         ("telegram_api_base_url", "https://api.telegram.org", "string", "Telegram Bot API base endpoint URL"),
         ("telegram_bot_token", "", "secret", "Fernet-encrypted Telegram Bot API token"),
         ("telegram_chat_id", "", "string", "Telegram target chat ID for real-time operational notifications"),
+        ("telegram_thread_id", "", "string", "Default Telegram forum topic message_thread_id (optional positive integer)"),
+        ("telegram_thread_trades", "", "string", "Optional Telegram forum topic message_thread_id override for trade alerts"),
+        ("telegram_thread_risk", "", "string", "Optional Telegram forum topic message_thread_id override for risk/halt/mode/monitor alerts"),
+        ("telegram_thread_digest", "", "string", "Optional Telegram forum topic message_thread_id override for digest/test/cutover alerts"),
         ("discord_webhook_url", "", "secret", "Fernet-encrypted Discord webhook URL"),
+        ("discord_avatar_url", "", "string", "Optional HTTPS avatar image URL for Discord webhook alert messages (max 512 chars)"),
         ("wallet_address", "", "string", "Hyperliquid L1 master wallet EVM address (0x...)"),
         ("private_key", "", "secret", "Fernet-encrypted Trade-Only API Agent Wallet Private Key"),
         ("web_api_token", "", "secret", "Fernet-encrypted Web API Bearer token"),
@@ -1248,6 +1263,135 @@ fn parse_bool_strict(key: &str, raw: &str) -> Result<()> {
             "'{key}' must be 'true' or 'false', got '{raw}'"
         ))),
     }
+}
+
+/// Parses an alert display timezone offset string into seconds east of UTC within `[-43200, +50400]`.
+///
+/// Supports `UTC`, `Z`, `AEST` (`+36000`), `UTC+10`, `UTC-5`, `+10:00`, `-05:00`, and `+05:30`.
+pub fn parse_alert_timezone_offset(raw: &str) -> Result<i32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AegisError::Validation(
+            "alert_timezone_offset cannot be empty".to_string(),
+        ));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "UTC" || upper == "Z" {
+        return Ok(0);
+    }
+    if upper == "AEST" {
+        return Ok(36_000);
+    }
+    let offset_part = if let Some(rest) = upper.strip_prefix("UTC") {
+        if !(rest.starts_with('+') || rest.starts_with('-')) {
+            return Err(AegisError::Validation(format!(
+                "Invalid alert_timezone_offset '{trimmed}': expected UTC+H, UTC-H, +HH:MM, -HH:MM, AEST, UTC, or Z"
+            )));
+        }
+        rest
+    } else {
+        upper.as_str()
+    };
+
+    let sign = if offset_part.starts_with('+') {
+        1_i32
+    } else if offset_part.starts_with('-') {
+        -1_i32
+    } else {
+        return Err(AegisError::Validation(format!(
+            "Invalid alert_timezone_offset '{trimmed}': expected UTC, Z, AEST, or signed offset (+10:00, -05:00, UTC+10)"
+        )));
+    };
+    let digits = &offset_part[1..];
+    if digits.is_empty() {
+        return Err(AegisError::Validation(format!(
+            "Invalid alert_timezone_offset '{trimmed}': missing hour digits"
+        )));
+    }
+
+    let (hours, mins): (i32, i32) = if let Some((h_str, m_str)) = digits.split_once(':') {
+        if h_str.is_empty()
+            || h_str.len() > 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || m_str.len() != 2
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(AegisError::Validation(format!(
+                "Invalid alert_timezone_offset '{trimmed}': expected +HH:MM or -HH:MM"
+            )));
+        }
+        let h: i32 = h_str.parse().map_err(|_| {
+            AegisError::Validation(format!("Invalid hour in alert_timezone_offset '{trimmed}'"))
+        })?;
+        let m: i32 = m_str.parse().map_err(|_| {
+            AegisError::Validation(format!(
+                "Invalid minute in alert_timezone_offset '{trimmed}'"
+            ))
+        })?;
+        if m >= 60 {
+            return Err(AegisError::Validation(format!(
+                "Invalid minute '{m}' in alert_timezone_offset '{trimmed}': must be < 60"
+            )));
+        }
+        (h, m)
+    } else {
+        if digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AegisError::Validation(format!(
+                "Invalid alert_timezone_offset '{trimmed}': expected +H, +HH, or +HH:MM"
+            )));
+        }
+        let h: i32 = digits.parse().map_err(|_| {
+            AegisError::Validation(format!("Invalid hour in alert_timezone_offset '{trimmed}'"))
+        })?;
+        (h, 0)
+    };
+
+    let total_secs = sign * (hours * 3600 + mins * 60);
+    if !(-43_200..=50_400).contains(&total_secs) {
+        return Err(AegisError::Validation(format!(
+            "alert_timezone_offset '{trimmed}' ({total_secs}s) is outside [-43200, +50400]"
+        )));
+    }
+    Ok(total_secs)
+}
+
+/// Parses comma-separated local digest hours (`0..=23`) into sorted unique hours (1..=12 entries).
+pub fn parse_alert_digest_hours(raw: &str) -> Result<Vec<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AegisError::Validation(
+            "alert_digest_hours_local must contain 1 to 12 hours in 0..=23".to_string(),
+        ));
+    }
+    let mut hours = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() || token.len() > 2 || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AegisError::Validation(format!(
+                "Invalid hour token '{token}' in alert_digest_hours_local: expected 0..=23"
+            )));
+        }
+        let h: u32 = token.parse().map_err(|_| {
+            AegisError::Validation(format!(
+                "Invalid hour token '{token}' in alert_digest_hours_local"
+            ))
+        })?;
+        if h > 23 {
+            return Err(AegisError::Validation(format!(
+                "alert_digest_hours_local hour '{h}' is out of range 0..=23"
+            )));
+        }
+        hours.push(h);
+    }
+    hours.sort_unstable();
+    hours.dedup();
+    if hours.is_empty() || hours.len() > 12 {
+        return Err(AegisError::Validation(format!(
+            "alert_digest_hours_local must contain 1 to 12 unique hours, got {}",
+            hours.len()
+        )));
+    }
+    Ok(hours)
 }
 
 /// Canonical single-source validator for `system_config` key/value updates (`#18` Sec B).
@@ -1338,7 +1482,64 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
                 )));
             }
         }
+        "alert_instance_label" => {
+            if value_str.chars().any(|c| c.is_ascii_control())
+                || clean_val.len() > 32
+                || !clean_val.chars().all(|c| (' '..='~').contains(&c))
+            {
+                return Err(AegisError::Validation(
+                    "alert_instance_label must be <= 32 printable ASCII characters".to_string(),
+                ));
+            }
+        }
+        "alert_timezone_offset" => {
+            let _ = parse_alert_timezone_offset(clean_val)?;
+        }
+        "alert_digest_hours_local" => {
+            let _ = parse_alert_digest_hours(clean_val)?;
+        }
+        "telegram_thread_id"
+        | "telegram_thread_trades"
+        | "telegram_thread_risk"
+        | "telegram_thread_digest" => {
+            if !clean_val.is_empty() {
+                if !clean_val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(AegisError::Validation(format!(
+                        "{clean_key} must be empty or a positive integer (> 0)"
+                    )));
+                }
+                parse_i64_bounded(clean_key, clean_val, 1, i64::MAX)?;
+            }
+        }
+        "discord_avatar_url" => {
+            if value_str.chars().any(|c| c.is_control()) {
+                return Err(AegisError::Validation(
+                    "discord_avatar_url must not contain control characters".to_string(),
+                ));
+            }
+            if !clean_val.is_empty() {
+                let after_scheme = clean_val.strip_prefix("https://").unwrap_or("");
+                let host_part = after_scheme.split('/').next().unwrap_or("");
+                if !clean_val.starts_with("https://")
+                    || host_part.is_empty()
+                    || clean_val.chars().count() > 512
+                    || clean_val.chars().any(char::is_whitespace)
+                {
+                    return Err(AegisError::Validation(
+                        "discord_avatar_url must be empty or an https:// URL <= 512 chars without whitespace"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
         "auto_rebalance_enabled"
+        | "alert_silent_info"
+        | "alert_on_working_order"
+        | "alert_on_open_fill"
+        | "alert_on_partial_tp"
+        | "alert_on_position_close"
+        | "alert_on_risk_events"
+        | "alert_digest_enabled"
         | "profit_gate_signal_exits"
         | "hl_websocket_enabled"
         | "enable_breadth_regime_gate"
@@ -2165,7 +2366,7 @@ mod tests {
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
         // Tier-1 & R14-H1 updated seed defaults
-        assert_eq!(find("platform_version"), Some("3.1.1"));
+        assert_eq!(find("platform_version"), Some("3.1.2"));
         assert_eq!(find("risk_capital_cap_usdc"), Some("1000.0"));
         assert_eq!(find("risk_capital_cap_updated_at_ms"), Some("0"));
         assert_eq!(find("max_single_asset_weight"), Some("0.15"));
@@ -2987,7 +3188,7 @@ mod tests {
         let cfg = ConfigMap::from_defaults();
         assert_eq!(cfg.risk_tier(), RiskTier::Standard);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "3.1.1");
+        assert_eq!(cfg.get_str("platform_version", ""), "3.1.2");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
     }
 
@@ -3461,7 +3662,7 @@ mod tests {
 
     #[test]
     fn test_strategy_profiles_parse_overrides_and_validate() {
-        assert_eq!(PLATFORM_VERSION, "3.1.1");
+        assert_eq!(PLATFORM_VERSION, "3.1.2");
 
         let profiles = [
             StrategyProfile::V2Legacy,
@@ -3765,5 +3966,147 @@ mod tests {
         for invalid in ["", "momentum", "mean_reversion"] {
             assert!(validate_core_config_key_value("tradfi_signal_mode", invalid).is_err());
         }
+    }
+
+    #[test]
+    fn test_v312_alert_config_seeds_parsers_and_validation() {
+        let seeds = default_v2_system_config_seeds();
+        let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
+
+        assert_eq!(find("platform_version"), Some("3.1.2"));
+        assert_eq!(find("alert_instance_label"), Some(""));
+        assert_eq!(find("alert_timezone_offset"), Some("+10:00"));
+        assert_eq!(find("alert_silent_info"), Some("true"));
+        assert_eq!(find("alert_on_working_order"), Some("false"));
+        assert_eq!(find("alert_on_open_fill"), Some("true"));
+        assert_eq!(find("alert_on_partial_tp"), Some("true"));
+        assert_eq!(find("alert_on_position_close"), Some("true"));
+        assert_eq!(find("alert_on_risk_events"), Some("true"));
+        assert_eq!(find("alert_digest_enabled"), Some("true"));
+        assert_eq!(find("alert_digest_hours_local"), Some("08,20"));
+        assert_eq!(find("telegram_thread_id"), Some(""));
+        assert_eq!(find("telegram_thread_trades"), Some(""));
+        assert_eq!(find("telegram_thread_risk"), Some(""));
+        assert_eq!(find("telegram_thread_digest"), Some(""));
+        assert_eq!(find("discord_avatar_url"), Some(""));
+
+        // parse_alert_timezone_offset
+        assert_eq!(parse_alert_timezone_offset("UTC").unwrap(), 0);
+        assert_eq!(parse_alert_timezone_offset(" z ").unwrap(), 0);
+        assert_eq!(parse_alert_timezone_offset("AEST").unwrap(), 36_000);
+        assert_eq!(parse_alert_timezone_offset("UTC+10").unwrap(), 36_000);
+        assert_eq!(parse_alert_timezone_offset("UTC-5").unwrap(), -18_000);
+        assert_eq!(parse_alert_timezone_offset("+10:00").unwrap(), 36_000);
+        assert_eq!(parse_alert_timezone_offset("-05:00").unwrap(), -18_000);
+        assert_eq!(parse_alert_timezone_offset("+05:30").unwrap(), 19_800);
+        assert_eq!(parse_alert_timezone_offset("+14:00").unwrap(), 50_400);
+        assert_eq!(parse_alert_timezone_offset("-12:00").unwrap(), -43_200);
+        for bad_tz in [
+            "",
+            "UTC+15",
+            "+14:01",
+            "-12:01",
+            "+10:60",
+            "UTC10",
+            "America/New_York",
+            "10:00",
+        ] {
+            assert!(
+                parse_alert_timezone_offset(bad_tz).is_err(),
+                "expected invalid tz '{bad_tz}' to fail"
+            );
+        }
+
+        // parse_alert_digest_hours
+        assert_eq!(parse_alert_digest_hours("08,20").unwrap(), vec![8, 20]);
+        assert_eq!(
+            parse_alert_digest_hours(" 20, 08 , 8, 0 ").unwrap(),
+            vec![0, 8, 20]
+        );
+        assert_eq!(
+            parse_alert_digest_hours("0,2,4,6,8,10,12,14,16,18,20,22").unwrap(),
+            vec![0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
+        );
+        for bad_hours in [
+            "",
+            "   ",
+            "24",
+            "-1",
+            "+8",
+            "08,,20",
+            "08,20,",
+            "0,1,2,3,4,5,6,7,8,9,10,11,12",
+        ] {
+            assert!(
+                parse_alert_digest_hours(bad_hours).is_err(),
+                "expected invalid digest hours '{bad_hours}' to fail"
+            );
+        }
+
+        // Validators
+        assert!(validate_core_config_key_value("alert_instance_label", "").is_ok());
+        assert!(validate_core_config_key_value("alert_instance_label", "PROD-A1").is_ok());
+        assert!(validate_core_config_key_value("alert_instance_label", &"A".repeat(32)).is_ok());
+        assert!(validate_core_config_key_value("alert_instance_label", &"A".repeat(33)).is_err());
+        assert!(validate_core_config_key_value("alert_instance_label", "BAD\nLINE").is_err());
+        assert!(validate_core_config_key_value("alert_instance_label", "NONASCII-🛡️").is_err());
+
+        for bool_key in [
+            "alert_silent_info",
+            "alert_on_working_order",
+            "alert_on_open_fill",
+            "alert_on_partial_tp",
+            "alert_on_position_close",
+            "alert_on_risk_events",
+            "alert_digest_enabled",
+        ] {
+            assert!(validate_core_config_key_value(bool_key, "true").is_ok());
+            assert!(validate_core_config_key_value(bool_key, "false").is_ok());
+            assert!(validate_core_config_key_value(bool_key, "1").is_err());
+            assert!(validate_core_config_key_value(bool_key, "yes").is_err());
+        }
+
+        assert!(validate_core_config_key_value("alert_timezone_offset", "AEST").is_ok());
+        assert!(validate_core_config_key_value("alert_timezone_offset", "+10:00").is_ok());
+        assert!(validate_core_config_key_value("alert_timezone_offset", "+15:00").is_err());
+        assert!(validate_core_config_key_value("alert_digest_hours_local", "08,20").is_ok());
+        assert!(validate_core_config_key_value("alert_digest_hours_local", "25").is_err());
+
+        for thread_key in [
+            "telegram_thread_id",
+            "telegram_thread_trades",
+            "telegram_thread_risk",
+            "telegram_thread_digest",
+        ] {
+            assert!(validate_core_config_key_value(thread_key, "").is_ok());
+            assert!(validate_core_config_key_value(thread_key, "12345").is_ok());
+            assert!(validate_core_config_key_value(thread_key, "0").is_err());
+            assert!(validate_core_config_key_value(thread_key, "-10").is_err());
+            assert!(validate_core_config_key_value(thread_key, "+10").is_err());
+            assert!(validate_core_config_key_value(thread_key, "abc").is_err());
+        }
+
+        assert!(validate_core_config_key_value("discord_avatar_url", "").is_ok());
+        assert!(validate_core_config_key_value(
+            "discord_avatar_url",
+            "https://cdn.example.com/aegis-icon-192.png"
+        )
+        .is_ok());
+        assert!(validate_core_config_key_value(
+            "discord_avatar_url",
+            "http://cdn.example.com/aegis.png"
+        )
+        .is_err());
+        assert!(validate_core_config_key_value("discord_avatar_url", "https://").is_err());
+        assert!(validate_core_config_key_value(
+            "discord_avatar_url",
+            "https://cdn.example.com/bad url.png"
+        )
+        .is_err());
+        assert!(validate_core_config_key_value(
+            "discord_avatar_url",
+            &format!("https://cdn.example.com/{}", "a".repeat(500))
+        )
+        .is_err());
     }
 }

@@ -6,6 +6,25 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [3.1.2] - 2026-12-22
+
+Patch release delivering the Telegram & Discord alert engine revision, scheduled/manual Portfolio Digest cards, and official AQ Shield brand icons across the WebUI and PWA manifest (zero DDL changes, zero trading logic changes).
+
+### Fixes & Improvements
+- **Telegram & Discord Alert Engine Revision (`aegis-core`, `aegis-alerts`, `aegis-web`)**:
+  - Added 15 zero-DDL `system_config` controls for instance labeling (`alert_instance_label`), local timezone offset formatting without UTC clutter (`alert_timezone_offset`), silent info delivery (`alert_silent_info`), granular event toggles (`alert_on_working_order`, `alert_on_open_fill`, `alert_on_partial_tp`, `alert_on_position_close`, `alert_on_risk_events`), scheduled digests (`alert_digest_enabled`, `alert_digest_hours_local`), Telegram forum topic routing (`telegram_thread_id`, `telegram_thread_trades`, `telegram_thread_risk`, `telegram_thread_digest`), and Discord webhook avatars (`discord_avatar_url`).
+  - Standardized mobile-friendly `<= 34`-character `<pre>` cards with `🛡️`, `🟢`, `🎯`, `🔴`, `🟠`, `📊`, and `🟡` headers, accurate 5-sleeve TradFi weight resolution, and one-click `Send Portfolio Digest` dispatch via `POST /api/v1/alerts/digest` (`#btn-telegram-digest`).
+- **AQ Shield Brand Icons & WebUI Integration**:
+  - Generated antialiased circular AQ shield PNG/ICO assets (`aegis-icon-512.png`, `aegis-icon-192.png`, `favicon-32x32.png`, multi-size `favicon.ico`, opaque `apple-touch-icon.png`) and `site.webmanifest`.
+  - Embedded all brand assets with SHA-256 ETag support in `aegis-web::assets` (`resolve_brand_asset`), wired `<head>` icon/manifest metadata, and updated the navbar `.brand-emblem`, `#auth-login-modal` header, and `README.md` badge cleanly under strict CSP (`style-src-attr 'none'`).
+
+### Upgrade Guide (`v3.1.1` -> `v3.1.2`)
+1. Build or deploy the `v3.1.2` `aegis-quant` release binary.
+2. Run `aegis-quant db --init` to seed the 15 new alert configuration keys and update `platform_version` to `3.1.2` (zero DDL changes; existing custom values and open positions remain intact).
+3. Restart `aegis-quant` / `aegis-paper` and hard-refresh the WebUI.
+
+---
+
 ## [3.1.1] — 2026-12-21
 
 Patch release adding full Sleeve 5 (`S5 TradFi`) WebUI visibility, partitioned crypto/TradFi cap and scanner labels, and `PLATFORM_VERSION` runtime telemetry cleanup (zero DDL changes, zero trading logic changes).

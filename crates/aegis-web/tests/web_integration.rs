@@ -4762,7 +4762,7 @@ async fn test_v2_1_run_mode_endpoint_guard_and_dashboard_exposure() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(health_json["platform_version"], "3.1.1");
+    assert_eq!(health_json["platform_version"], "3.1.2");
     assert_eq!(health_json["trading_run_mode"], "ACTIVE");
 
     // 2. Attempting STANDBY via POST /api/v1/run-mode or /api/v1/config with an OPEN position fails with 400
@@ -4885,7 +4885,7 @@ async fn test_v2_1_run_mode_endpoint_guard_and_dashboard_exposure() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(dash_json["platform_version"], "3.1.1");
+    assert_eq!(dash_json["platform_version"], "3.1.2");
     assert_eq!(dash_json["trading_run_mode"], "STANDBY");
     assert_eq!(dash_json["trading_run_mode_reason"], "API key rotation");
     assert_eq!(dash_json["priority_monitor_health"]["status"], "STANDBY");
@@ -5802,4 +5802,102 @@ async fn test_dashboard_api_exposes_sleeve_s4_separated_from_s3_and_validates_s4
         .await
         .unwrap();
     assert_eq!(res_cfg_bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_web_brand_assets_pre_login_and_alerts_digest_route() {
+    let db = tokio::task::spawn_blocking(|| {
+        let mgr = new_test_db();
+        mgr.set_config_value("web_auth_enabled", "true", None)
+            .unwrap();
+        mgr.set_config_value("web_api_token", "aegis-digest-secret-token", None)
+            .unwrap();
+        mgr
+    })
+    .await
+    .unwrap();
+
+    let app = create_web_router_for_host(db, None, Some("0.0.0.0"));
+
+    // 1. All embedded brand assets & manifest load with 200 and exact Content-Type before login
+    for (uri, expected_ct) in [
+        ("/favicon.ico", "image/x-icon"),
+        ("/favicon-32x32.png", "image/png"),
+        ("/apple-touch-icon.png", "image/png"),
+        (
+            "/site.webmanifest",
+            "application/manifest+json; charset=utf-8",
+        ),
+        ("/assets/aegis-icon-192.png", "image/png"),
+        ("/assets/aegis-icon-512.png", "image/png"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "expected 200 for {uri}");
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(ct, Some(expected_ct), "unexpected Content-Type for {uri}");
+    }
+
+    // 2. Unknown brand asset filename returns 404 Not Found
+    let res_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/unknown.png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_404.status(), StatusCode::NOT_FOUND);
+
+    // 3. POST /api/v1/alerts/digest requires authentication (401) and CSRF compliance
+    let res_digest_noauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/digest")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_digest_noauth.status(), StatusCode::UNAUTHORIZED);
+
+    let res_digest_auth = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/digest")
+                .header(header::AUTHORIZATION, "Bearer aegis-digest-secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_digest_auth.status(), StatusCode::OK);
+    let digest_bytes = axum::body::to_bytes(res_digest_auth.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    let digest_json: Value = serde_json::from_slice(&digest_bytes).unwrap();
+    assert!(digest_json.get("status").is_some());
+    assert!(digest_json.get("delivered").is_some());
+    assert!(digest_json.get("provider").is_some());
+    assert!(digest_json.get("telegram_sent").is_some());
+    assert!(digest_json.get("discord_sent").is_some());
+    assert!(digest_json.get("http_status").is_some());
+    assert!(digest_json.get("chat_id").is_some());
+    assert!(digest_json.get("alert_queue_id").is_some());
+    assert!(digest_json.get("detail").is_some());
+    assert!(digest_json.get("html_message").is_some());
+    assert!(digest_json.get("channels").is_some());
 }

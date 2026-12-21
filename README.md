@@ -1,8 +1,12 @@
-# Aegis Quant (`v3.1.1`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
+<p align="left">
+  <img src="web/static/assets/aegis-icon-192.png" alt="Aegis Quant" width="72" height="72" />
+</p>
 
-**Aegis Quant v3.1.1** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1** (native crypto perps and opt-in HIP-3 `xyz` TradFi perps).
+# Aegis Quant (`v3.1.2`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
 
-See [CHANGELOG.md](CHANGELOG.md) for `v3.1.1` release notes and [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) for the live read-only Mainnet `PAPER` trial runbook.
+**Aegis Quant v3.1.2** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1** (native crypto perps and opt-in HIP-3 `xyz` TradFi perps).
+
+See [CHANGELOG.md](CHANGELOG.md) for `v3.1.2` release notes and [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) for the live read-only Mainnet `PAPER` trial runbook.
 
 ---
 
@@ -59,7 +63,7 @@ Capital allocates dynamically across five modular sleeves, scaled by active `ris
 
 ## 2. Persistence: MariaDB 13.0 Rolling, 7 First-Class SQL Views & Derived `S4`/`S5` Queries
 
-Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` to `v3.1.1`):
+Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` to `v3.1.2`):
 
 - **11 InnoDB Tables** (`DECIMAL` money/price/qty precision, `CHECK` constraints, and foreign keys):
   1. `system_config` — Runtime config & Fernet (`AES-128-CBC + HMAC-SHA256`) encrypted secrets
@@ -91,7 +95,7 @@ Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table 
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/aegis-core` | Domain models, `RiskTier`/`ExecutionMode`/`PaperMarketDataSource`/`StrategyProfile`/`AlertProvider`, Hyperliquid & HIP-3 symbol normalization (`kPEPE`, `xyz:NVDA`, `hip3_dex_prefix`, `is_hip3_tradfi_coin`), `SleeveS5AssetView`, UTC helpers, indicators, secret redaction, `v3.1.1` config validation bounds, and `IMMUTABLE_SECURITY_CONFIG_KEYS` |
+| `crates/aegis-core` | Domain models, `RiskTier`/`ExecutionMode`/`PaperMarketDataSource`/`StrategyProfile`/`AlertProvider`, Hyperliquid & HIP-3 symbol normalization (`kPEPE`, `xyz:NVDA`, `hip3_dex_prefix`, `is_hip3_tradfi_coin`), `SleeveS5AssetView`, UTC helpers, indicators, secret redaction, `v3.1.2` config validation bounds, and `IMMUTABLE_SECURITY_CONFIG_KEYS` |
 | `crates/aegis-db` | MariaDB connection pool (`AEGIS_DB_URL` required), schema/view migrations, Fernet vault (`0600` keyfile / `LoadCredential`), transactional position FSM, non-zero `funding_rate` preservation, 7 SQL View queries + derived `get_sleeve_s4_view()` and `get_sleeve_s5_view()`, cached multi-horizon PnL, and batched retention pruning |
 | `crates/aegis-signals` | S1 orthogonal carry & multi-horizon momentum (`carry_momentum.rs`: `fast`/`medium`/`blend`), S2 continuous trend-breakout (`trend_breakout.rs`), S3 event-reversion (`event_reversion.rs`), S4 carry pairs with correlation gate (`carry_sleeve.rs`), S5 HIP-3 `xyz` TradFi sleeve (`tradfi_sleeve.rs`), causal 30d pairwise correlation & anti-clustering (`correlation.rs`), predictive funding forecast (`funding_forecast.rs`), `RotationalChop` RV pairs (`chop_carry_rv.rs`), per-asset-class ATR floors (`liquidity.rs`), crypto-isolated breadth & TradFi negative BTC beta (`features.rs`, `breadth.rs`), and five-sleeve allocator (`allocator.rs`, `engine.rs`) |
 | `crates/aegis-risk` | Portfolio ledger evaluation, risk-tier & per-asset leverage caps, risk-parity sizing, ruin halt, two-tier S4 carry pair-spread stop (`for_carry_pair()`), 30d Ledoit-Wolf empirical covariance sigma cap, graduated drawdown state machine (`DrawdownTier`), profit-gated trailing SL/TP + stagnation stop, and 1R partial take-profit |
@@ -143,7 +147,7 @@ Subcommands:
 ./bin/aegis-quant config sync-roadmap --dry-run
 ./bin/aegis-quant config sync-roadmap --apply
 
-# Preview or apply a canonical v3.1.1 strategy preset profile (defaults to --dry-run)
+# Preview or apply a canonical v3.1.2 strategy preset profile (defaults to --dry-run)
 # Profiles: v3-meds1-diversified | v3-meds1-multi-sleeve | v3-meds1-with-xyz | v2-legacy
 ./bin/aegis-quant config apply-profile v3-meds1-diversified --dry-run
 ./bin/aegis-quant config apply-profile v3-meds1-diversified --apply
@@ -180,7 +184,7 @@ Subcommands:
 - **Unauthenticated Probe**: `GET /api/v1/health` (returns HTTP `503 Service Unavailable` with sanitized correlation ID if MariaDB ping/query fails).
 - **Authentication (Loopback Auth-by-Default)**: `POST /api/v1/auth/login` (exchanges `web_api_token` for `HttpOnly; SameSite=Strict` `aegis_session` cookie) and `POST /api/v1/auth/logout`. Authentication is required on **all** `/api/v1/*` routes (`GET` and `POST`, except `/api/v1/health` and `/api/v1/auth/login`) **including on `127.0.0.1` loopback**, unless explicitly disabled via DB-immutable `web_auth_enabled=false`. `aegis-quant db --init` auto-provisions a random 32-byte Fernet-encrypted `web_api_token` if unset/empty and displays it once during provisioning. Forwarded proxy headers (`X-Forwarded-For`, `X-Forwarded-Proto`) are accepted right-to-left only from `web_trusted_proxies` CIDRs.
 - **Read & Stream Endpoints**: `GET /api/v1/dashboard`, `GET /api/v1/state`, `GET /api/v1/stream` (shared 1.5s `watch` SSE broadcaster with continuous session re-validation). Payloads include `v_assets_sleeve_s4`, `s4_gross_weight`, `drawdown_breaker`, `maintenance_margin_usdc`, `maintenance_margin_buffer_x`, and `beta_neutralization_mode`.
-- **Mutating Endpoints (CSRF `Origin`/`Referer` vs `Host` enforced)**: `POST /api/v1/run-mode` (5-state Operator Run-Mode & Kill-Switch: `ACTIVE`, `DRAIN`, `PAUSED`, `HALTED`, `STANDBY`), `POST /api/v1/risk-tier`, `POST /api/v1/config` (typed bounds & key validation), `POST /api/v1/alerts/test`, `POST /api/v1/positions/close`, `POST /api/v1/reconcile`, `POST /api/v1/vault/inspect`, `POST /api/v1/vault/sync`.
+- **Mutating Endpoints (CSRF `Origin`/`Referer` vs `Host` enforced)**: `POST /api/v1/run-mode` (5-state Operator Run-Mode & Kill-Switch: `ACTIVE`, `DRAIN`, `PAUSED`, `HALTED`, `STANDBY`), `POST /api/v1/risk-tier`, `POST /api/v1/config` (typed bounds & key validation), `POST /api/v1/alerts/test`, `POST /api/v1/alerts/digest`, `POST /api/v1/positions/close`, `POST /api/v1/reconcile`, `POST /api/v1/vault/inspect`, `POST /api/v1/vault/sync`.
 
 ---
 

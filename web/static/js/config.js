@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v3.1.1 — SYSTEM CONFIGURATION VAULT & FORENSIC CATEGORY MAPPING
+   AEGIS QUANT v3.1.2 — SYSTEM CONFIGURATION VAULT & FORENSIC CATEGORY MAPPING
    ============================================================================ */
 
 import {
@@ -112,6 +112,21 @@ const PRIORITY_CONFIG_KEYS = [
   'max_gross_leverage_x',
   'execution_mode',
   'trading_run_mode',
+  'alert_instance_label',
+  'alert_timezone_offset',
+  'alert_silent_info',
+  'alert_on_working_order',
+  'alert_on_open_fill',
+  'alert_on_partial_tp',
+  'alert_on_position_close',
+  'alert_on_risk_events',
+  'alert_digest_enabled',
+  'alert_digest_hours_local',
+  'telegram_thread_id',
+  'telegram_thread_trades',
+  'telegram_thread_risk',
+  'telegram_thread_digest',
+  'discord_avatar_url',
 ];
 
 export function classifyConfigKeyCategory(key) {
@@ -123,6 +138,9 @@ export function classifyConfigKeyCategory(key) {
     k === 'live_vault_info_json'
   ) {
     return 'wallet';
+  }
+  if (k.includes('alert') || k.includes('telegram') || k.includes('discord')) {
+    return 'alerts';
   }
   if (
     k === 'enable_carry_sleeve' ||
@@ -226,9 +244,6 @@ export function classifyConfigKeyCategory(key) {
     k.includes('volume')
   ) {
     return 'execution';
-  }
-  if (k.includes('alert') || k.includes('telegram') || k.includes('discord')) {
-    return 'alerts';
   }
   if (
     k.includes('wallet') ||

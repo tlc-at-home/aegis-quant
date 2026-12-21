@@ -1,4 +1,4 @@
-//! Aegis Quant v2.0 Rich HTML Telegram & Config-Switchable Discord Alert Engine (`aegis-alerts`).
+//! Aegis Quant v3.1.2 Rich HTML Telegram & Config-Switchable Discord Alert Engine (`aegis-alerts`).
 //! Strict module manifest adhering to the zero-logic `lib.rs` policy (Rule 9 of `PLAN_V2.md`).
 
 pub mod discord;

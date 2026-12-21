@@ -1,4 +1,4 @@
-//! Telegram Bot API (`parse_mode = "HTML"`) client for Aegis Quant v2.0 (`aegis-alerts::telegram`).
+//! Telegram Bot API (`parse_mode = "HTML"`) client for Aegis Quant v3.1.2 (`aegis-alerts::telegram`).
 
 use crate::formatter::{
     html_to_discord_markdown, truncate_discord_markdown, truncate_telegram_html,
@@ -48,6 +48,12 @@ pub(crate) fn is_loopback_url(raw_url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramSendOptions {
+    pub disable_notification: bool,
+    pub message_thread_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelegramSendOutcome {
     pub delivered: bool,
@@ -57,15 +63,40 @@ pub struct TelegramSendOutcome {
     pub error_detail: Option<String>,
 }
 
+fn build_telegram_payload(
+    chat_id: &str,
+    text: &str,
+    parse_mode: Option<&str>,
+    options: TelegramSendOptions,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("chat_id".to_string(), json!(chat_id));
+    obj.insert("text".to_string(), json!(text));
+    if let Some(mode) = parse_mode {
+        obj.insert("parse_mode".to_string(), json!(mode));
+    }
+    obj.insert("disable_web_page_preview".to_string(), json!(true));
+    obj.insert(
+        "disable_notification".to_string(),
+        json!(options.disable_notification),
+    );
+    if let Some(thread_id) = options.message_thread_id.filter(|&id| id > 0) {
+        obj.insert("message_thread_id".to_string(), json!(thread_id));
+    }
+    Value::Object(obj)
+}
+
 /// Dispatches an HTML-formatted message (`parse_mode: "HTML"`, `disable_web_page_preview: true`)
-/// via the Telegram Bot API (`/bot<token>/sendMessage`).
+/// via the Telegram Bot API (`/bot<token>/sendMessage`) with optional silent notification
+/// (`disable_notification`) and forum topic (`message_thread_id`).
 /// Safe to invoke from both synchronous threads and active Tokio async runtime tasks.
-pub fn send_telegram_html(
+pub fn send_telegram_html_with_options(
     api_base_url: &str,
     bot_token: &str,
     chat_id: &str,
     html_message: &str,
     timeout_sec: u64,
+    options: TelegramSendOptions,
 ) -> TelegramSendOutcome {
     let base = api_base_url.trim().trim_end_matches('/').to_string();
     let token = bot_token.trim().to_string();
@@ -114,12 +145,7 @@ pub fn send_telegram_html(
     let run_blocking = move || -> TelegramSendOutcome {
         let client = get_telegram_client(timeout_sec, is_loopback);
         let url = format!("{base}/bot{token}/sendMessage");
-        let payload = json!({
-            "chat_id": cid,
-            "text": html,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": true,
-        });
+        let payload = build_telegram_payload(&cid, &html, Some("HTML"), options);
 
         match client.post(&url).json(&payload).send() {
             Ok(resp) if resp.status().is_success() => {
@@ -152,11 +178,7 @@ pub fn send_telegram_html(
                         &html_to_discord_markdown(&html),
                         TELEGRAM_MAX_MESSAGE_CHARS,
                     );
-                    let plain_payload = json!({
-                        "chat_id": cid,
-                        "text": plain_text,
-                        "disable_web_page_preview": true,
-                    });
+                    let plain_payload = build_telegram_payload(&cid, &plain_text, None, options);
                     if let Ok(fb_resp) = client.post(&url).json(&plain_payload).send() {
                         if fb_resp.status().is_success() {
                             return TelegramSendOutcome {
@@ -212,6 +234,46 @@ pub fn send_telegram_html(
     }
 }
 
+/// Dispatches an HTML-formatted message (`parse_mode: "HTML"`, `disable_web_page_preview: true`)
+/// via the Telegram Bot API (`/bot<token>/sendMessage`).
+/// Safe to invoke from both synchronous threads and active Tokio async runtime tasks.
+pub fn send_telegram_html(
+    api_base_url: &str,
+    bot_token: &str,
+    chat_id: &str,
+    html_message: &str,
+    timeout_sec: u64,
+) -> TelegramSendOutcome {
+    send_telegram_html_with_options(
+        api_base_url,
+        bot_token,
+        chat_id,
+        html_message,
+        timeout_sec,
+        TelegramSendOptions::default(),
+    )
+}
+
+/// Async version of `send_telegram_html_with_options` for non-blocking Tokio callers.
+pub async fn send_telegram_html_with_options_async(
+    api_base_url: &str,
+    bot_token: &str,
+    chat_id: &str,
+    html_message: &str,
+    timeout_sec: u64,
+    options: TelegramSendOptions,
+) -> Result<TelegramSendOutcome> {
+    let base = api_base_url.to_string();
+    let token = bot_token.to_string();
+    let cid = chat_id.to_string();
+    let html = html_message.to_string();
+    tokio::task::spawn_blocking(move || {
+        send_telegram_html_with_options(&base, &token, &cid, &html, timeout_sec, options)
+    })
+    .await
+    .map_err(|e| AegisError::Alert(format!("Async Telegram dispatch join error: {e}")))
+}
+
 /// Async version of `send_telegram_html` for non-blocking Tokio callers.
 pub async fn send_telegram_html_async(
     api_base_url: &str,
@@ -220,18 +282,22 @@ pub async fn send_telegram_html_async(
     html_message: &str,
     timeout_sec: u64,
 ) -> Result<TelegramSendOutcome> {
-    let base = api_base_url.to_string();
-    let token = bot_token.to_string();
-    let cid = chat_id.to_string();
-    let html = html_message.to_string();
-    tokio::task::spawn_blocking(move || send_telegram_html(&base, &token, &cid, &html, timeout_sec))
-        .await
-        .map_err(|e| AegisError::Alert(format!("Async Telegram dispatch join error: {e}")))
+    send_telegram_html_with_options_async(
+        api_base_url,
+        bot_token,
+        chat_id,
+        html_message,
+        timeout_sec,
+        TelegramSendOptions::default(),
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_core::PLATFORM_VERSION;
+    use aegis_test_support::mock_http::{MockHttpResponse, MockHttpServer};
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -250,8 +316,10 @@ mod tests {
         });
 
         let base_url = format!("http://{addr}");
-        let html = "🟢 <b>AEGIS v2.0 // ORDER FILLED (OPEN)</b>\n<pre>Fill Price : $184.2500</pre>";
-        let outcome = send_telegram_html(&base_url, "123456:ABCDEF", "987654321", html, 5);
+        let html = format!(
+            "🟢 <b>AEGIS v{PLATFORM_VERSION} // ORDER FILLED (OPEN)</b>\n<pre>Fill Price : $184.2500</pre>"
+        );
+        let outcome = send_telegram_html(&base_url, "123456:ABCDEF", "987654321", &html, 5);
         assert!(outcome.delivered);
         assert_eq!(outcome.http_status, 200);
 
@@ -259,5 +327,44 @@ mod tests {
         assert!(captured.contains("POST /bot123456:ABCDEF/sendMessage"));
         assert!(captured.contains("\"parse_mode\":\"HTML\""));
         assert!(captured.contains("\"disable_web_page_preview\":true"));
+        assert!(captured.contains("\"disable_notification\":false"));
+        assert!(!captured.contains("message_thread_id"));
+    }
+
+    #[test]
+    fn test_send_telegram_html_with_options_sets_silent_thread_and_fallback_payload() {
+        let srv = MockHttpServer::start_scripted([
+            MockHttpResponse::json(
+                400,
+                &json!({ "ok": false, "description": "Bad Request: can't parse entities" }),
+            ),
+            MockHttpResponse::ok_json(&json!({ "ok": true, "result": {} })),
+        ]);
+
+        let opts = TelegramSendOptions {
+            disable_notification: true,
+            message_thread_id: Some(777),
+        };
+        let outcome = send_telegram_html_with_options(
+            &srv.base_url(),
+            "123456:ABCDEF",
+            "987654321",
+            "<b>Digest</b>",
+            5,
+            opts,
+        );
+        assert!(outcome.delivered);
+        assert_eq!(outcome.http_status, 200);
+
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].json_body["parse_mode"], "HTML");
+        assert_eq!(reqs[0].json_body["disable_notification"], true);
+        assert_eq!(reqs[0].json_body["message_thread_id"], 777);
+
+        // Plain-text fallback must preserve disable_notification and message_thread_id
+        assert!(reqs[1].json_body.get("parse_mode").is_none());
+        assert_eq!(reqs[1].json_body["disable_notification"], true);
+        assert_eq!(reqs[1].json_body["message_thread_id"], 777);
     }
 }

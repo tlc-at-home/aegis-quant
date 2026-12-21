@@ -19,7 +19,11 @@ use crate::order_chaser::{parse_hl_oid, ChaseStepOutcome, OrderChaser};
 use crate::signing::{snap_to_lot, CancelWire};
 use crate::tpsl_sync::{sync_tpsl_batch_for_positions, TpslSyncRequest};
 use crate::ws_client::WsStateCache;
-use aegis_alerts::{format_position_closed_html, AlertEngine, PositionClosedAlert};
+use aegis_alerts::{
+    format_partial_tp_html, format_position_closed_html, format_priority_monitor_alert_html,
+    is_alert_event_enabled, primary_sleeve_tag, resolve_five_sleeve_weights, AlertContext,
+    AlertEngine, PartialTpAlert, PositionClosedAlert, PriorityMonitorAlert,
+};
 use aegis_core::{
     is_hip3_tradfi_coin, now_ms, parse_hl_f64, parse_hl_i64_opt, parse_hl_u64_opt, round_dp,
     AegisError, ConfigMap, ExchangeAsset, HeldAssetView, OrderAuditRecord, OrderSide,
@@ -301,6 +305,7 @@ struct PendingPartialTpItem {
     live_mark: f64,
     trim_qty: f64,
     remaining_qty: f64,
+    new_stop_px: f64,
 }
 
 /// 1-Second High-Frequency Priority Position & Active Order Monitor.
@@ -410,6 +415,103 @@ impl PriorityMonitor {
         self.wake_alert_worker();
     }
 
+    fn resolve_held_five_sleeve_weights(
+        held: &HeldAssetView,
+        is_carry_pos: bool,
+    ) -> (f64, f64, f64, f64, f64) {
+        let (raw_s3, raw_s4) = if is_carry_pos {
+            if held.s4_weight_contrib.abs() > 1e-8 {
+                (0.0, held.s4_weight_contrib)
+            } else {
+                (0.0, held.s3_weight_contrib)
+            }
+        } else {
+            (held.s3_weight_contrib, held.s4_weight_contrib)
+        };
+        resolve_five_sleeve_weights(
+            &held.symbol,
+            held.s1_weight_contrib,
+            held.s2_weight_contrib,
+            raw_s3,
+            raw_s4,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_partial_tp_1r_alert(
+        &self,
+        held: &HeldAssetView,
+        side: OrderSide,
+        trim_price: f64,
+        trimmed_qty: f64,
+        remaining_qty: f64,
+        estimated_pnl_usdc: f64,
+        fee_usdc: f64,
+        new_stop_px: f64,
+        cfg: &ConfigMap,
+    ) {
+        if !is_alert_event_enabled(cfg, PARTIAL_TP_1R_REASON) {
+            return;
+        }
+        let (s1_weight, s2_weight, s3_weight, s4_weight, s5_weight) =
+            Self::resolve_held_five_sleeve_weights(held, false);
+        let sleeve_tag = primary_sleeve_tag(
+            &held.symbol,
+            s1_weight,
+            s2_weight,
+            s3_weight,
+            s4_weight,
+            s5_weight,
+        );
+        let total_before = trimmed_qty + remaining_qty;
+        let trim_fraction = if total_before > 1e-12 {
+            (trimmed_qty / total_before).clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
+        let realized_r = if held.entry_r0.is_finite() && held.entry_r0 > 1e-12 {
+            ((trim_price - held.entry_price) * side.sign()) / held.entry_r0
+        } else {
+            1.0
+        };
+        let released_notional = (held.entry_price * trimmed_qty).max(0.0);
+        let avail_cash = self
+            .db
+            .get_latest_portfolio_snapshot()
+            .map(|s| (s.available_cash_usdc + released_notional + estimated_pnl_usdc).max(0.0))
+            .unwrap_or(10_000.0);
+        let ts = now_ms();
+        let alert = PartialTpAlert {
+            symbol: held.symbol.clone(),
+            side,
+            position_id: Some(held.position_id),
+            fill_price: trim_price,
+            entry_price: held.entry_price,
+            trimmed_qty,
+            remaining_qty,
+            trim_fraction,
+            realized_pnl_usdc: estimated_pnl_usdc,
+            realized_r,
+            new_stop_px,
+            available_cash_usdc: avail_cash,
+            s1_weight,
+            s2_weight,
+            s3_weight,
+            s4_weight,
+            s5_weight,
+            timestamp_ms: ts,
+            ctx: Some(AlertContext::from_config(cfg)),
+        };
+        let html = format_partial_tp_html(&alert);
+        let mut payload = serde_json::to_value(&alert).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("sleeve_tag".to_string(), json!(sleeve_tag));
+            obj.insert("fee_usdc".to_string(), json!(fee_usdc));
+        }
+        self.enqueue_non_blocking_alert(PARTIAL_TP_1R_REASON, "INFO", &html, Some(&payload));
+    }
+
     /// Records an intentional `STANDBY` suspension state into `priority_monitor_health_json`
     /// without marking surveillance degraded or stale (`v2.1` run-mode controller).
     pub fn record_standby_status(&self) {
@@ -482,11 +584,17 @@ impl PriorityMonitor {
 
         let err_str = err.to_string();
         if should_alert {
-            let html = format!(
-                "<b>[CRITICAL] PRIORITY MONITOR UNMONITORED</b><br/>Consecutive degraded ticks: <code>{}</code><br/>Error: <code>{}</code>",
-                streak,
-                err_str.chars().take(240).collect::<String>()
-            );
+            let alert = PriorityMonitorAlert {
+                recovered: false,
+                severity: "CRITICAL".to_string(),
+                consecutive_error_ticks: streak,
+                error_count: 1,
+                failed_symbols: Vec::new(),
+                detail: err_str.chars().take(240).collect(),
+                timestamp_ms: ts,
+                ctx: Some(AlertContext::from_config(&cfg)),
+            };
+            let html = format_priority_monitor_alert_html(&alert);
             let payload = json!({
                 "consecutive_error_ticks": streak,
                 "error": err_str,
@@ -1170,6 +1278,7 @@ impl PriorityMonitor {
                                 live_mark,
                                 trim_qty,
                                 remaining_qty,
+                                new_stop_px: decision.persisted_stop_px,
                             });
                         }
                     }
@@ -1766,20 +1875,43 @@ impl PriorityMonitor {
                 item.trim_qty * item.live_mark * (maker_fee_bps / 10_000.0),
                 4,
             );
-            let _guard = acquire_execution_lock();
-            if self
-                .db
-                .get_position_by_id(pid)?
-                .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
-            {
-                let _ = self.db.record_partial_position_exit(
-                    pid,
+            let partial_res = {
+                let _guard = acquire_execution_lock();
+                if let Some(pos) = self
+                    .db
+                    .get_position_by_id(pid)?
+                    .filter(|p| p.status.eq_ignore_ascii_case("OPEN"))
+                {
+                    let net_pnl = self.db.record_partial_position_exit(
+                        pid,
+                        item.trim_qty,
+                        item.remaining_qty,
+                        item.live_mark,
+                        fee_usdc,
+                        PARTIAL_TP_1R_REASON,
+                    )?;
+                    let new_stop_px = if pos.protective_stop_px > 0.0 {
+                        pos.protective_stop_px
+                    } else {
+                        item.new_stop_px
+                    };
+                    Some((net_pnl, new_stop_px))
+                } else {
+                    None
+                }
+            };
+            if let Some((net_pnl, new_stop_px)) = partial_res {
+                self.emit_partial_tp_1r_alert(
+                    &item.held,
+                    item.side,
+                    item.live_mark,
                     item.trim_qty,
                     item.remaining_qty,
-                    item.live_mark,
+                    net_pnl,
                     fee_usdc,
-                    PARTIAL_TP_1R_REASON,
-                )?;
+                    new_stop_px,
+                    cfg,
+                );
             }
             return Ok(());
         }
@@ -1832,23 +1964,33 @@ impl PriorityMonitor {
                     true,
                 );
                 if closed_qty > 1e-9 && new_rem > 1e-9 {
-                    {
+                    let trim_px = round_dp(fill_px, 6);
+                    let trim_fee = round_dp(fee_usdc, 4);
+                    let partial_res = {
                         let _guard = acquire_execution_lock();
-                        if self
+                        if let Some(pos) = self
                             .db
                             .get_position_by_id(pid)?
-                            .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
+                            .filter(|p| p.status.eq_ignore_ascii_case("OPEN"))
                         {
-                            let _ = self.db.record_partial_position_exit(
+                            let net_pnl = self.db.record_partial_position_exit(
                                 pid,
                                 closed_qty,
                                 new_rem,
-                                round_dp(fill_px, 6),
-                                round_dp(fee_usdc, 4),
+                                trim_px,
+                                trim_fee,
                                 PARTIAL_TP_1R_REASON,
                             )?;
+                            let new_stop_px = if pos.protective_stop_px > 0.0 {
+                                pos.protective_stop_px
+                            } else {
+                                item.new_stop_px
+                            };
+                            Some((net_pnl, new_stop_px))
+                        } else {
+                            None
                         }
-                    }
+                    };
                     let _ = self.chaser.ensure_exchange_tpsl_orders(
                         pid,
                         asset,
@@ -1864,6 +2006,19 @@ impl PriorityMonitor {
                         None,
                         cfg,
                     );
+                    if let Some((net_pnl, new_stop_px)) = partial_res {
+                        self.emit_partial_tp_1r_alert(
+                            &item.held,
+                            item.side,
+                            trim_px,
+                            closed_qty,
+                            new_rem,
+                            net_pnl,
+                            trim_fee,
+                            new_stop_px,
+                            cfg,
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -2042,15 +2197,17 @@ impl PriorityMonitor {
         report.consecutive_degraded_ticks = streak;
 
         if emit_unmonitored {
-            let html = format!(
-                "<b>[CRITICAL] PRIORITY MONITOR UNMONITORED</b><br/>Consecutive degraded ticks: <code>{}</code><br/>Failed symbols: <code>{}</code>",
-                streak,
-                if failed_symbols.is_empty() {
-                    "global".to_string()
-                } else {
-                    failed_symbols.join(", ")
-                }
-            );
+            let alert = PriorityMonitorAlert {
+                recovered: false,
+                severity: "CRITICAL".to_string(),
+                consecutive_error_ticks: streak,
+                error_count: total_errs,
+                failed_symbols: failed_symbols.clone(),
+                detail: format!("1s surveillance degraded for {streak} consecutive ticks"),
+                timestamp_ms: ts,
+                ctx: Some(AlertContext::from_config(cfg)),
+            };
+            let html = format_priority_monitor_alert_html(&alert);
             let payload = json!({
                 "consecutive_error_ticks": streak,
                 "error_count": total_errs,
@@ -2070,8 +2227,24 @@ impl PriorityMonitor {
                 Some(payload),
             );
         } else if emit_recovered {
-            let html = "<b>[INFO] PRIORITY MONITOR RECOVERED</b><br/>1s surveillance loop returned to HEALTHY state.";
-            self.enqueue_non_blocking_alert("PRIORITY_MONITOR_RECOVERED", "INFO", html, None);
+            let alert = PriorityMonitorAlert {
+                recovered: true,
+                severity: "INFO".to_string(),
+                consecutive_error_ticks: 0,
+                error_count: 0,
+                failed_symbols: Vec::new(),
+                detail: "1s surveillance loop returned to HEALTHY state.".to_string(),
+                timestamp_ms: ts,
+                ctx: Some(AlertContext::from_config(cfg)),
+            };
+            let html = format_priority_monitor_alert_html(&alert);
+            let payload = serde_json::to_value(&alert).ok();
+            self.enqueue_non_blocking_alert(
+                "PRIORITY_MONITOR_RECOVERED",
+                "INFO",
+                &html,
+                payload.as_ref(),
+            );
         }
 
         if should_persist {
@@ -2186,6 +2359,7 @@ impl PriorityMonitor {
                     live_close_oid.as_deref(),
                     pending.cooldown_sec_override,
                     risk,
+                    cfg,
                 )
                 .map(|opt| opt.is_some());
         }
@@ -2219,22 +2393,34 @@ impl PriorityMonitor {
                 let rem_target = (pending.initial_qty - closed_qty).max(0.0);
                 let target_done =
                     pending.is_partial_reduce && (rem_target <= lot * 0.5 || rem_target <= 1e-9);
-                {
+                let partial_res = {
                     let _guard = acquire_execution_lock();
-                    if self
+                    let out = if let Some(pos) = self
                         .db
                         .get_position_by_id(held.position_id)?
-                        .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
+                        .filter(|p| p.status.eq_ignore_ascii_case("OPEN"))
                     {
-                        let _ = self.db.record_partial_position_exit(
-                            held.position_id,
-                            closed_qty,
-                            live_abs,
-                            fill_px,
-                            partial_fee,
-                            &pending.exit_reason,
-                        );
-                    }
+                        self.db
+                            .record_partial_position_exit(
+                                held.position_id,
+                                closed_qty,
+                                live_abs,
+                                fill_px,
+                                partial_fee,
+                                &pending.exit_reason,
+                            )
+                            .ok()
+                            .map(|net_pnl| {
+                                let stop_px = if pos.protective_stop_px > 0.0 {
+                                    pos.protective_stop_px
+                                } else {
+                                    held.protective_stop_px
+                                };
+                                (net_pnl, stop_px)
+                            })
+                    } else {
+                        None
+                    };
                     if target_done {
                         let cd_sec = pending.cooldown_sec_override.unwrap_or(120);
                         if cd_sec > 0 {
@@ -2248,6 +2434,22 @@ impl PriorityMonitor {
                                 cd_sec,
                             );
                         }
+                    }
+                    out
+                };
+                if let Some((net_pnl, new_stop_px)) = partial_res {
+                    if pending.exit_reason == PARTIAL_TP_1R_REASON {
+                        self.emit_partial_tp_1r_alert(
+                            held,
+                            side,
+                            fill_px,
+                            closed_qty,
+                            live_abs,
+                            net_pnl,
+                            partial_fee,
+                            new_stop_px,
+                            cfg,
+                        );
                     }
                 }
                 if let Some(asset) = asset_opt {
@@ -2413,28 +2615,42 @@ impl PriorityMonitor {
                                         eoid.as_deref(),
                                         pending_cur.cooldown_sec_override,
                                         risk,
+                                        cfg,
                                     )
                                     .map(|opt| opt.is_some());
                             }
                             let rem_target = (pending_cur.initial_qty - filled_qty).max(0.0);
                             let target_done = pending_cur.is_partial_reduce
                                 && (rem_target <= lot * 0.5 || rem_target <= 1e-9);
-                            {
+                            let trim_fee = round_dp(fee_usdc, 4);
+                            let partial_res = {
                                 let _guard = acquire_execution_lock();
-                                if self
+                                let out = if let Some(pos) = self
                                     .db
                                     .get_position_by_id(held.position_id)?
-                                    .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
+                                    .filter(|p| p.status.eq_ignore_ascii_case("OPEN"))
                                 {
-                                    let _ = self.db.record_partial_position_exit(
-                                        held.position_id,
-                                        filled_qty,
-                                        new_open_abs,
-                                        fill_px,
-                                        round_dp(fee_usdc, 4),
-                                        &pending_cur.exit_reason,
-                                    );
-                                }
+                                    self.db
+                                        .record_partial_position_exit(
+                                            held.position_id,
+                                            filled_qty,
+                                            new_open_abs,
+                                            fill_px,
+                                            trim_fee,
+                                            &pending_cur.exit_reason,
+                                        )
+                                        .ok()
+                                        .map(|net_pnl| {
+                                            let stop_px = if pos.protective_stop_px > 0.0 {
+                                                pos.protective_stop_px
+                                            } else {
+                                                held.protective_stop_px
+                                            };
+                                            (net_pnl, stop_px)
+                                        })
+                                } else {
+                                    None
+                                };
                                 if target_done {
                                     let cd_sec = pending_cur.cooldown_sec_override.unwrap_or(120);
                                     if cd_sec > 0 {
@@ -2448,6 +2664,22 @@ impl PriorityMonitor {
                                             cd_sec,
                                         );
                                     }
+                                }
+                                out
+                            };
+                            if let Some((net_pnl, new_stop_px)) = partial_res {
+                                if pending_cur.exit_reason == PARTIAL_TP_1R_REASON {
+                                    self.emit_partial_tp_1r_alert(
+                                        held,
+                                        side,
+                                        fill_px,
+                                        filled_qty,
+                                        new_open_abs,
+                                        net_pnl,
+                                        trim_fee,
+                                        new_stop_px,
+                                        cfg,
+                                    );
                                 }
                             }
                             let _ = self.chaser.ensure_exchange_tpsl_orders(
@@ -2530,6 +2762,7 @@ impl PriorityMonitor {
                     live_close_oid.as_deref(),
                     pending_cur.cooldown_sec_override,
                     risk,
+                    cfg,
                 )
                 .map(|opt| opt.is_some());
         }
@@ -2543,6 +2776,13 @@ impl PriorityMonitor {
             let maker_delta = (base_open - fresh_abs)
                 .max(0.0)
                 .min(pending_cur.initial_qty);
+            let mut total_trimmed = 0.0_f64;
+            let mut total_pnl = 0.0_f64;
+            let mut total_fee = 0.0_f64;
+            let mut last_fill_px = pending_cur.limit_px;
+            let mut last_rem_qty = fresh_abs;
+            let mut last_stop_px = held.protective_stop_px;
+
             if maker_delta > lot * 0.5 {
                 let (m_px, m_fee, _) = self.resolve_recent_closing_fill_slice(
                     &held.coin,
@@ -2554,19 +2794,28 @@ impl PriorityMonitor {
                     cfg,
                 );
                 let _guard = acquire_execution_lock();
-                if self
+                if let Some(pos) = self
                     .db
                     .get_position_by_id(held.position_id)?
-                    .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
+                    .filter(|p| p.status.eq_ignore_ascii_case("OPEN"))
                 {
-                    let _ = self.db.record_partial_position_exit(
+                    if let Ok(net_pnl) = self.db.record_partial_position_exit(
                         held.position_id,
                         maker_delta,
                         fresh_abs,
                         m_px,
                         m_fee,
                         &pending_cur.exit_reason,
-                    );
+                    ) {
+                        total_trimmed += maker_delta;
+                        total_pnl += net_pnl;
+                        total_fee += m_fee;
+                        last_fill_px = m_px;
+                        last_rem_qty = fresh_abs;
+                        if pos.protective_stop_px > 0.0 {
+                            last_stop_px = pos.protective_stop_px;
+                        }
+                    }
                 }
             }
             let rem_reduce = snap_to_lot(
@@ -2603,6 +2852,19 @@ impl PriorityMonitor {
                         true,
                         true,
                         None,
+                        cfg,
+                    );
+                }
+                if total_trimmed > 1e-9 && pending_cur.exit_reason == PARTIAL_TP_1R_REASON {
+                    self.emit_partial_tp_1r_alert(
+                        held,
+                        side,
+                        last_fill_px,
+                        total_trimmed,
+                        last_rem_qty,
+                        total_pnl,
+                        total_fee,
+                        last_stop_px,
                         cfg,
                     );
                 }
@@ -2658,6 +2920,21 @@ impl PriorityMonitor {
                             true,
                         );
                         if post_abs <= 1e-9 {
+                            if total_trimmed > 1e-9
+                                && pending_cur.exit_reason == PARTIAL_TP_1R_REASON
+                            {
+                                self.emit_partial_tp_1r_alert(
+                                    held,
+                                    side,
+                                    last_fill_px,
+                                    total_trimmed,
+                                    last_rem_qty,
+                                    total_pnl,
+                                    total_fee,
+                                    last_stop_px,
+                                    cfg,
+                                );
+                            }
                             self.cancel_holding_tpsl_triggers(held, asset, &pk, cfg);
                             return self
                                 .commit_closed_position_with_cooldown(
@@ -2669,24 +2946,37 @@ impl PriorityMonitor {
                                     res.last_fill_eoid.as_deref(),
                                     pending_cur.cooldown_sec_override,
                                     risk,
+                                    cfg,
                                 )
                                 .map(|opt| opt.is_some());
                         }
                         {
+                            let ioc_trimmed = res.filled_qty.min(fresh_abs);
+                            let ioc_px = round_dp(exit_px, 6);
+                            let ioc_fee = round_dp(res.total_fee_usdc, 4);
                             let _guard = acquire_execution_lock();
-                            if self
+                            if let Some(pos) = self
                                 .db
                                 .get_position_by_id(held.position_id)?
-                                .is_some_and(|p| p.status.eq_ignore_ascii_case("OPEN"))
+                                .filter(|p| p.status.eq_ignore_ascii_case("OPEN"))
                             {
-                                let _ = self.db.record_partial_position_exit(
+                                if let Ok(net_pnl) = self.db.record_partial_position_exit(
                                     held.position_id,
-                                    res.filled_qty.min(fresh_abs),
+                                    ioc_trimmed,
                                     post_abs,
-                                    round_dp(exit_px, 6),
-                                    round_dp(res.total_fee_usdc, 4),
+                                    ioc_px,
+                                    ioc_fee,
                                     &pending_cur.exit_reason,
-                                );
+                                ) {
+                                    total_trimmed += ioc_trimmed;
+                                    total_pnl += net_pnl;
+                                    total_fee += ioc_fee;
+                                    last_fill_px = ioc_px;
+                                    last_rem_qty = post_abs;
+                                    if pos.protective_stop_px > 0.0 {
+                                        last_stop_px = pos.protective_stop_px;
+                                    }
+                                }
                             }
                             let cd_sec = pending_cur.cooldown_sec_override.unwrap_or(120);
                             if cd_sec > 0 {
@@ -2718,6 +3008,19 @@ impl PriorityMonitor {
                         );
                     }
                 }
+            }
+            if total_trimmed > 1e-9 && pending_cur.exit_reason == PARTIAL_TP_1R_REASON {
+                self.emit_partial_tp_1r_alert(
+                    held,
+                    side,
+                    last_fill_px,
+                    total_trimmed,
+                    last_rem_qty,
+                    total_pnl,
+                    total_fee,
+                    last_stop_px,
+                    cfg,
+                );
             }
             return Ok(false);
         }
@@ -3214,6 +3517,7 @@ impl PriorityMonitor {
                             is_tp_exit,
                             ladder_res.resting_passive_oid,
                             ladder_res.resting_passive_px,
+                            cfg,
                         );
                         return Ok(None);
                     }
@@ -3230,6 +3534,7 @@ impl PriorityMonitor {
             live_close_oid.as_deref(),
             cooldown_sec_override,
             risk,
+            cfg,
         )
     }
 
@@ -3259,6 +3564,7 @@ impl PriorityMonitor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_unfilled_breach_and_alert(
         &self,
         held: &HeldAssetView,
@@ -3267,6 +3573,7 @@ impl PriorityMonitor {
         is_tp: bool,
         resting_passive_oid: Option<String>,
         resting_passive_px: Option<f64>,
+        cfg: &ConfigMap,
     ) {
         let now = now_ms();
         let (should_alert, first_breach_ms, attempt_count, entry_is_tp) = {
@@ -3316,19 +3623,27 @@ impl PriorityMonitor {
             let passive_px_str = resting_passive_px
                 .map(|p| format!("${p:.6}"))
                 .unwrap_or_else(|| "n/a".to_string());
-            let html = format!(
-                "<b>[CRITICAL] {} ({})</b><br/>Side: <code>{}</code> | Stop: <code>${:.6}</code> | Mark: <code>${:.6}</code><br/>Remaining Qty: <code>{:.6}</code> | Resting Passive Limit: <code>{}</code> (OID: <code>{}</code>) | Attempts: <code>{}</code> (age {}s)<br/>Original stop preserved untouched; retrying on 15s backoff.",
-                event_type,
-                held.symbol,
-                held.side,
-                held.protective_stop_px,
-                mark_px,
-                remaining_qty,
-                passive_px_str,
-                passive_oid_str,
-                attempt_count,
-                breach_age_sec
-            );
+            let alert = PriorityMonitorAlert {
+                recovered: false,
+                severity: "CRITICAL".to_string(),
+                consecutive_error_ticks: attempt_count,
+                error_count: 1,
+                failed_symbols: vec![held.symbol.clone()],
+                detail: format!(
+                    "{} {} stop=${:.6} mark=${:.6} rem={:.6} passive={} (OID {}, age {}s); original stop preserved",
+                    event_type,
+                    held.side,
+                    held.protective_stop_px,
+                    mark_px,
+                    remaining_qty,
+                    passive_px_str,
+                    passive_oid_str,
+                    breach_age_sec
+                ),
+                timestamp_ms: now,
+                ctx: Some(AlertContext::from_config(cfg)),
+            };
+            let html = format_priority_monitor_alert_html(&alert);
             let payload = json!({
                 "position_id": held.position_id,
                 "symbol": held.symbol,
@@ -3375,10 +3690,11 @@ impl PriorityMonitor {
         live_close_oid: Option<&str>,
         cooldown_sec_override: Option<i64>,
         risk: &RiskEngine,
+        cfg: &ConfigMap,
     ) -> Result<Option<f64>> {
         let is_tp_exit = exit_reason.starts_with("TAKE_PROFIT");
         let is_stagnation_exit = exit_reason.starts_with("STAGNATION_TIME_STOP");
-        let (realized_pnl, cd_reason) = {
+        let (realized_pnl, cd_reason, is_carry_pos) = {
             let _guard = acquire_execution_lock();
             if !self
                 .db
@@ -3494,6 +3810,8 @@ impl PriorityMonitor {
                 })
                 .unwrap_or(10_000.0);
 
+            let (s1_weight, s2_weight, s3_weight, s4_weight, s5_weight) =
+                Self::resolve_held_five_sleeve_weights(held, is_carry_pos);
             let alert = PositionClosedAlert {
                 symbol: held.symbol.clone(),
                 side,
@@ -3506,18 +3824,34 @@ impl PriorityMonitor {
                 cooldown_type: cooldown_type_opt.map(str::to_string),
                 cooldown_seconds: cooldown_sec,
                 timestamp_ms: now_ms(),
+                position_id: Some(held.position_id),
+                committed_notional_usdc: held.committed_notional_usdc,
+                fees_paid_usdc: held.fees_paid_usdc + fees_paid_usdc,
+                funding_accrued_usdc: held.funding_accrued_usdc,
+                opened_at_ms: held.opened_at_ms.or(Some(held.created_at_ms)),
+                s1_weight,
+                s2_weight,
+                s3_weight,
+                s4_weight,
+                s5_weight,
+                ctx: Some(AlertContext::from_config(cfg)),
+            };
+            let severity = if realized_pnl >= 0.0 {
+                "INFO"
+            } else {
+                "WARNING"
             };
             let html = format_position_closed_html(&alert);
             let payload = serde_json::to_value(&alert).ok();
             self.enqueue_non_blocking_alert(
                 "POSITION_CLOSED_COOLDOWN",
-                "WARNING",
+                severity,
                 &html,
                 payload.as_ref(),
             );
-            (realized_pnl, cd_reason)
+            (realized_pnl, cd_reason, is_carry_pos)
         };
-        let _ = cd_reason;
+        let _ = (cd_reason, is_carry_pos);
         Ok(Some(realized_pnl))
     }
 }
@@ -5297,5 +5631,123 @@ mod tests {
             resolve_stop_out_cooldown(&base_limits, false, 0),
             (Some("STOP_OUT"), 1800)
         );
+    }
+
+    #[test]
+    fn test_priority_monitor_alert_templates_and_five_sleeve_resolution() {
+        let mut cfg = ConfigMap::from_defaults();
+        cfg.insert("execution_mode", "TESTNET");
+        cfg.insert("alert_instance_label", "WATCH");
+        let ctx = Some(AlertContext::from_config(&cfg));
+
+        let held_tradfi = HeldAssetView {
+            position_id: 404,
+            asset_id: 50,
+            symbol: "xyz:NVDA-USDC".to_string(),
+            coin: "xyz:NVDA".to_string(),
+            client_order_id: "v2-nvda".to_string(),
+            side: "LONG".to_string(),
+            quantity: 10.0,
+            committed_notional_usdc: 1_400.0,
+            portfolio_weight: 0.14,
+            entry_price: 140.0,
+            mark_price: 146.0,
+            protective_stop_px: 140.5,
+            entry_r0: 5.0,
+            protective_stop_oid: None,
+            stop_distance_pct: Some(3.7),
+            take_profit_px: 155.0,
+            take_profit_oid: None,
+            tp_distance_pct: Some(6.1),
+            highest_price_seen: 146.0,
+            lowest_price_seen: 139.0,
+            unrealized_pnl_usdc: 60.0,
+            unrealized_pnl_pct: 4.28,
+            realized_pnl_usdc: 0.0,
+            funding_accrued_usdc: 1.25,
+            fees_paid_usdc: 0.60,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.14,
+            s4_weight_contrib: 0.0,
+            latest_target_weight: 0.14,
+            latest_delta_weight: 0.0,
+            created_at_ms: 1_700_000_000_000,
+            opened_at_ms: Some(1_700_000_050_000),
+            updated_at_ms: 1_700_001_000_000,
+        };
+        let (w1, w2, w3, w4, w5) =
+            PriorityMonitor::resolve_held_five_sleeve_weights(&held_tradfi, false);
+        assert_eq!((w1, w2, w3, w4, w5), (0.0, 0.0, 0.0, 0.0, 0.14));
+
+        let ptp_html = format_partial_tp_html(&PartialTpAlert {
+            symbol: held_tradfi.symbol.clone(),
+            side: OrderSide::Long,
+            position_id: Some(held_tradfi.position_id),
+            fill_price: 146.0,
+            entry_price: 140.0,
+            trimmed_qty: 4.5,
+            remaining_qty: 5.5,
+            trim_fraction: 0.45,
+            realized_pnl_usdc: 26.80,
+            realized_r: 1.2,
+            new_stop_px: 140.5,
+            available_cash_usdc: 9_000.0,
+            s1_weight: w1,
+            s2_weight: w2,
+            s3_weight: w3,
+            s4_weight: w4,
+            s5_weight: w5,
+            timestamp_ms: 1_700_001_000_000,
+            ctx: ctx.clone(),
+        });
+        let br_tag = concat!("<", "br");
+        assert!(!ptp_html.to_ascii_lowercase().contains(br_tag));
+        assert!(ptp_html.starts_with("🎯 "));
+        assert!(ptp_html.contains("S5 TradFi +14.0%"));
+        assert!(ptp_html.contains("TESTNET·WATCH"));
+
+        let pm_html = format_priority_monitor_alert_html(&PriorityMonitorAlert {
+            recovered: false,
+            severity: "CRITICAL".to_string(),
+            consecutive_error_ticks: 10,
+            error_count: 1,
+            failed_symbols: vec!["BTC-USDC<bad>".to_string()],
+            detail: "Unfilled stop <check>".to_string(),
+            timestamp_ms: 1_700_001_000_000,
+            ctx: ctx.clone(),
+        });
+        assert!(!pm_html.to_ascii_lowercase().contains(br_tag));
+        assert!(pm_html.starts_with("🔴 "));
+        assert!(pm_html.contains("&lt;bad&gt;"));
+
+        let closed_html = format_position_closed_html(&PositionClosedAlert {
+            symbol: held_tradfi.symbol.clone(),
+            side: OrderSide::Long,
+            exit_reason: "PROTECTIVE_STOP_LONG".to_string(),
+            entry_price: 140.0,
+            exit_price: 138.0,
+            filled_qty: 10.0,
+            realized_pnl_usdc: -21.0,
+            available_cash_usdc: 8_600.0,
+            cooldown_type: Some("STOP_OUT".to_string()),
+            cooldown_seconds: 14_400,
+            timestamp_ms: 1_700_003_650_000,
+            position_id: Some(404),
+            committed_notional_usdc: 1_400.0,
+            fees_paid_usdc: 1.25,
+            funding_accrued_usdc: 1.25,
+            opened_at_ms: Some(1_700_000_050_000),
+            s1_weight: w1,
+            s2_weight: w2,
+            s3_weight: w3,
+            s4_weight: w4,
+            s5_weight: w5,
+            ctx,
+        });
+        assert!(!closed_html.to_ascii_lowercase().contains(br_tag));
+        assert!(closed_html.starts_with("🔴 "));
+        assert!(closed_html.contains("#404"));
+        assert!(closed_html.contains("S5 TradFi +14.0%"));
     }
 }

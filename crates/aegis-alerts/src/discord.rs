@@ -1,4 +1,4 @@
-//! Config-switchable Discord Webhook dispatcher for Aegis Quant v2.0 (`aegis-alerts::discord`).
+//! Config-switchable Discord Webhook dispatcher for Aegis Quant v3.1.2 (`aegis-alerts::discord`).
 
 use crate::formatter::{
     html_to_discord_markdown, truncate_discord_markdown, DISCORD_MAX_MESSAGE_CHARS,
@@ -215,14 +215,41 @@ pub struct DiscordSendOutcome {
     pub error_detail: Option<String>,
 }
 
-fn dispatch_discord_post(client: &BlockingClient, url: &str, markdown: &str) -> DiscordSendOutcome {
-    let payload = json!({
+fn sanitize_discord_avatar_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 512
+        || !trimmed.starts_with("https://")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let after_scheme = &trimmed["https://".len()..];
+    let host_part = after_scheme.split('/').next().unwrap_or("");
+    if host_part.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn dispatch_discord_post(
+    client: &BlockingClient,
+    url: &str,
+    markdown: &str,
+    avatar_url: Option<&str>,
+) -> DiscordSendOutcome {
+    let mut payload = json!({
         "username": format!("Aegis Quant v{PLATFORM_VERSION}"),
         "content": markdown,
         "allowed_mentions": {
             "parse": []
         },
     });
+    if let Some(clean_avatar) = sanitize_discord_avatar_url(avatar_url) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("avatar_url".to_string(), json!(clean_avatar));
+        }
+    }
 
     match client.post(url).json(&payload).send() {
         Ok(resp) if resp.status().is_success() => DiscordSendOutcome {
@@ -271,12 +298,14 @@ where
     }
 }
 
-/// Dispatches a formatted alert message to a Discord Webhook URL (`alert_provider == "discord"` or `"both"`).
+/// Dispatches a formatted alert message to a Discord Webhook URL (`alert_provider == "discord"` or `"both"`),
+/// attaching optional `avatar_url` when configured as a valid HTTPS URL.
 /// Automatically converts HTML Telegram tags (`<b>`, `<code>`, `<pre>`) into Discord markdown.
-pub fn send_discord_webhook(
+pub fn send_discord_webhook_with_avatar(
     webhook_url: &str,
     html_or_markdown_message: &str,
     timeout_sec: u64,
+    avatar_url: Option<&str>,
 ) -> DiscordSendOutcome {
     let url = webhook_url.trim().to_string();
     if url.is_empty() {
@@ -292,12 +321,13 @@ pub fn send_discord_webhook(
         &html_to_discord_markdown(html_or_markdown_message),
         DISCORD_MAX_MESSAGE_CHARS,
     );
+    let clean_avatar = sanitize_discord_avatar_url(avatar_url);
 
     #[cfg(test)]
     if is_loopback_url(&url) {
         let run_loopback = move || -> DiscordSendOutcome {
             let client = get_discord_client(timeout_sec, true);
-            dispatch_discord_post(&client, &url, &markdown)
+            dispatch_discord_post(&client, &url, &markdown, clean_avatar.as_deref())
         };
         return run_discord_task(run_loopback);
     }
@@ -375,10 +405,61 @@ pub fn send_discord_webhook(
             }
         };
 
-        dispatch_discord_post(&client, &target_url, &markdown)
+        dispatch_discord_post(&client, &target_url, &markdown, clean_avatar.as_deref())
     };
 
     run_discord_task(run_blocking)
+}
+
+/// Alias for [`send_discord_webhook_with_avatar`].
+pub fn send_discord_markdown_with_avatar(
+    webhook_url: &str,
+    html_or_markdown_message: &str,
+    timeout_sec: u64,
+    avatar_url: Option<&str>,
+) -> DiscordSendOutcome {
+    send_discord_webhook_with_avatar(
+        webhook_url,
+        html_or_markdown_message,
+        timeout_sec,
+        avatar_url,
+    )
+}
+
+/// Dispatches a formatted alert message to a Discord Webhook URL (`alert_provider == "discord"` or `"both"`).
+/// Automatically converts HTML Telegram tags (`<b>`, `<code>`, `<pre>`) into Discord markdown.
+pub fn send_discord_webhook(
+    webhook_url: &str,
+    html_or_markdown_message: &str,
+    timeout_sec: u64,
+) -> DiscordSendOutcome {
+    send_discord_webhook_with_avatar(webhook_url, html_or_markdown_message, timeout_sec, None)
+}
+
+/// Alias for [`send_discord_webhook`].
+pub fn send_discord_markdown(
+    webhook_url: &str,
+    html_or_markdown_message: &str,
+    timeout_sec: u64,
+) -> DiscordSendOutcome {
+    send_discord_webhook(webhook_url, html_or_markdown_message, timeout_sec)
+}
+
+/// Async version of `send_discord_webhook_with_avatar`.
+pub async fn send_discord_webhook_with_avatar_async(
+    webhook_url: &str,
+    html_or_markdown_message: &str,
+    timeout_sec: u64,
+    avatar_url: Option<&str>,
+) -> Result<DiscordSendOutcome> {
+    let url = webhook_url.to_string();
+    let msg = html_or_markdown_message.to_string();
+    let avatar = avatar_url.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        send_discord_webhook_with_avatar(&url, &msg, timeout_sec, avatar.as_deref())
+    })
+    .await
+    .map_err(|e| AegisError::Alert(format!("Async Discord dispatch join error: {e}")))
 }
 
 /// Async version of `send_discord_webhook`.
@@ -387,11 +468,8 @@ pub async fn send_discord_webhook_async(
     html_or_markdown_message: &str,
     timeout_sec: u64,
 ) -> Result<DiscordSendOutcome> {
-    let url = webhook_url.to_string();
-    let msg = html_or_markdown_message.to_string();
-    tokio::task::spawn_blocking(move || send_discord_webhook(&url, &msg, timeout_sec))
+    send_discord_webhook_with_avatar_async(webhook_url, html_or_markdown_message, timeout_sec, None)
         .await
-        .map_err(|e| AegisError::Alert(format!("Async Discord dispatch join error: {e}")))
 }
 
 #[cfg(test)]
@@ -544,9 +622,46 @@ mod tests {
         let body = &requests[0].json_body;
         assert_eq!(body["username"], format!("Aegis Quant v{PLATFORM_VERSION}"));
         assert_eq!(body["allowed_mentions"], json!({ "parse": [] }));
+        assert!(body.get("avatar_url").is_none());
         assert!(body["content"]
             .as_str()
             .unwrap_or("")
             .contains("**AEGIS Alert** @everyone @here"));
+    }
+
+    #[test]
+    fn test_discord_webhook_with_avatar_includes_and_omits_avatar_url() {
+        use aegis_test_support::mock_http::{MockHttpResponse, MockHttpServer};
+
+        let srv = MockHttpServer::start(|_| MockHttpResponse::text(204, "text/plain", ""));
+        let webhook_url = srv.url("/api/webhooks/123456789/test_token");
+
+        let with_avatar = send_discord_markdown_with_avatar(
+            &webhook_url,
+            "<b>AEGIS Alert</b>",
+            5,
+            Some("https://example.com/aegis-icon-192.png"),
+        );
+        assert!(with_avatar.delivered);
+
+        let without_avatar = send_discord_markdown(&webhook_url, "<b>Plain</b>", 5);
+        assert!(without_avatar.delivered);
+
+        let invalid_avatar = send_discord_markdown_with_avatar(
+            &webhook_url,
+            "<b>Invalid</b>",
+            5,
+            Some("http://insecure.example/icon.png"),
+        );
+        assert!(invalid_avatar.delivered);
+
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(
+            reqs[0].json_body["avatar_url"],
+            "https://example.com/aegis-icon-192.png"
+        );
+        assert!(reqs[1].json_body.get("avatar_url").is_none());
+        assert!(reqs[2].json_body.get("avatar_url").is_none());
     }
 }
