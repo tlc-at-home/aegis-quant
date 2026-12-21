@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "3.0.0";
+pub const PLATFORM_VERSION: &str = "3.1.0";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
 /// Seeded by default at `Standard (1.00x)` per Rev 3.1 architecture spec.
@@ -228,7 +228,7 @@ impl StrategyProfile {
                 "Multi-sleeve v3 profile (S1 0.80 + S2 0.20 + S4 carry 0.15 with pair corr>=0.65, 30d cluster cap, 8 slots)"
             }
             Self::V3MedS1WithXyz => {
-                "Combined Crypto + HIP-3 xyz TradFi profile (MedS1_pos6_cap75_k2 + S5 TradFi 0.20 budget, 10 total slots)"
+                "Combined Crypto + HIP-3 xyz TradFi profile (MedS1_pos6_cap75_k2 0.88 + S5 TradFi 0.12 budget, 6 crypto + 3 TradFi slots)"
             }
         }
     }
@@ -395,7 +395,7 @@ impl StrategyProfile {
                 ("corr_cluster_max_corr_threshold", "0.75"),
                 ("corr_cluster_max_same_side", "2"),
                 ("corr_cluster_lookback_days", "30"),
-                ("s1_carry_mom_budget", "1.00"),
+                ("s1_carry_mom_budget", "0.88"),
                 ("s2_trend_breakout_budget", "0.00"),
                 ("s3_event_reversion_budget", "0.00"),
                 ("enable_chop_carry_rv", "false"),
@@ -403,8 +403,8 @@ impl StrategyProfile {
                 ("s4_carry_budget", "0.00"),
                 ("carry_min_pair_correlation", "0.0"),
                 ("enable_hip3_xyz_tradfi", "true"),
-                ("s5_tradfi_budget", "0.20"),
-                ("tradfi_max_positions", "4"),
+                ("s5_tradfi_budget", "0.12"),
+                ("tradfi_max_positions", "3"),
                 ("enable_breadth_regime_gate", "false"),
                 ("enable_beta_neutralization", "false"),
                 ("enable_regime_budget_multipliers", "false"),
@@ -414,8 +414,8 @@ impl StrategyProfile {
                 ("max_entry_ema24_atr_dev", "0.0"),
                 ("enable_funding_hold_cost_gate", "false"),
                 ("max_adverse_entry_funding_rate_hourly", "0.0"),
-                ("max_open_positions", "10"),
-                ("max_single_asset_weight", "0.15"),
+                ("max_open_positions", "6"),
+                ("max_single_asset_weight", "0.18"),
                 ("max_net_exposure_ratio_of_gross", "1.0"),
                 ("solo_s1_max_weight", "0.0"),
                 ("signal_exit_confirm_bars", "2"),
@@ -923,7 +923,7 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "3.0.0", "string", "Aegis Quant v3.0.0 Modular Five-Sleeve Engine"),
+        ("platform_version", "3.1.0", "string", "Aegis Quant v3.1.0 Modular Five-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
         ("paper_market_data_source", "offline", "string", "Market-data feed for PAPER mode: offline (local DB only), testnet, or mainnet (read-only public feeds; /exchange and User WS stay blocked)"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
@@ -1033,7 +1033,28 @@ pub fn default_v2_system_config_seeds(
         ("tradfi_max_positions", "4", "int", "Maximum concurrent Sleeve 5 HIP-3 TradFi positions (1-20)"),
         ("tradfi_min_raw_atr_bps", "12.0", "float", "Minimum 4h raw ATR volatility floor in bps for HIP-3 TradFi liquidity admission (2.0-100.0)"),
         ("tradfi_min_day_volume_usdc", "500000.0", "float", "Minimum 24h USDC volume for HIP-3 TradFi Sleeve 5 eligibility ($500k default)"),
-        ("tradfi_min_open_interest_usdc", "100000.0", "float", "Minimum open interest in USDC for HIP-3 TradFi Sleeve 5 eligibility ($100k default)"),
+        ("tradfi_min_open_interest_usdc", "15000000.0", "float", "Minimum open interest in USDC for HIP-3 TradFi Sleeve 5 eligibility ($15M default; C62 Opt1)"),
+        ("tradfi_stop_atr_mult", "5.0", "float", "Sleeve 5 HIP-3 TradFi ATR multiplier for protective stop-loss (0.5-6.0)"),
+        ("tradfi_stop_default_pct", "0.080", "float", "Sleeve 5 HIP-3 TradFi fallback protective stop-loss percentage (0.003-0.15)"),
+        ("tradfi_max_stop_pct", "0.0", "float", "Sleeve 5 HIP-3 TradFi hard cap on protective stop-loss percentage (0.0 disables; 0.0-0.25)"),
+        ("tradfi_min_stop_pct", "0.0025", "float", "Sleeve 5 HIP-3 TradFi minimum stop floor fraction for FX and equity indices (0.0005-0.05)"),
+        ("tradfi_tp_atr_mult", "12.0", "float", "Sleeve 5 HIP-3 TradFi ATR multiplier for take-profit target (1.0-15.0)"),
+        ("tradfi_tp_default_pct", "0.250", "float", "Sleeve 5 HIP-3 TradFi fallback take-profit percentage (0.005-0.30)"),
+        ("tradfi_max_tp_pct", "0.0", "float", "Sleeve 5 HIP-3 TradFi hard cap on take-profit percentage (0.0 disables; 0.0-0.40)"),
+        ("tradfi_breakeven_trigger_r", "1.50", "float", "Sleeve 5 HIP-3 TradFi breakeven ratchet trigger multiple of initial risk R0 (0.25-1.50)"),
+        ("tradfi_stagnation_time_stop_hours", "0.0", "float", "Sleeve 5 HIP-3 TradFi stagnation time-stop max hold hours for low-MFE trades (0.0 disables; 0.0-168.0)"),
+        ("tradfi_stop_out_cooldown_sec", "14400", "int", "Sleeve 5 HIP-3 TradFi cooldown seconds after stop-out (0-86400)"),
+        ("tradfi_early_loser_invalidation_enabled", "false", "bool", "Enable Sleeve 5 HIP-3 TradFi early-loser invalidation independently of crypto S1"),
+        ("tradfi_signal_exit_confirm_bars", "2", "int", "Consecutive closed bars required before non-emergency Sleeve 5 ACTION_CLOSE (1-5)"),
+        ("tradfi_signal_mode", "trend_carry", "string", "Sleeve 5 signal construction mode: pullback_carry, trend_carry, or reversion_carry"),
+        ("tradfi_entry_min_composite", "0.20", "float", "Minimum absolute composite score required to open a fresh Sleeve 5 position (0.0-0.95)"),
+        ("tradfi_hold_min_composite", "0.06", "float", "Minimum absolute composite score required to continue holding an open Sleeve 5 position (0.0-0.95)"),
+        ("tradfi_shock_veto_atr", "2.25", "float", "ATR shock excursion threshold beyond which Sleeve 5 vetoes counter-shock reversion (0.5-10.0)"),
+        ("tradfi_sizing_vol_floor", "0.15", "float", "Annualized volatility floor used in Sleeve 5 inverse-vol weight sizing (0.02-1.00)"),
+        ("tradfi_max_single_weight", "0.06", "float", "Maximum gross portfolio weight allocated to any single Sleeve 5 HIP-3 TradFi asset (0.01-0.50)"),
+        ("tradfi_min_edge_to_cost_mult", "2.5", "float", "Minimum 1-day asset volatility multiple over round-trip cost required for fresh Sleeve 5 entries (0.0-20.0)"),
+        ("tradfi_block_weekend_entries", "true", "bool", "Block fresh Sleeve 5 entries during TradFi weekend closure (Fri 21:00 UTC - Sun 22:00 UTC)"),
+        ("tradfi_sleeve_max_drawdown_pct", "0.05", "float", "Per-sleeve Sleeve 5 drawdown circuit breaker as fraction of initial equity (0.0 disables; 0.0-0.50)"),
         ("enable_correlation_cluster_diversification", "false", "bool", "Apply causal same-direction inverse-correlation-cluster weight scaling across directional candidates"),
         ("corr_cluster_strength", "1.0", "float", "Penalty strength on same-side pairwise return correlation load when cluster diversification is enabled (0.0-5.0)"),
         ("corr_cluster_power", "2.0", "float", "Exponent applied to positive pairwise return correlations in cluster load penalty (1.0-4.0)"),
@@ -1349,7 +1370,9 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "enable_scale_order_entries"
         | "backtest_enable_queue_partial_fills"
         | "enable_correlation_cluster_diversification"
-        | "enable_hip3_xyz_tradfi" => {
+        | "enable_hip3_xyz_tradfi"
+        | "tradfi_early_loser_invalidation_enabled"
+        | "tradfi_block_weekend_entries" => {
             parse_bool_strict(clean_key, clean_val)?;
         }
         "hip3_tradfi_dex_name" => {
@@ -1380,7 +1403,68 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
             parse_f64_bounded(clean_key, clean_val, 0.0, 10_000_000_000.0)?;
         }
         "tradfi_min_open_interest_usdc" => {
-            parse_f64_bounded(clean_key, clean_val, 1_000.0, 100_000_000.0)?;
+            parse_f64_bounded(clean_key, clean_val, 0.0, 1_000_000_000.0)?;
+        }
+        "tradfi_stop_atr_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 0.5, 6.0)?;
+        }
+        "tradfi_stop_default_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.003, 0.15)?;
+        }
+        "tradfi_max_stop_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.25)?;
+        }
+        "tradfi_min_stop_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0005, 0.05)?;
+        }
+        "tradfi_tp_atr_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 1.0, 15.0)?;
+        }
+        "tradfi_tp_default_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.005, 0.30)?;
+        }
+        "tradfi_max_tp_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.40)?;
+        }
+        "tradfi_breakeven_trigger_r" => {
+            parse_f64_bounded(clean_key, clean_val, 0.25, 1.50)?;
+        }
+        "tradfi_stagnation_time_stop_hours" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 168.0)?;
+        }
+        "tradfi_stop_out_cooldown_sec" => {
+            parse_i64_bounded(clean_key, clean_val, 0, 86_400)?;
+        }
+        "tradfi_signal_exit_confirm_bars" => {
+            parse_i64_bounded(clean_key, clean_val, 1, 5)?;
+        }
+        "tradfi_signal_mode" => {
+            if !matches!(
+                clean_val.to_ascii_lowercase().as_str(),
+                "pullback_carry" | "trend_carry" | "reversion_carry"
+            ) {
+                return Err(AegisError::Validation(format!(
+                    "Invalid tradfi_signal_mode '{clean_val}': expected pullback_carry, trend_carry, or reversion_carry"
+                )));
+            }
+        }
+        "tradfi_entry_min_composite" | "tradfi_hold_min_composite" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.95)?;
+        }
+        "tradfi_shock_veto_atr" => {
+            parse_f64_bounded(clean_key, clean_val, 0.5, 10.0)?;
+        }
+        "tradfi_sizing_vol_floor" => {
+            parse_f64_bounded(clean_key, clean_val, 0.02, 1.00)?;
+        }
+        "tradfi_max_single_weight" => {
+            parse_f64_bounded(clean_key, clean_val, 0.01, 0.50)?;
+        }
+        "tradfi_min_edge_to_cost_mult" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 20.0)?;
+        }
+        "tradfi_sleeve_max_drawdown_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.50)?;
         }
         "s1_momentum_horizon_mode" => {
             if !matches!(
@@ -2081,7 +2165,7 @@ mod tests {
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
         // Tier-1 & R14-H1 updated seed defaults
-        assert_eq!(find("platform_version"), Some("3.0.0"));
+        assert_eq!(find("platform_version"), Some("3.1.0"));
         assert_eq!(find("risk_capital_cap_usdc"), Some("1000.0"));
         assert_eq!(find("risk_capital_cap_updated_at_ms"), Some("0"));
         assert_eq!(find("max_single_asset_weight"), Some("0.15"));
@@ -2903,7 +2987,7 @@ mod tests {
         let cfg = ConfigMap::from_defaults();
         assert_eq!(cfg.risk_tier(), RiskTier::Standard);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "3.0.0");
+        assert_eq!(cfg.get_str("platform_version", ""), "3.1.0");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
     }
 
@@ -3377,7 +3461,7 @@ mod tests {
 
     #[test]
     fn test_strategy_profiles_parse_overrides_and_validate() {
-        assert_eq!(PLATFORM_VERSION, "3.0.0");
+        assert_eq!(PLATFORM_VERSION, "3.1.0");
 
         let profiles = [
             StrategyProfile::V2Legacy,
@@ -3514,10 +3598,11 @@ mod tests {
         let mut xyz_cfg = ConfigMap::from_defaults();
         StrategyProfile::V3MedS1WithXyz.apply_to(&mut xyz_cfg);
         assert!(xyz_cfg.get_bool("enable_hip3_xyz_tradfi", false));
-        assert!((xyz_cfg.get_f64("s5_tradfi_budget", 0.0) - 0.20).abs() < 1e-9);
-        assert_eq!(xyz_cfg.get_usize("tradfi_max_positions", 0), 4);
-        assert_eq!(xyz_cfg.get_usize("max_open_positions", 0), 10);
-        assert!((xyz_cfg.get_f64("max_single_asset_weight", 0.0) - 0.15).abs() < 1e-9);
+        assert!((xyz_cfg.get_f64("s1_carry_mom_budget", 0.0) - 0.88).abs() < 1e-9);
+        assert!((xyz_cfg.get_f64("s5_tradfi_budget", 0.0) - 0.12).abs() < 1e-9);
+        assert_eq!(xyz_cfg.get_usize("tradfi_max_positions", 0), 3);
+        assert_eq!(xyz_cfg.get_usize("max_open_positions", 0), 6);
+        assert!((xyz_cfg.get_f64("max_single_asset_weight", 0.0) - 0.18).abs() < 1e-9);
         assert_eq!(xyz_cfg.get_str("s1_momentum_horizon_mode", ""), "medium");
         assert!((xyz_cfg.get_f64("corr_cluster_max_corr_threshold", 0.0) - 0.75).abs() < 1e-9);
         assert!(!xyz_cfg.get_bool("enable_dynamic_sleeve_allocation", true));
@@ -3537,7 +3622,21 @@ mod tests {
         assert_eq!(cfg.get_usize("tradfi_max_positions", 0), 4);
         assert!((cfg.get_f64("tradfi_min_raw_atr_bps", -1.0) - 12.0).abs() < 1e-9);
         assert!((cfg.get_f64("tradfi_min_day_volume_usdc", -1.0) - 500_000.0).abs() < 1e-6);
-        assert!((cfg.get_f64("tradfi_min_open_interest_usdc", -1.0) - 100_000.0).abs() < 1e-6);
+        assert!((cfg.get_f64("tradfi_min_open_interest_usdc", -1.0) - 15_000_000.0).abs() < 1e-6);
+        assert_eq!(cfg.get_str("tradfi_signal_mode", ""), "trend_carry");
+        assert!((cfg.get_f64("tradfi_stop_atr_mult", -1.0) - 5.0).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_stop_default_pct", -1.0) - 0.080).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_max_stop_pct", -1.0) - 0.0).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_min_stop_pct", -1.0) - 0.0025).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_tp_atr_mult", -1.0) - 12.0).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_tp_default_pct", -1.0) - 0.250).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_max_tp_pct", -1.0) - 0.0).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_breakeven_trigger_r", -1.0) - 1.50).abs() < 1e-9);
+        assert!((cfg.get_f64("tradfi_stagnation_time_stop_hours", -1.0) - 0.0).abs() < 1e-9);
+        assert_eq!(cfg.get_i64("tradfi_stop_out_cooldown_sec", -1), 14_400);
+        assert!(!cfg.get_bool("tradfi_early_loser_invalidation_enabled", true));
+        assert_eq!(cfg.get_i64("tradfi_signal_exit_confirm_bars", 0), 2);
+        assert!((cfg.get_f64("tradfi_sleeve_max_drawdown_pct", -1.0) - 0.05).abs() < 1e-9);
 
         // paper_market_data_source
         for valid in ["offline", "testnet", "mainnet", "MAINNET", " Testnet "] {
@@ -3580,10 +3679,52 @@ mod tests {
             ),
             (
                 "tradfi_min_open_interest_usdc",
-                "1000.0",
-                "100000000.0",
-                "999.9",
-                "100000000.1",
+                "0.0",
+                "1000000000.0",
+                "-0.1",
+                "1000000000.1",
+            ),
+            ("tradfi_stop_atr_mult", "0.5", "6.0", "0.49", "6.01"),
+            (
+                "tradfi_stop_default_pct",
+                "0.003",
+                "0.15",
+                "0.0029",
+                "0.151",
+            ),
+            ("tradfi_max_stop_pct", "0.0", "0.25", "-0.01", "0.251"),
+            ("tradfi_min_stop_pct", "0.0005", "0.05", "0.0004", "0.051"),
+            ("tradfi_tp_atr_mult", "1.0", "15.0", "0.99", "15.01"),
+            ("tradfi_tp_default_pct", "0.005", "0.30", "0.0049", "0.301"),
+            ("tradfi_max_tp_pct", "0.0", "0.40", "-0.01", "0.401"),
+            ("tradfi_breakeven_trigger_r", "0.25", "1.50", "0.24", "1.51"),
+            (
+                "tradfi_stagnation_time_stop_hours",
+                "0.0",
+                "168.0",
+                "-0.1",
+                "168.1",
+            ),
+            ("tradfi_stop_out_cooldown_sec", "0", "86400", "-1", "86401"),
+            ("tradfi_signal_exit_confirm_bars", "1", "5", "0", "6"),
+            ("tradfi_entry_min_composite", "0.0", "0.95", "-0.01", "0.96"),
+            ("tradfi_hold_min_composite", "0.0", "0.95", "-0.01", "0.96"),
+            ("tradfi_shock_veto_atr", "0.5", "10.0", "0.49", "10.01"),
+            ("tradfi_sizing_vol_floor", "0.02", "1.00", "0.019", "1.01"),
+            ("tradfi_max_single_weight", "0.01", "0.50", "0.009", "0.51"),
+            (
+                "tradfi_min_edge_to_cost_mult",
+                "0.0",
+                "20.0",
+                "-0.1",
+                "20.1",
+            ),
+            (
+                "tradfi_sleeve_max_drawdown_pct",
+                "0.0",
+                "0.50",
+                "-0.01",
+                "0.51",
             ),
         ] {
             assert!(
@@ -3602,6 +3743,27 @@ mod tests {
                 validate_core_config_key_value(k, err_hi).is_err(),
                 "{k}={err_hi} should fail"
             );
+        }
+
+        // tradfi_early_loser_invalidation_enabled, tradfi_block_weekend_entries, tradfi_signal_mode
+        for k in [
+            "tradfi_early_loser_invalidation_enabled",
+            "tradfi_block_weekend_entries",
+        ] {
+            assert!(validate_core_config_key_value(k, "true").is_ok());
+            assert!(validate_core_config_key_value(k, "false").is_ok());
+            assert!(validate_core_config_key_value(k, "1").is_err());
+        }
+        for valid in [
+            "pullback_carry",
+            "trend_carry",
+            "reversion_carry",
+            "TREND_CARRY",
+        ] {
+            assert!(validate_core_config_key_value("tradfi_signal_mode", valid).is_ok());
+        }
+        for invalid in ["", "momentum", "mean_reversion"] {
+            assert!(validate_core_config_key_value("tradfi_signal_mode", invalid).is_err());
         }
     }
 }

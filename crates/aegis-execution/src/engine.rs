@@ -36,22 +36,22 @@ use aegis_alerts::{
     CutoverReconcileAlert, PositionClosedAlert,
 };
 use aegis_core::{
-    compute_atr, extract_hl_oid, normalize_hyperliquid_symbol, now_ms, parse_hl_f64, round_dp,
-    timeframe_to_ms, AegisError, ConfigMap, ExchangeAsset, ExecutionMode, HeldAssetView, OhlcvBar,
-    OrderSide, OrderedAssetView, PortfolioSnapshot, PositionRecord, PositionStatus, Result,
-    TradingRunMode,
+    compute_atr, extract_hl_oid, is_hip3_tradfi_coin, normalize_hyperliquid_symbol, now_ms,
+    parse_hl_f64, round_dp, timeframe_to_ms, AegisError, ClosedPositionView, ConfigMap,
+    ExchangeAsset, ExecutionMode, HeldAssetView, OhlcvBar, OrderSide, OrderedAssetView,
+    PortfolioSnapshot, PositionRecord, PositionStatus, Result, TradingRunMode,
 };
 use aegis_db::{DatabaseManager, SignalUpsertInput, SnapshotInsertInput, WorkingOrderInput};
 use aegis_risk::{
-    compute_covariance_matrix_30d, evaluate_graduated_drawdown, extract_carry_pair_group_id,
-    DrawdownTier, RiskEngine, EXIT_REASON_CARRY_PEER_STOPPED,
+    compute_atr_from_bars_with_floor, compute_covariance_matrix_30d, evaluate_graduated_drawdown,
+    extract_carry_pair_group_id, DrawdownTier, RiskEngine, EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{
     compute_portfolio_ewma_vol, effective_early_loser_threshold, AllocatorConfig,
     HeldPositionContext, PortfolioCycleContext, SignalCycleOutput, SignalEngine,
     SleeveRollingPerformance, SleeveSignalInput, ACTION_CLOSE, ACTION_COOLDOWN_BLOCKED,
     ACTION_FLIP, ACTION_INCREASE, ACTION_OPEN_LONG, ACTION_OPEN_SHORT, ACTION_REDUCE,
-    TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR,
+    TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR, TRIGGER_TRADFI_REV_CARRY,
 };
 use parking_lot::{Mutex, ReentrantMutex};
 use serde::{Deserialize, Serialize};
@@ -142,6 +142,8 @@ pub(crate) fn atr_params_for_timeframe(
     }
 }
 
+pub(crate) const TRADFI_ATR_FLOOR_PCT: f64 = 0.0010;
+
 pub(crate) fn compute_scaled_atr_from_bars(
     bars: &[OhlcvBar],
     period: usize,
@@ -173,13 +175,75 @@ pub(crate) fn compute_scaled_atr_from_bars(
     Some((raw * mult).max(safe_ref * 0.004))
 }
 
+/// Computes wall-clock scaled ATR with either crypto's `40 bps` floor or HIP-3 TradFi's `10 bps`
+/// floor (`0.0010 / scale_mult` via [`compute_atr_from_bars_with_floor`]).
+pub(crate) fn compute_scaled_atr_from_bars_with_tradfi(
+    bars: &[OhlcvBar],
+    period: usize,
+    scale_mult: f64,
+    ref_px: f64,
+    default_stop_pct: f64,
+    is_tradfi: bool,
+) -> Option<f64> {
+    if !is_tradfi {
+        return compute_scaled_atr_from_bars(bars, period, scale_mult, ref_px, default_stop_pct);
+    }
+    if bars.len() < 2 {
+        return None;
+    }
+    let safe_ref = if ref_px.is_finite() {
+        ref_px.max(1e-8)
+    } else {
+        1.0
+    };
+    let mult = if scale_mult.is_finite() && scale_mult > 0.0 {
+        scale_mult
+    } else {
+        1.0
+    };
+    let scaled_default_pct = if default_stop_pct.is_finite() {
+        default_stop_pct / mult
+    } else {
+        0.020 / mult
+    };
+    let raw = compute_atr_from_bars_with_floor(
+        bars,
+        period,
+        safe_ref,
+        scaled_default_pct,
+        TRADFI_ATR_FLOOR_PCT / mult,
+    );
+    Some((raw * mult).max(safe_ref * TRADFI_ATR_FLOOR_PCT))
+}
+
 /// Computes signal-matched ATR purely from local DB bars (strictly safe inside `acquire_execution_lock()`).
+#[allow(dead_code)]
 pub(crate) fn resolve_signal_matched_atr_from_db(
     db: &DatabaseManager,
     asset_id: i64,
     cfg: &ConfigMap,
     ref_px: f64,
     default_stop_pct: f64,
+) -> Option<f64> {
+    resolve_signal_matched_atr_from_db_with_tradfi(
+        db,
+        asset_id,
+        cfg,
+        ref_px,
+        default_stop_pct,
+        false,
+    )
+}
+
+/// TradFi-aware variant of [`resolve_signal_matched_atr_from_db`]: applies the `10 bps` TradFi ATR
+/// floor when `is_tradfi` is `true` while preserving crypto's `40 bps` floor when `false`.
+pub(crate) fn resolve_signal_matched_atr_from_db_with_tradfi(
+    db: &DatabaseManager,
+    asset_id: i64,
+    cfg: &ConfigMap,
+    ref_px: f64,
+    default_stop_pct: f64,
+    is_tradfi: bool,
 ) -> Option<f64> {
     let signal_tf = cfg.get_str("signal_timeframe", "4h");
     let wall_clock_norm = cfg.get_bool("wall_clock_normalize_indicators", true);
@@ -188,7 +252,14 @@ pub(crate) fn resolve_signal_matched_atr_from_db(
     let bars = db
         .get_ohlcv_bars(asset_id, &atr_tf, query_limit)
         .unwrap_or_default();
-    compute_scaled_atr_from_bars(&bars, period, scale_mult, ref_px, default_stop_pct)
+    compute_scaled_atr_from_bars_with_tradfi(
+        &bars,
+        period,
+        scale_mult,
+        ref_px,
+        default_stop_pct,
+        is_tradfi,
+    )
 }
 
 /// Computes signal-matched ATR strictly unlocked, fetching/synthesizing bars when `< 16` local bars exist.
@@ -200,6 +271,31 @@ pub(crate) fn resolve_signal_matched_atr_unlocked(
     cfg: &ConfigMap,
     ref_px: f64,
     default_stop_pct: f64,
+) -> Option<f64> {
+    let is_tradfi = asset_opt.is_some_and(|a| is_hip3_tradfi_coin(&a.coin));
+    resolve_signal_matched_atr_unlocked_with_tradfi(
+        db,
+        http,
+        asset_opt,
+        asset_id,
+        cfg,
+        ref_px,
+        default_stop_pct,
+        is_tradfi,
+    )
+}
+
+/// TradFi-aware variant of [`resolve_signal_matched_atr_unlocked`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_signal_matched_atr_unlocked_with_tradfi(
+    db: &DatabaseManager,
+    http: &HyperliquidHttpClient,
+    asset_opt: Option<&ExchangeAsset>,
+    asset_id: i64,
+    cfg: &ConfigMap,
+    ref_px: f64,
+    default_stop_pct: f64,
+    is_tradfi: bool,
 ) -> Option<f64> {
     let signal_tf = cfg.get_str("signal_timeframe", "4h");
     let wall_clock_norm = cfg.get_bool("wall_clock_normalize_indicators", true);
@@ -247,7 +343,14 @@ pub(crate) fn resolve_signal_matched_atr_unlocked(
             }
         }
     }
-    compute_scaled_atr_from_bars(&bars, period, scale_mult, ref_px, default_stop_pct)
+    compute_scaled_atr_from_bars_with_tradfi(
+        &bars,
+        period,
+        scale_mult,
+        ref_px,
+        default_stop_pct,
+        is_tradfi,
+    )
 }
 
 pub(crate) fn resolve_effective_base_equity_usdc_for_db(
@@ -517,6 +620,92 @@ pub fn passes_entry_l2_liquidity_gate(
 }
 
 /// Returns whether a held position is eligible for automated cap-epoch deleveraging (`R14-H1`).
+/// Partitioned active asset counts separating native crypto slots from HIP-3 TradFi slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PartitionedSlotCounts {
+    pub crypto: usize,
+    pub tradfi: usize,
+}
+
+/// Counts distinct active `asset_id`s across `OPEN` holdings and non-cancelled `WORKING` orders,
+/// partitioned into native crypto vs HIP-3 TradFi pools via [`is_hip3_tradfi_coin`].
+pub(crate) fn count_partitioned_active_assets(
+    held_slice: &[HeldAssetView],
+    ord_slice: &[OrderedAssetView],
+    cancelled: &HashSet<i64>,
+) -> PartitionedSlotCounts {
+    let mut crypto_ids: HashSet<i64> = HashSet::new();
+    let mut tradfi_ids: HashSet<i64> = HashSet::new();
+    for h in held_slice {
+        if is_hip3_tradfi_coin(&h.symbol) {
+            tradfi_ids.insert(h.asset_id);
+        } else {
+            crypto_ids.insert(h.asset_id);
+        }
+    }
+    for o in ord_slice {
+        if !cancelled.contains(&o.position_id) {
+            if is_hip3_tradfi_coin(&o.symbol) {
+                tradfi_ids.insert(o.asset_id);
+            } else {
+                crypto_ids.insert(o.asset_id);
+            }
+        }
+    }
+    PartitionedSlotCounts {
+        crypto: crypto_ids.len(),
+        tradfi: tradfi_ids.len(),
+    }
+}
+
+/// Counts `OPEN` holdings partitioned into native crypto vs HIP-3 TradFi pools.
+pub(crate) fn count_partitioned_open_positions(
+    held_slice: &[HeldAssetView],
+) -> PartitionedSlotCounts {
+    let mut crypto = 0usize;
+    let mut tradfi = 0usize;
+    for h in held_slice {
+        if is_hip3_tradfi_coin(&h.symbol) {
+            tradfi += 1;
+        } else {
+            crypto += 1;
+        }
+    }
+    PartitionedSlotCounts { crypto, tradfi }
+}
+
+/// Returns whether a candidate order/holding should be cancelled/closed during cap enforcement.
+#[inline]
+pub(crate) fn is_pool_deleverage_target(
+    is_tradfi: bool,
+    counts: PartitionedSlotCounts,
+    max_crypto: usize,
+    max_tradfi: usize,
+    over_gross: bool,
+) -> bool {
+    over_gross
+        || if is_tradfi {
+            counts.tradfi > max_tradfi
+        } else {
+            counts.crypto > max_crypto
+        }
+}
+
+/// Returns `true` when the target pool (`crypto` vs `tradfi`) has an open entry slot.
+#[inline]
+pub(crate) fn has_partitioned_entry_slot(
+    is_tradfi: bool,
+    counts: PartitionedSlotCounts,
+    max_crypto: usize,
+    max_tradfi: usize,
+) -> bool {
+    if is_tradfi {
+        counts.tradfi < max_tradfi
+    } else {
+        counts.crypto < max_crypto
+    }
+}
+
 /// Legacy pre-cap positions remain excluded ONLY from `AUTO_DELEVERAGE_RISK_CAP` liquidation;
 /// they ALWAYS remain counted in total exposure, `max_open_positions`, sizing, and 24h drawdown.
 pub(crate) fn is_deleverage_eligible_holding(h: &HeldAssetView, cap_epoch_ms: i64) -> bool {
@@ -590,6 +779,126 @@ pub(crate) fn validate_cap_epoch_with_db(
         );
     }
     Ok(warnings)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn evaluate_signal_exit_early_loser_bypass(
+    h: &HeldAssetView,
+    rebalance_now: i64,
+    is_chop_pos: bool,
+    is_carry_pos: bool,
+    early_loser_enabled: bool,
+    tradfi_early_loser_enabled: bool,
+    early_loser_r0_mult: f64,
+    early_loser_max_loss_pct: f64,
+    early_loser_min_hold_ms: i64,
+) -> (i64, i64, bool) {
+    let epoch_ms = h.opened_at_ms.unwrap_or(h.created_at_ms);
+    let held_ms = rebalance_now.saturating_sub(epoch_ms);
+    let frac_upnl = held_position_fractional_pnl(h);
+    let entry_r0_pct = if h.entry_r0.is_finite()
+        && h.entry_r0 > 0.0
+        && h.entry_price.is_finite()
+        && h.entry_price > 0.0
+    {
+        h.entry_r0 / h.entry_price
+    } else {
+        0.0
+    };
+    let loser_thresh = effective_early_loser_threshold(
+        entry_r0_pct,
+        early_loser_r0_mult,
+        early_loser_max_loss_pct,
+    );
+    let is_tradfi_pos = !is_chop_pos && !is_carry_pos && is_hip3_tradfi_coin(&h.symbol);
+    let eff_early_loser = if is_tradfi_pos {
+        tradfi_early_loser_enabled
+    } else {
+        early_loser_enabled
+    };
+    let bypass_for_loser = !is_chop_pos
+        && !is_carry_pos
+        && eff_early_loser
+        && frac_upnl <= loser_thresh
+        && held_ms >= early_loser_min_hold_ms;
+    (epoch_ms, held_ms, bypass_for_loser)
+}
+
+const S5_DD_COOLDOWN_MS: i64 = 7 * 86_400_000;
+
+/// Computes cumulative Sleeve 5 (HIP-3 TradFi) PnL in USDC across held TradFi positions
+/// (`unrealized + funding + partial realized - fees`) and recent closed TradFi rows
+/// (`realized_pnl_usdc`, which already nets close-time fees and accrued funding).
+pub(crate) fn compute_s5_sleeve_total_pnl(
+    held: &[HeldAssetView],
+    closed: &[ClosedPositionView],
+    chop_pids: &HashSet<i64>,
+    carry_pids: &HashSet<i64>,
+) -> f64 {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let open_pnl: f64 = held
+        .iter()
+        .filter(|h| {
+            !chop_pids.contains(&h.position_id)
+                && !carry_pids.contains(&h.position_id)
+                && is_hip3_tradfi_coin(&h.symbol)
+        })
+        .map(|h| {
+            finite(h.unrealized_pnl_usdc)
+                + finite(h.funding_accrued_usdc)
+                + finite(h.realized_pnl_usdc)
+                - finite(h.fees_paid_usdc)
+        })
+        .sum();
+    let closed_pnl: f64 = closed
+        .iter()
+        .filter(|c| is_hip3_tradfi_coin(&c.symbol))
+        .map(|c| finite(c.realized_pnl_usdc))
+        .sum();
+    open_pnl + closed_pnl
+}
+
+/// Evaluates Sleeve 5 (HIP-3 TradFi) drawdown brake matching `settlement.rs` 1:1.
+/// Clears cooldown and resets `high_watermark` to `s5_total_pnl` once 7 days (`604_800_000 ms`)
+/// elapse; halts new TradFi entries for 7 days when drawdown reaches `eff_equity * max_dd_pct`.
+pub(crate) fn evaluate_s5_sleeve_dd_brake(
+    s5_total_pnl: f64,
+    eff_equity: f64,
+    max_dd_pct: f64,
+    now_ms: i64,
+    state: &mut (f64, Option<i64>),
+) -> bool {
+    let finite_pnl = if s5_total_pnl.is_finite() {
+        Some(s5_total_pnl)
+    } else {
+        None
+    };
+    if let Some(until) = state.1 {
+        if now_ms >= until {
+            state.1 = None;
+            state.0 = finite_pnl.unwrap_or(0.0);
+        } else {
+            return true;
+        }
+    }
+    let Some(pnl) = finite_pnl else {
+        return false;
+    };
+    if !state.0.is_finite() {
+        state.0 = 0.0;
+    }
+    state.0 = state.0.max(pnl);
+    if max_dd_pct.is_finite()
+        && max_dd_pct > 0.0
+        && eff_equity.is_finite()
+        && eff_equity > 0.0
+        && (state.0 - pnl) >= (eff_equity * max_dd_pct)
+    {
+        state.1 = Some(now_ms.saturating_add(S5_DD_COOLDOWN_MS));
+        return true;
+    }
+    false
 }
 
 fn held_position_fractional_pnl(h: &HeldAssetView) -> f64 {
@@ -733,6 +1042,32 @@ pub struct ActiveExposureAndHeat {
     pub gross_by_asset_usdc: HashMap<i64, f64>,
     pub signed_notional_by_asset_usdc: HashMap<i64, f64>,
     pub stop_risk_by_asset: HashMap<i64, f64>,
+    pub tradfi_asset_ids: HashSet<i64>,
+}
+
+impl ActiveExposureAndHeat {
+    /// Collects stop risks restricted to the candidate's sleeve class (`TradFi` vs `crypto`) plus
+    /// `prosp_stop_risk`, preventing S5 TradFi entries from colliding with crypto stop-risk heat.
+    pub fn partitioned_heat_risks(&self, is_tradfi: bool, prosp_stop_risk: f64) -> Vec<f64> {
+        let mut heat_risks: Vec<f64> = self
+            .stop_risk_by_asset
+            .iter()
+            .filter(|(aid, _)| self.tradfi_asset_ids.contains(aid) == is_tradfi)
+            .map(|(_, &risk_usdc)| risk_usdc)
+            .collect();
+        heat_risks.push(prosp_stop_risk);
+        heat_risks
+    }
+
+    /// Returns signed active exposure only for non-TradFi (crypto) assets so HIP-3 TradFi
+    /// positions remain isolated from crypto's empirical 30d covariance sigma gate.
+    pub fn crypto_signed_exposures(&self) -> HashMap<i64, f64> {
+        self.signed_notional_by_asset_usdc
+            .iter()
+            .filter(|(aid, _)| !self.tradfi_asset_ids.contains(aid))
+            .map(|(&aid, &notional)| (aid, notional))
+            .collect()
+    }
 }
 
 /// Computes active gross exposure, per-asset exposure, and portfolio stop-risk heat counting both
@@ -773,6 +1108,9 @@ pub fn compute_active_exposure_and_heat_with_db(
     let mut open_stop_pct_by_asset: HashMap<i64, f64> = HashMap::new();
 
     for h in held {
+        if is_hip3_tradfi_coin(&h.symbol) || is_hip3_tradfi_coin(&h.coin) {
+            out.tradfi_asset_ids.insert(h.asset_id);
+        }
         let notional = if h.committed_notional_usdc.is_finite() && h.committed_notional_usdc > 0.0 {
             h.committed_notional_usdc
         } else if h.entry_price.is_finite()
@@ -810,6 +1148,9 @@ pub fn compute_active_exposure_and_heat_with_db(
     for o in ordered {
         if exclude_working_position_id == Some(o.position_id) {
             continue;
+        }
+        if is_hip3_tradfi_coin(&o.symbol) || is_hip3_tradfi_coin(&o.coin) {
+            out.tradfi_asset_ids.insert(o.asset_id);
         }
         let notional = working_order_notional_usdc(o, target_leverage_mult);
         out.working_notional_usdc += notional;
@@ -1468,8 +1809,25 @@ pub fn apply_graduated_drawdown_to_allocator_config(
 ) {
     let mult = tier.gross_multiplier();
     if mult < 1.0 {
-        alloc_cfg.max_gross_leverage_x = (alloc_cfg.max_gross_leverage_x * mult).max(0.0);
-        alloc_cfg.max_single_asset_weight = (alloc_cfg.max_single_asset_weight * mult).max(0.0);
+        let orig_max_gross = alloc_cfg.max_gross_leverage_x;
+        let orig_max_single = alloc_cfg.max_single_asset_weight;
+        if alloc_cfg.tradfi_sleeve.enabled && !tier.halts_new_entries() {
+            alloc_cfg.max_gross_leverage_x = ((orig_max_gross * mult)
+                + alloc_cfg.tradfi_sleeve.budget)
+                .min(orig_max_gross)
+                .max(0.0);
+            alloc_cfg.max_single_asset_weight = (orig_max_single * mult)
+                .max(
+                    alloc_cfg
+                        .tradfi_sleeve
+                        .max_single_weight
+                        .min(orig_max_single),
+                )
+                .max(0.0);
+        } else {
+            alloc_cfg.max_gross_leverage_x = (orig_max_gross * mult).max(0.0);
+            alloc_cfg.max_single_asset_weight = (orig_max_single * mult).max(0.0);
+        }
     }
     if tier.halts_new_entries() {
         alloc_cfg.enable_dynamic_sleeve_allocation = false;
@@ -1478,6 +1836,8 @@ pub fn apply_graduated_drawdown_to_allocator_config(
         alloc_cfg.s3_event_reversion_budget = 0.0;
         alloc_cfg.carry_sleeve.budget = 0.0;
         alloc_cfg.carry_sleeve.enabled = false;
+        alloc_cfg.tradfi_sleeve.budget = 0.0;
+        alloc_cfg.tradfi_sleeve.enabled = false;
     } else if tier.freeze_weakest_sleeve() {
         if let Some(idx) = weakest_sleeve {
             alloc_cfg.enable_dynamic_sleeve_allocation = false;
@@ -1890,6 +2250,7 @@ pub struct ExecutionEngine {
     deleverage_confirm_state: Arc<Mutex<DeleverageConfirmState>>,
     signal_engine: Arc<Mutex<SignalEngine>>,
     drawdown_tier: Arc<Mutex<DrawdownTier>>,
+    s5_dd_state: Arc<Mutex<(f64, Option<i64>)>>,
     weakest_sleeve_idx: Arc<Mutex<Option<usize>>>,
     alert_wakeup_tx: Option<SyncSender<usize>>,
     ws_sub_tx: Arc<tokio::sync::watch::Sender<WsSubscriptionSet>>,
@@ -1954,6 +2315,7 @@ impl ExecutionEngine {
             deleverage_confirm_state: Arc::new(Mutex::new(DeleverageConfirmState::default())),
             signal_engine: Arc::new(Mutex::new(SignalEngine::default())),
             drawdown_tier: Arc::new(Mutex::new(DrawdownTier::Normal)),
+            s5_dd_state: Arc::new(Mutex::new((0.0, None))),
             weakest_sleeve_idx: Arc::new(Mutex::new(None)),
             alert_wakeup_tx,
             ws_sub_tx,
@@ -2604,6 +2966,7 @@ impl ExecutionEngine {
         }
 
         let max_open_positions = cfg.get_usize("max_open_positions", 6).max(1);
+        let tradfi_max_positions = cfg.get_usize("tradfi_max_positions", 3).max(1);
         let base_equity_usdc = self.resolve_effective_base_equity_usdc(&cfg);
         let max_gross_lev = cfg.get_f64("max_gross_leverage_x", 2.50).clamp(0.20, 5.00);
         let eff_lev_cap = cfg.target_leverage_multiplier().min(max_gross_lev);
@@ -2621,31 +2984,33 @@ impl ExecutionEngine {
             .map(|o| working_order_notional_usdc(o, target_lev_mult))
             .sum();
         let mut cancelled_order_ids: HashSet<i64> = HashSet::new();
-        let count_active_assets = |held_slice: &[HeldAssetView],
-                                   ord_slice: &[OrderedAssetView],
-                                   cancelled: &HashSet<i64>| {
-            let mut ids: HashSet<i64> = held_slice.iter().map(|h| h.asset_id).collect();
-            for o in ord_slice {
-                if !cancelled.contains(&o.position_id) {
-                    ids.insert(o.asset_id);
-                }
-            }
-            ids.len()
-        };
-        let mut total_active = count_active_assets(&all_held, &all_ordered, &cancelled_order_ids);
+        let mut active_counts =
+            count_partitioned_active_assets(&all_held, &all_ordered, &cancelled_order_ids);
 
-        // 1. Cancel eligible WORKING orders immediately when total portfolio count or gross exposure exceeds cap
-        if total_active > max_open_positions
+        // 1. Cancel eligible WORKING orders immediately when partitioned slot cap or gross exposure exceeds cap
+        if active_counts.crypto > max_open_positions
+            || active_counts.tradfi > tradfi_max_positions
             || (current_committed + current_reserved) > max_gross_with_tol
         {
             for o in all_ordered
                 .iter()
                 .filter(|o| is_deleverage_eligible_order(o, cap_epoch_ms))
             {
-                if total_active <= max_open_positions
-                    && (current_committed + current_reserved) <= max_gross_with_tol
+                let over_gross = (current_committed + current_reserved) > max_gross_with_tol;
+                if active_counts.crypto <= max_open_positions
+                    && active_counts.tradfi <= tradfi_max_positions
+                    && !over_gross
                 {
                     break;
+                }
+                if !is_pool_deleverage_target(
+                    is_hip3_tradfi_coin(&o.symbol),
+                    active_counts,
+                    max_open_positions,
+                    tradfi_max_positions,
+                    over_gross,
+                ) {
+                    continue;
                 }
                 if self.in_flight_position_ops.lock().contains(&o.position_id) {
                     continue;
@@ -2660,8 +3025,11 @@ impl ExecutionEngine {
                             - working_order_notional_usdc(o, target_lev_mult))
                         .max(0.0);
                         cancelled_order_ids.insert(o.position_id);
-                        total_active =
-                            count_active_assets(&all_held, &all_ordered, &cancelled_order_ids);
+                        active_counts = count_partitioned_active_assets(
+                            &all_held,
+                            &all_ordered,
+                            &cancelled_order_ids,
+                        );
                         closed_reports.push(rep);
                     }
                 }
@@ -2675,19 +3043,22 @@ impl ExecutionEngine {
             (cfg, all_ordered, all_held)
         };
         all_held = held_after;
+        let max_open_positions = cfg.get_usize("max_open_positions", 6).max(1);
+        let tradfi_max_positions = cfg.get_usize("tradfi_max_positions", 3).max(1);
         let post_lev_mult = cfg.target_leverage_multiplier();
         current_committed = all_held.iter().map(|h| h.committed_notional_usdc).sum();
         current_reserved = all_ordered_after
             .iter()
             .map(|o| working_order_notional_usdc(o, post_lev_mult))
             .sum();
-        let mut open_count = all_held.len();
+        let mut open_counts = count_partitioned_open_positions(&all_held);
         let live_active = is_live_exchange_active(&self.db, &cfg);
         let mut max_gross_notional = self.resolve_effective_base_equity_usdc(&cfg)
             * cfg.target_leverage_multiplier().min(max_gross_lev);
         let mut max_gross_with_tol = max_gross_notional * CAP_ENFORCEMENT_TOLERANCE_MULT;
 
-        let over_open_cap = open_count > max_open_positions
+        let over_open_cap = open_counts.crypto > max_open_positions
+            || open_counts.tradfi > tradfi_max_positions
             || (current_committed + current_reserved) > max_gross_with_tol;
 
         if !over_open_cap {
@@ -2742,14 +3113,15 @@ impl ExecutionEngine {
                     .iter()
                     .map(|o| working_order_notional_usdc(o, fresh_lev_mult))
                     .sum();
-                open_count = all_held.len();
+                open_counts = count_partitioned_open_positions(&all_held);
                 max_gross_notional = self.resolve_effective_base_equity_usdc(&cfg)
                     * cfg.target_leverage_multiplier().min(max_gross_lev);
                 max_gross_with_tol = max_gross_notional * CAP_ENFORCEMENT_TOLERANCE_MULT;
             }
         }
 
-        if open_count <= max_open_positions
+        if open_counts.crypto <= max_open_positions
+            && open_counts.tradfi <= tradfi_max_positions
             && (current_committed + current_reserved) <= max_gross_with_tol
         {
             self.deleverage_confirm_state.lock().reset();
@@ -2770,7 +3142,13 @@ impl ExecutionEngine {
             min_hold_ms > 0
                 && check_ts.saturating_sub(h.opened_at_ms.unwrap_or(h.created_at_ms)) < min_hold_ms
         };
-        let has_older_candidate = eligible_held.iter().any(|h| !is_young(h));
+        let has_older_crypto = eligible_held
+            .iter()
+            .any(|h| !is_hip3_tradfi_coin(&h.symbol) && !is_young(h));
+        let has_older_tradfi = eligible_held
+            .iter()
+            .any(|h| is_hip3_tradfi_coin(&h.symbol) && !is_young(h));
+        let has_older_any = has_older_crypto || has_older_tradfi;
 
         eligible_held.sort_by(|a, b| {
             let a_young = is_young(a);
@@ -2788,11 +3166,30 @@ impl ExecutionEngine {
         });
 
         for h in &eligible_held {
-            if open_count <= max_open_positions
-                && (current_committed + current_reserved) <= max_gross_with_tol
+            let over_gross = (current_committed + current_reserved) > max_gross_with_tol;
+            if open_counts.crypto <= max_open_positions
+                && open_counts.tradfi <= tradfi_max_positions
+                && !over_gross
             {
                 break;
             }
+            let h_is_tradfi = is_hip3_tradfi_coin(&h.symbol);
+            if !is_pool_deleverage_target(
+                h_is_tradfi,
+                open_counts,
+                max_open_positions,
+                tradfi_max_positions,
+                over_gross,
+            ) {
+                continue;
+            }
+            let has_older_candidate = if over_gross {
+                has_older_any
+            } else if h_is_tradfi {
+                has_older_tradfi
+            } else {
+                has_older_crypto
+            };
             if is_young(h) && has_older_candidate {
                 continue;
             }
@@ -2816,13 +3213,18 @@ impl ExecutionEngine {
             ) {
                 if rep.final_status == "CLOSED" {
                     current_committed = (current_committed - h.committed_notional_usdc).max(0.0);
-                    open_count = open_count.saturating_sub(1);
+                    if h_is_tradfi {
+                        open_counts.tradfi = open_counts.tradfi.saturating_sub(1);
+                    } else {
+                        open_counts.crypto = open_counts.crypto.saturating_sub(1);
+                    }
                     closed_reports.push(rep);
                 }
             }
         }
 
-        if open_count <= max_open_positions
+        if open_counts.crypto <= max_open_positions
+            && open_counts.tradfi <= tradfi_max_positions
             && (current_committed + current_reserved) <= max_gross_with_tol
         {
             self.deleverage_confirm_state.lock().reset();
@@ -3469,6 +3871,8 @@ impl ExecutionEngine {
             .clamp(60, 14_400)
             * 1000;
         let early_loser_enabled = cfg.get_bool("early_loser_invalidation_enabled", true);
+        let tradfi_early_loser_enabled =
+            cfg.get_bool("tradfi_early_loser_invalidation_enabled", true);
         let early_loser_r0_mult = cfg.get_f64("early_loser_r0_mult", 0.25).clamp(0.05, 1.0);
         let early_loser_max_loss_pct = cfg
             .get_f64("early_loser_max_loss_pct", 0.009)
@@ -3519,29 +3923,19 @@ impl ExecutionEngine {
             let Some(h) = held.iter().find(|x| x.asset_id == sig.asset_id) else {
                 continue;
             };
-            let epoch_ms = h.opened_at_ms.unwrap_or(h.created_at_ms);
-            let held_ms = rebalance_now.saturating_sub(epoch_ms);
-            let frac_upnl = held_position_fractional_pnl(h);
-            let entry_r0_pct = if h.entry_r0.is_finite()
-                && h.entry_r0 > 0.0
-                && h.entry_price.is_finite()
-                && h.entry_price > 0.0
-            {
-                h.entry_r0 / h.entry_price
-            } else {
-                0.0
-            };
-            let loser_thresh = effective_early_loser_threshold(
-                entry_r0_pct,
+            let is_chop_pos = chop_pids.contains(&h.position_id);
+            let is_carry_pos = carry_pids.contains(&h.position_id);
+            let (epoch_ms, held_ms, bypass_for_loser) = evaluate_signal_exit_early_loser_bypass(
+                h,
+                rebalance_now,
+                is_chop_pos,
+                is_carry_pos,
+                early_loser_enabled,
+                tradfi_early_loser_enabled,
                 early_loser_r0_mult,
                 early_loser_max_loss_pct,
+                early_loser_min_hold_ms,
             );
-            let is_carry_pos = carry_pids.contains(&h.position_id);
-            let bypass_for_loser = !chop_pids.contains(&h.position_id)
-                && !is_carry_pos
-                && early_loser_enabled
-                && frac_upnl <= loser_thresh
-                && held_ms >= early_loser_min_hold_ms;
             if min_hold_ms > 0 && held_ms < min_hold_ms && !bypass_for_loser && !is_carry_pos {
                 continue;
             }
@@ -4151,15 +4545,54 @@ impl ExecutionEngine {
         };
 
         let max_open_positions = cfg.get_usize("max_open_positions", 6).max(1);
+        let tradfi_max_positions = cfg.get_usize("tradfi_max_positions", 3).max(1);
+        let hip3_tradfi_enabled = cfg.get_bool("enable_hip3_xyz_tradfi", false);
+        let s5_dd_halted = if hip3_tradfi_enabled {
+            let max_s5_dd_pct = cfg
+                .get_f64("tradfi_sleeve_max_drawdown_pct", 0.05)
+                .clamp(0.0, 0.50);
+            let s5_closed = self
+                .db
+                .list_recent_closed_positions_view(5_000)
+                .unwrap_or_default();
+            let s5_total_pnl =
+                compute_s5_sleeve_total_pnl(&all_held, &s5_closed, &chop_pids, &carry_pids);
+            let halted = {
+                let mut s5_state = self.s5_dd_state.lock();
+                evaluate_s5_sleeve_dd_brake(
+                    s5_total_pnl,
+                    eff_equity,
+                    max_s5_dd_pct,
+                    rebalance_now,
+                    &mut s5_state,
+                )
+            };
+            if halted {
+                tracing::warn!(
+                    s5_total_pnl_usdc = s5_total_pnl,
+                    eff_equity_usdc = eff_equity,
+                    tradfi_sleeve_max_drawdown_pct = max_s5_dd_pct,
+                    "Sleeve 5 TradFi drawdown brake active; halting new TradFi entries (crypto S1 unaffected)"
+                );
+            }
+            halted
+        } else {
+            false
+        };
         let min_entry_interval_sec = cfg.get_i64("min_entry_interval_sec", 150).max(0);
         let enable_scale_in_out_rebalance = cfg.get_bool("enable_scale_in_out_rebalance", true);
-        let active_asset_ids: HashSet<i64> = all_held
-            .iter()
-            .map(|h| h.asset_id)
-            .chain(all_ordered.iter().map(|o| o.asset_id))
-            .collect();
-        let active_asset_count = active_asset_ids.len();
-        if active_asset_count >= max_open_positions
+        let empty_cancelled = HashSet::new();
+        let active_counts =
+            count_partitioned_active_assets(&all_held, &all_ordered, &empty_cancelled);
+        let has_tradfi_signal = hip3_tradfi_enabled
+            || signal_out
+                .signals
+                .iter()
+                .any(|s| s.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY));
+        let tradfi_has_slots =
+            has_tradfi_signal && !s5_dd_halted && active_counts.tradfi < tradfi_max_positions;
+        if active_counts.crypto >= max_open_positions
+            && !tradfi_has_slots
             && (!enable_scale_in_out_rebalance || all_held.is_empty())
         {
             return Ok(report);
@@ -4271,8 +4704,10 @@ impl ExecutionEngine {
         }
 
         let ledger = risk.evaluate_ledger_from_views(eff_equity, &all_held, &all_ordered);
-        let eff_lev_cap = target_mult.min(risk.limits.max_gross_leverage_x) * dd_gross_mult;
+        let unscaled_lev_cap = target_mult.min(risk.limits.max_gross_leverage_x);
+        let eff_lev_cap = unscaled_lev_cap * dd_gross_mult;
         let max_allowed_gross_notional = eff_equity * eff_lev_cap;
+        let unscaled_max_gross_notional = eff_equity * unscaled_lev_cap;
         let active_exp = compute_active_exposure_and_heat_with_db(
             Some(&self.db),
             &all_held,
@@ -4281,16 +4716,23 @@ impl ExecutionEngine {
             risk.limits.protective_stop_default_pct,
             None,
         );
-        if active_exp.total_gross_notional_usdc >= max_allowed_gross_notional {
+        if active_exp.total_gross_notional_usdc >= max_allowed_gross_notional
+            && (!tradfi_has_slots
+                || active_exp.total_gross_notional_usdc >= unscaled_max_gross_notional)
+        {
             return Ok(report);
         }
         let enforce_slot_spread_weight_cap = cfg.get_bool("enforce_slot_spread_weight_cap", false);
-        let max_per_pos_weight = if enforce_slot_spread_weight_cap {
-            ((eff_lev_cap / (max_open_positions as f64)) * 1.25)
-                .min(risk.limits.max_single_asset_weight * dd_gross_mult)
-        } else {
-            risk.limits.max_single_asset_weight * dd_gross_mult
+        let compute_max_per_pos_weight = |lev_cap: f64, gross_mult: f64| -> f64 {
+            let base = risk.limits.max_single_asset_weight * gross_mult;
+            if enforce_slot_spread_weight_cap {
+                ((lev_cap / (max_open_positions as f64)) * 1.25).min(base)
+            } else {
+                base
+            }
         };
+        let max_per_pos_weight = compute_max_per_pos_weight(eff_lev_cap, dd_gross_mult);
+        let unscaled_max_per_pos_weight = compute_max_per_pos_weight(unscaled_lev_cap, 1.0);
 
         let asset_map: HashMap<i64, ExchangeAsset> =
             assets.into_iter().map(|a| (a.id, a)).collect();
@@ -4370,6 +4812,9 @@ impl ExecutionEngine {
         let cov_bar_limit = if signal_tf == "1h" { 720 } else { 180 };
         let mut cov_bars_by_asset: HashMap<i64, Vec<OhlcvBar>> = HashMap::new();
         for &aid in active_exp.signed_notional_by_asset_usdc.keys() {
+            if active_exp.tradfi_asset_ids.contains(&aid) {
+                continue;
+            }
             let bars = self
                 .db
                 .get_ohlcv_bars(aid, &signal_tf, cov_bar_limit)
@@ -4401,15 +4846,27 @@ impl ExecutionEngine {
             {
                 continue;
             }
-            if !is_scale_in_action
-                && (active_asset_count + report.working_orders_placed) >= max_open_positions
-            {
-                continue;
-            }
             let is_chop_sig = is_chop_signal(sig);
             let is_chop_hedge_leg = is_chop_hedge_signal(sig);
             let is_carry_sig = is_carry_signal(sig);
             let is_carry_hedge_leg = is_carry_hedge_signal(sig);
+            let is_tradfi_sig = !is_chop_sig
+                && !is_carry_sig
+                && (sig.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY)
+                    || is_hip3_tradfi_coin(&asset.coin));
+            if is_tradfi_sig && s5_dd_halted {
+                continue;
+            }
+            if !is_scale_in_action
+                && !has_partitioned_entry_slot(
+                    is_tradfi_sig,
+                    active_counts,
+                    max_open_positions,
+                    tradfi_max_positions,
+                )
+            {
+                continue;
+            }
             let is_confirmed_flip =
                 sig.rebalance_action == ACTION_FLIP && flipped_symbols.contains(&sig.asset_id);
             if !is_scale_in_action && is_carry_sig {
@@ -4449,8 +4906,8 @@ impl ExecutionEngine {
                         }));
                     if !partner_active_opposite {
                         if !has_capacity_for_new_carry_pair(
-                            active_asset_count,
-                            report.working_orders_placed,
+                            active_counts.crypto,
+                            0,
                             max_open_positions,
                         ) {
                             continue;
@@ -4491,6 +4948,7 @@ impl ExecutionEngine {
             if let Some(weakest_idx) = frozen_weakest_sleeve {
                 if !is_carry_hedge_leg
                     && !is_chop_hedge_leg
+                    && !is_tradfi_sig
                     && !is_confirmed_flip
                     && dominant_sleeve_index(sig) == weakest_idx
                 {
@@ -4596,17 +5054,31 @@ impl ExecutionEngine {
                 continue;
             };
 
+            let scoped_risk_storage;
+            let eff_risk: &RiskEngine = if is_chop_sig {
+                scoped_risk_storage = RiskEngine::new(risk.limits.for_chop_carry_rv());
+                &scoped_risk_storage
+            } else if is_carry_sig {
+                scoped_risk_storage = RiskEngine::new(risk.limits.for_carry_pair());
+                &scoped_risk_storage
+            } else if is_tradfi_sig {
+                scoped_risk_storage = RiskEngine::new(risk.limits.for_tradfi_sleeve());
+                &scoped_risk_storage
+            } else {
+                &risk
+            };
             let atr_opt = if is_chop_sig || is_carry_sig {
                 None
             } else {
-                resolve_signal_matched_atr_unlocked(
+                resolve_signal_matched_atr_unlocked_with_tradfi(
                     &self.db,
                     &self.http,
                     Some(asset),
                     asset.id,
                     &cfg,
                     asset.mark_price,
-                    risk.limits.protective_stop_default_pct,
+                    eff_risk.limits.protective_stop_default_pct,
+                    is_tradfi_sig,
                 )
             };
 
@@ -4636,24 +5108,25 @@ impl ExecutionEngine {
                 }
             }
 
-            let capped_target_weight =
-                (sig.target_weight * dd_gross_mult).clamp(-max_per_pos_weight, max_per_pos_weight);
+            let eff_dd_mult = if is_tradfi_sig { 1.0 } else { dd_gross_mult };
+            let eff_max_per_pos_weight = if is_tradfi_sig {
+                unscaled_max_per_pos_weight
+            } else {
+                max_per_pos_weight
+            };
+            let eff_max_gross_notional = if is_tradfi_sig {
+                unscaled_max_gross_notional
+            } else {
+                max_allowed_gross_notional
+            };
+            let capped_target_weight = (sig.target_weight * eff_dd_mult)
+                .clamp(-eff_max_per_pos_weight, eff_max_per_pos_weight);
             let effective_current_weight = if is_confirmed_flip {
                 0.0
             } else if is_scale_in_action {
                 existing_open_weight_opt.unwrap_or(sig.current_weight)
             } else {
                 sig.current_weight
-            };
-            let scoped_risk_storage;
-            let eff_risk: &RiskEngine = if is_chop_sig {
-                scoped_risk_storage = RiskEngine::new(risk.limits.for_chop_carry_rv());
-                &scoped_risk_storage
-            } else if is_carry_sig {
-                scoped_risk_storage = RiskEngine::new(risk.limits.for_carry_pair());
-                &scoped_risk_storage
-            } else {
-                &risk
             };
             let mut plan = eff_risk.size_working_order_from_weights(
                 asset,
@@ -4680,13 +5153,13 @@ impl ExecutionEngine {
             };
             let sizing_equity = ledger.total_equity_usdc.max(eff_equity);
             if existing_asset_gross + plan.target_notional_usdc
-                > sizing_equity * max_per_pos_weight + 1e-2
+                > sizing_equity * eff_max_per_pos_weight + 1e-2
             {
                 continue;
             }
 
             if active_exp.total_gross_notional_usdc + plan.target_notional_usdc
-                > max_allowed_gross_notional + 1e-2
+                > eff_max_gross_notional + 1e-2
             {
                 continue;
             }
@@ -4701,9 +5174,7 @@ impl ExecutionEngine {
             } else {
                 plan.target_notional_usdc * eff_risk.limits.protective_stop_default_pct
             };
-            let mut heat_risks: Vec<f64> =
-                active_exp.stop_risk_by_asset.values().copied().collect();
-            heat_risks.push(prosp_stop_risk);
+            let heat_risks = active_exp.partitioned_heat_risks(is_tradfi_sig, prosp_stop_risk);
             if eff_risk
                 .check_portfolio_heat_and_gross_at_fill_with_risks(
                     sizing_equity,
@@ -4715,56 +5186,64 @@ impl ExecutionEngine {
                 continue;
             }
 
-            // v2.2 Empirical 30-day Covariance Portfolio Sigma Gate (scales down or blocks when breached)
-            if let std::collections::hash_map::Entry::Vacant(e) = cov_bars_by_asset.entry(asset.id)
-            {
-                let bars = self
-                    .db
-                    .get_ohlcv_bars(asset.id, &signal_tf, cov_bar_limit)
-                    .unwrap_or_default();
-                if !bars.is_empty() {
-                    e.insert(bars);
-                }
-            }
-            if !cov_bars_by_asset.is_empty() {
-                let mut cov_signed_exposures = active_exp.signed_notional_by_asset_usdc.clone();
-                if is_confirmed_flip {
-                    cov_signed_exposures.remove(&asset.id);
-                }
-                match apply_covariance_sigma_gate(
-                    eff_risk,
-                    sizing_equity,
-                    &cov_signed_exposures,
-                    asset.id,
-                    plan.side,
-                    plan.requested_quantity,
-                    plan.limit_price,
-                    asset.lot_step_size,
-                    asset.sz_decimals,
-                    &cov_bars_by_asset,
-                ) {
-                    Ok((approved_qty, approved_notional)) => {
-                        if approved_qty + 1e-12 < plan.requested_quantity
-                            && plan.requested_quantity > 1e-12
-                        {
-                            let ratio = (approved_qty / plan.requested_quantity).clamp(0.0, 1.0);
-                            plan.requested_quantity = approved_qty;
-                            plan.target_notional_usdc = approved_notional;
-                            plan.reserved_margin_usdc =
-                                round_dp(plan.reserved_margin_usdc * ratio, 4);
-                            plan.portfolio_weight = round_dp(plan.portfolio_weight * ratio, 4);
-                            plan.s1_weight_contrib = round_dp(plan.s1_weight_contrib * ratio, 4);
-                            plan.s2_weight_contrib = round_dp(plan.s2_weight_contrib * ratio, 4);
-                            plan.s3_weight_contrib = round_dp(plan.s3_weight_contrib * ratio, 4);
-                        }
+            // v2.2 Empirical 30-day Covariance Portfolio Sigma Gate (isolated to crypto assets;
+            // S5 TradFi candidates bypass and do not enter crypto's covariance exposures/bars)
+            if !is_tradfi_sig {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    cov_bars_by_asset.entry(asset.id)
+                {
+                    let bars = self
+                        .db
+                        .get_ohlcv_bars(asset.id, &signal_tf, cov_bar_limit)
+                        .unwrap_or_default();
+                    if !bars.is_empty() {
+                        e.insert(bars);
                     }
-                    Err(reason) => {
-                        tracing::debug!(
-                            symbol = %asset.symbol,
-                            reason = %reason,
-                            "v2.2: Blocking candidate due to empirical 30d portfolio covariance sigma cap"
-                        );
-                        continue;
+                }
+                if !cov_bars_by_asset.is_empty() {
+                    let mut cov_signed_exposures = active_exp.crypto_signed_exposures();
+                    if is_confirmed_flip {
+                        cov_signed_exposures.remove(&asset.id);
+                    }
+                    match apply_covariance_sigma_gate(
+                        eff_risk,
+                        sizing_equity,
+                        &cov_signed_exposures,
+                        asset.id,
+                        plan.side,
+                        plan.requested_quantity,
+                        plan.limit_price,
+                        asset.lot_step_size,
+                        asset.sz_decimals,
+                        &cov_bars_by_asset,
+                    ) {
+                        Ok((approved_qty, approved_notional)) => {
+                            if approved_qty + 1e-12 < plan.requested_quantity
+                                && plan.requested_quantity > 1e-12
+                            {
+                                let ratio =
+                                    (approved_qty / plan.requested_quantity).clamp(0.0, 1.0);
+                                plan.requested_quantity = approved_qty;
+                                plan.target_notional_usdc = approved_notional;
+                                plan.reserved_margin_usdc =
+                                    round_dp(plan.reserved_margin_usdc * ratio, 4);
+                                plan.portfolio_weight = round_dp(plan.portfolio_weight * ratio, 4);
+                                plan.s1_weight_contrib =
+                                    round_dp(plan.s1_weight_contrib * ratio, 4);
+                                plan.s2_weight_contrib =
+                                    round_dp(plan.s2_weight_contrib * ratio, 4);
+                                plan.s3_weight_contrib =
+                                    round_dp(plan.s3_weight_contrib * ratio, 4);
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::debug!(
+                                symbol = %asset.symbol,
+                                reason = %reason,
+                                "v2.2: Blocking candidate due to empirical 30d portfolio covariance sigma cap"
+                            );
+                            continue;
+                        }
                     }
                 }
             }
@@ -8499,5 +8978,689 @@ mod tests {
         assert_eq!(required_4h_candle_limits(&long_lb), (1_104, 1_128));
         long_lb.insert("corr_cluster_lookback_days", "365");
         assert_eq!(required_4h_candle_limits(&long_lb), (1_104, 1_128));
+    }
+
+    fn make_test_bars(
+        asset_id: i64,
+        tf: &str,
+        count: usize,
+        ref_px: f64,
+        range_frac: f64,
+    ) -> Vec<OhlcvBar> {
+        let half = ref_px * range_frac * 0.5;
+        let step_ms = timeframe_to_ms(tf).unwrap_or(14_400_000);
+        (0..count)
+            .map(|i| {
+                let ts = 1_700_000_000_000 + (i as i64) * step_ms;
+                OhlcvBar {
+                    id: (i as i64) + 1,
+                    asset_id,
+                    timeframe: tf.to_string(),
+                    timestamp_ms: ts,
+                    open: ref_px,
+                    high: ref_px + half,
+                    low: ref_px - half,
+                    close: ref_px,
+                    volume: 1_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                }
+            })
+            .collect()
+    }
+
+    fn make_test_held(position_id: i64, asset_id: i64, symbol: &str) -> HeldAssetView {
+        HeldAssetView {
+            position_id,
+            asset_id,
+            symbol: symbol.to_string(),
+            coin: symbol.trim_end_matches("-USDC").to_string(),
+            client_order_id: format!("coid-{position_id}"),
+            side: "LONG".to_string(),
+            quantity: 1.0,
+            committed_notional_usdc: 100.0,
+            portfolio_weight: 0.01,
+            entry_price: 100.0,
+            mark_price: 100.0,
+            protective_stop_px: 98.0,
+            entry_r0: 2.0,
+            protective_stop_oid: None,
+            stop_distance_pct: Some(2.0),
+            take_profit_px: 104.0,
+            take_profit_oid: None,
+            tp_distance_pct: Some(4.0),
+            highest_price_seen: 100.0,
+            lowest_price_seen: 100.0,
+            unrealized_pnl_usdc: 0.0,
+            unrealized_pnl_pct: 0.0,
+            realized_pnl_usdc: 0.0,
+            funding_accrued_usdc: 0.0,
+            fees_paid_usdc: 0.0,
+            s1_weight_contrib: 0.01,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
+            latest_target_weight: 0.01,
+            latest_delta_weight: 0.0,
+            created_at_ms: 1_700_000_000_000,
+            opened_at_ms: Some(1_700_000_000_000),
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn make_test_ordered(position_id: i64, asset_id: i64, symbol: &str) -> OrderedAssetView {
+        OrderedAssetView {
+            position_id,
+            asset_id,
+            symbol: symbol.to_string(),
+            coin: symbol.trim_end_matches("-USDC").to_string(),
+            client_order_id: format!("coid-{position_id}"),
+            exchange_order_id: None,
+            side: "LONG".to_string(),
+            fsm_state: "WORKING_ALO".to_string(),
+            requested_quantity: 1.0,
+            filled_quantity: 0.0,
+            reserved_margin_usdc: 100.0,
+            limit_price: 100.0,
+            mid_price: 100.0,
+            mark_price: 100.0,
+            distance_from_mid_bps: 0.0,
+            protective_stop_px: 98.0,
+            take_profit_px: 104.0,
+            chase_count: 0,
+            s1_weight_contrib: 0.01,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            s4_weight_contrib: 0.0,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn test_s5_tradfi_atr_floor_and_for_tradfi_sleeve_parity() {
+        let fx_px = 1.10;
+        // 4h low-vol bars (4 bps true range): crypto keeps 40 bps floor, TradFi uses 10 bps floor
+        let flat_fx_4h = make_test_bars(1, "4h", 20, fx_px, 0.0004);
+        let crypto_atr_legacy =
+            compute_scaled_atr_from_bars(&flat_fx_4h, 14, 1.0, fx_px, 0.04).unwrap();
+        let crypto_atr_new =
+            compute_scaled_atr_from_bars_with_tradfi(&flat_fx_4h, 14, 1.0, fx_px, 0.04, false)
+                .unwrap();
+        assert_eq!(crypto_atr_legacy.to_bits(), crypto_atr_new.to_bits());
+        assert!((crypto_atr_new - fx_px * 0.004).abs() < 1e-12);
+
+        let tradfi_atr_floor =
+            compute_scaled_atr_from_bars_with_tradfi(&flat_fx_4h, 14, 1.0, fx_px, 0.020, true)
+                .unwrap();
+        assert!((tradfi_atr_floor - fx_px * 0.0010).abs() < 1e-12);
+
+        // Wall-clock 1h bars (scale = 2.0, period = 56): TradFi floors at 0.0010 / 2.0 before scaling by 2.0
+        let flat_fx_1h = make_test_bars(1, "1h", 64, fx_px, 0.0001);
+        let tradfi_1h_atr =
+            compute_scaled_atr_from_bars_with_tradfi(&flat_fx_1h, 56, 2.0, fx_px, 0.020, true)
+                .unwrap();
+        assert!((tradfi_1h_atr - fx_px * 0.0010).abs() < 1e-12);
+
+        // Round 2A wide trend defaults: 5.0 ATR SL / 12.0 ATR TP uncapped (75 bps SL / 180 bps TP on 15 bps FX ATR)
+        let fx_15bps_4h = make_test_bars(1, "4h", 20, fx_px, 0.0015);
+        let fx_atr =
+            compute_scaled_atr_from_bars_with_tradfi(&fx_15bps_4h, 14, 1.0, fx_px, 0.080, true)
+                .unwrap();
+        assert!((fx_atr - fx_px * 0.0015).abs() < 1e-12);
+
+        let base_limits = aegis_risk::RiskLimitsConfig::default();
+        let tradfi_limits = base_limits.for_tradfi_sleeve();
+        assert!((tradfi_limits.protective_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((tradfi_limits.take_profit_atr_mult - 12.0).abs() < 1e-12);
+        assert_eq!(tradfi_limits.max_protective_stop_pct, 0.0);
+        assert_eq!(tradfi_limits.max_take_profit_pct, 0.0);
+
+        let stop_px = aegis_risk::compute_initial_protective_stop(
+            OrderSide::Long,
+            fx_px,
+            Some(fx_atr),
+            0.00001,
+            &tradfi_limits,
+        );
+        let tp_px = aegis_risk::compute_initial_take_profit(
+            OrderSide::Long,
+            fx_px,
+            Some(fx_atr),
+            0.00001,
+            &tradfi_limits,
+        );
+        assert!(((fx_px - stop_px) / fx_px - 0.0075).abs() < 5e-5);
+        assert!(((tp_px - fx_px) / fx_px - 0.0180).abs() < 5e-5);
+
+        // Explicit tight-config override mode restores 30 bps SL and 52.5 bps TP on 15 bps FX ATR
+        let mut tight_cfg = ConfigMap::from_defaults();
+        tight_cfg.insert("tradfi_stop_atr_mult", "2.0");
+        tight_cfg.insert("tradfi_max_stop_pct", "0.030");
+        tight_cfg.insert("tradfi_tp_atr_mult", "3.5");
+        tight_cfg.insert("tradfi_max_tp_pct", "0.060");
+        let tight_tradfi =
+            aegis_risk::RiskLimitsConfig::from_config_map(&tight_cfg).for_tradfi_sleeve();
+        let tight_stop = aegis_risk::compute_initial_protective_stop(
+            OrderSide::Long,
+            fx_px,
+            Some(fx_atr),
+            0.00001,
+            &tight_tradfi,
+        );
+        let tight_tp = aegis_risk::compute_initial_take_profit(
+            OrderSide::Long,
+            fx_px,
+            Some(fx_atr),
+            0.00001,
+            &tight_tradfi,
+        );
+        assert!(((fx_px - tight_stop) / fx_px - 0.0030).abs() < 5e-5);
+        assert!(((tight_tp - fx_px) / fx_px - 0.00525).abs() < 5e-5);
+
+        // Insufficient bars (<2) returns None for both
+        assert!(compute_scaled_atr_from_bars_with_tradfi(
+            &flat_fx_4h[..1],
+            14,
+            1.0,
+            fx_px,
+            0.020,
+            true
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_s5_partitioned_crypto_tradfi_slot_counts_and_deleverage_isolation() {
+        let held = vec![
+            make_test_held(1, 10, "BTC-USDC"),
+            make_test_held(2, 11, "ETH-USDC"),
+            make_test_held(3, 12, "SOL-USDC"),
+            make_test_held(4, 13, "AVAX-USDC"),
+            make_test_held(5, 14, "LINK-USDC"),
+            make_test_held(6, 20, "xyz:NVDA-USDC"),
+            make_test_held(7, 21, "xyz:EUR-USDC"),
+        ];
+        let ordered = vec![
+            make_test_ordered(8, 15, "ARB-USDC"),
+            make_test_ordered(9, 10, "BTC-USDC"), // scale-in on existing BTC does not consume an extra slot
+            make_test_ordered(10, 22, "xyz:GOLD-USDC"),
+        ];
+
+        let counts = count_partitioned_active_assets(&held, &ordered, &HashSet::new());
+        assert_eq!(
+            counts,
+            PartitionedSlotCounts {
+                crypto: 6,
+                tradfi: 3
+            }
+        );
+
+        // At 6/6 crypto and 3/3 tradfi, neither pool has an open slot
+        assert!(!has_partitioned_entry_slot(false, counts, 6, 3));
+        assert!(!has_partitioned_entry_slot(true, counts, 6, 3));
+
+        // Cancelling ARB working order frees 1 crypto slot while keeping tradfi untouched
+        let cancelled = HashSet::from([8]);
+        let after_cancel = count_partitioned_active_assets(&held, &ordered, &cancelled);
+        assert_eq!(
+            after_cancel,
+            PartitionedSlotCounts {
+                crypto: 5,
+                tradfi: 3
+            }
+        );
+        assert!(has_partitioned_entry_slot(false, after_cancel, 6, 3));
+        assert!(!has_partitioned_entry_slot(true, after_cancel, 6, 3));
+
+        // Open holding partition: 5 crypto, 2 tradfi -> only crypto breach targets crypto, only tradfi breach targets tradfi
+        let open_counts = count_partitioned_open_positions(&held);
+        assert_eq!(
+            open_counts,
+            PartitionedSlotCounts {
+                crypto: 5,
+                tradfi: 2
+            }
+        );
+        let crypto_breach = PartitionedSlotCounts {
+            crypto: 7,
+            tradfi: 2,
+        };
+        assert!(is_pool_deleverage_target(false, crypto_breach, 6, 3, false));
+        assert!(!is_pool_deleverage_target(true, crypto_breach, 6, 3, false));
+
+        let tradfi_breach = PartitionedSlotCounts {
+            crypto: 6,
+            tradfi: 4,
+        };
+        assert!(!is_pool_deleverage_target(
+            false,
+            tradfi_breach,
+            6,
+            3,
+            false
+        ));
+        assert!(is_pool_deleverage_target(true, tradfi_breach, 6, 3, false));
+
+        // Portfolio-wide gross cap breach applies across BOTH pools
+        let balanced = PartitionedSlotCounts {
+            crypto: 6,
+            tradfi: 3,
+        };
+        assert!(is_pool_deleverage_target(false, balanced, 6, 3, true));
+        assert!(is_pool_deleverage_target(true, balanced, 6, 3, true));
+    }
+
+    #[test]
+    fn test_s5_process_signal_exits_tradfi_early_loser_bypass_parity() {
+        let t_open = 1_700_000_000_000_i64;
+        let t_now = t_open + 200_000; // held 200s (>= 120s early_loser_min_hold_sec, < 900s min_position_hold_sec)
+
+        let mut crypto_loser = make_test_held(1, 10, "BTC-USDC");
+        crypto_loser.opened_at_ms = Some(t_open);
+        crypto_loser.created_at_ms = t_open;
+        crypto_loser.entry_price = 100.0;
+        crypto_loser.mark_price = 99.0; // -1.0% <= -0.5% threshold
+        crypto_loser.entry_r0 = 2.0;
+
+        let mut tradfi_loser = make_test_held(2, 20, "xyz:NVDA-USDC");
+        tradfi_loser.opened_at_ms = Some(t_open);
+        tradfi_loser.created_at_ms = t_open;
+        tradfi_loser.entry_price = 100.0;
+        tradfi_loser.mark_price = 99.0; // -1.0% <= -0.5% threshold
+        tradfi_loser.entry_r0 = 2.0;
+
+        // V3MedS1WithXyz parity: early_loser_invalidation_enabled=false, tradfi_early_loser_invalidation_enabled=true
+        let (_, held_crypto, bypass_crypto) = evaluate_signal_exit_early_loser_bypass(
+            &crypto_loser,
+            t_now,
+            false,
+            false,
+            false,
+            true,
+            0.25,
+            0.009,
+            120_000,
+        );
+        assert_eq!(held_crypto, 200_000);
+        assert!(!bypass_crypto);
+
+        let (_, held_tradfi, bypass_tradfi) = evaluate_signal_exit_early_loser_bypass(
+            &tradfi_loser,
+            t_now,
+            false,
+            false,
+            false,
+            true,
+            0.25,
+            0.009,
+            120_000,
+        );
+        assert_eq!(held_tradfi, 200_000);
+        assert!(bypass_tradfi);
+
+        // Chop/carry precedence and explicit tradfi_early_loser_invalidation_enabled=false both suppress bypass
+        let (_, _, bypass_chop) = evaluate_signal_exit_early_loser_bypass(
+            &tradfi_loser,
+            t_now,
+            true,
+            false,
+            false,
+            true,
+            0.25,
+            0.009,
+            120_000,
+        );
+        assert!(!bypass_chop);
+        let (_, _, bypass_carry) = evaluate_signal_exit_early_loser_bypass(
+            &tradfi_loser,
+            t_now,
+            false,
+            true,
+            false,
+            true,
+            0.25,
+            0.009,
+            120_000,
+        );
+        assert!(!bypass_carry);
+        // Round 2A wide trend defaults disable tradfi early-loser invalidation by default,
+        // while explicit config overrides (`tradfi_early_loser_invalidation_enabled=true`) enable it
+        let defaults = ConfigMap::from_defaults();
+        assert!(!defaults.get_bool("tradfi_early_loser_invalidation_enabled", true));
+        assert!((defaults.get_f64("tradfi_sleeve_max_drawdown_pct", 0.03) - 0.05).abs() < 1e-12);
+
+        let (_, _, bypass_tradfi_disabled) = evaluate_signal_exit_early_loser_bypass(
+            &tradfi_loser,
+            t_now,
+            false,
+            false,
+            true,
+            false,
+            0.25,
+            0.009,
+            120_000,
+        );
+        assert!(!bypass_tradfi_disabled);
+    }
+
+    #[test]
+    fn test_s5_sleeve_dd_brake_trigger_7d_recovery_and_s1_isolation() {
+        let mut s5_open = make_test_held(1, 20, "xyz:NVDA-USDC");
+        s5_open.unrealized_pnl_usdc = 120.0;
+        s5_open.funding_accrued_usdc = 15.0;
+        s5_open.realized_pnl_usdc = 10.0;
+        s5_open.fees_paid_usdc = 5.0; // net open S5 = 140.0
+
+        let mut crypto_open = make_test_held(2, 10, "BTC-USDC");
+        crypto_open.unrealized_pnl_usdc = -9_999.0; // excluded from S5 PnL
+
+        let mut s5_chop_tagged = make_test_held(3, 21, "xyz:EUR-USDC");
+        s5_chop_tagged.unrealized_pnl_usdc = -5_000.0;
+        let mut s5_carry_tagged = make_test_held(4, 22, "xyz:GOLD-USDC");
+        s5_carry_tagged.unrealized_pnl_usdc = -5_000.0;
+        let mut chop_pids = HashSet::new();
+        chop_pids.insert(3);
+        let mut carry_pids = HashSet::new();
+        carry_pids.insert(4);
+
+        let closed = vec![
+            ClosedPositionView {
+                position_id: 100,
+                asset_id: 20,
+                symbol: "xyz:NVDA-USDC".to_string(),
+                coin: "xyz:NVDA".to_string(),
+                client_order_id: "c100".to_string(),
+                side: "LONG".to_string(),
+                entry_price: 100.0,
+                exit_price: 110.0,
+                quantity: 10.0,
+                filled_quantity: 10.0,
+                entry_notional_usdc: 1000.0,
+                realized_pnl_usdc: 60.0,
+                realized_pnl_pct: 6.0,
+                fees_paid_usdc: 2.0,
+                entry_fees_usdc: Some(1.0),
+                exit_fees_usdc: Some(1.0),
+                funding_accrued_usdc: 4.0, // already netted into realized_pnl_usdc
+                opened_at_ms: Some(1_700_000_000_000),
+                closed_at_ms: 1_700_000_100_000,
+                exit_reason: Some("TAKE_PROFIT".to_string()),
+            },
+            ClosedPositionView {
+                position_id: 101,
+                asset_id: 10,
+                symbol: "BTC-USDC".to_string(),
+                coin: "BTC".to_string(),
+                client_order_id: "c101".to_string(),
+                side: "LONG".to_string(),
+                entry_price: 50_000.0,
+                exit_price: 49_000.0,
+                quantity: 1.0,
+                filled_quantity: 1.0,
+                entry_notional_usdc: 50_000.0,
+                realized_pnl_usdc: -1_000.0,
+                realized_pnl_pct: -2.0,
+                fees_paid_usdc: 10.0,
+                entry_fees_usdc: Some(5.0),
+                exit_fees_usdc: Some(5.0),
+                funding_accrued_usdc: 0.0,
+                opened_at_ms: Some(1_700_000_000_000),
+                closed_at_ms: 1_700_000_100_000,
+                exit_reason: Some("STOP_LOSS".to_string()),
+            },
+        ];
+
+        let total_s5_pnl = compute_s5_sleeve_total_pnl(
+            &[s5_open, crypto_open, s5_chop_tagged, s5_carry_tagged],
+            &closed,
+            &chop_pids,
+            &carry_pids,
+        );
+        assert!((total_s5_pnl - 200.0).abs() < 1e-12);
+
+        // State machine: $10,000 equity, 5% cap ($500 DD from S5 HWM)
+        let eff_equity = 10_000.0;
+        let max_dd_pct = 0.05;
+        let t0 = 1_700_000_000_000_i64;
+        let mut dd_state: (f64, Option<i64>) = (0.0, None);
+
+        // HWM advances to +$200
+        assert!(!evaluate_s5_sleeve_dd_brake(
+            total_s5_pnl,
+            eff_equity,
+            max_dd_pct,
+            t0,
+            &mut dd_state
+        ));
+        assert!((dd_state.0 - 200.0).abs() < 1e-12);
+        assert!(dd_state.1.is_none());
+
+        // -2% drawdown (+200 -> 0) stays open
+        assert!(!evaluate_s5_sleeve_dd_brake(
+            0.0,
+            eff_equity,
+            max_dd_pct,
+            t0 + 1_000,
+            &mut dd_state
+        ));
+        assert!(dd_state.1.is_none());
+
+        // -5% drawdown (+200 -> -300, dd=$500 >= 5%*$10,000) triggers 7-day halt
+        let trip_ts = t0 + 2_000;
+        assert!(evaluate_s5_sleeve_dd_brake(
+            -300.0,
+            eff_equity,
+            max_dd_pct,
+            trip_ts,
+            &mut dd_state
+        ));
+        assert_eq!(dd_state.1, Some(trip_ts + 7 * 86_400_000));
+
+        // 1ms before 7d expiry: still halted even if unrealized PnL improves; S1 crypto slots stay unaffected
+        assert!(evaluate_s5_sleeve_dd_brake(
+            500.0,
+            eff_equity,
+            max_dd_pct,
+            trip_ts + 604_800_000 - 1,
+            &mut dd_state
+        ));
+        let empty = HashSet::new();
+        let active =
+            count_partitioned_active_assets(&[make_test_held(9, 90, "xyz:EUR-USDC")], &[], &empty);
+        assert!(has_partitioned_entry_slot(false, active, 6, 3));
+
+        // At exact 7d expiry: clears cooldown and resets HWM to current s5_total_pnl (-300), resuming cleanly
+        let reset_ts = trip_ts + 604_800_000;
+        assert!(!evaluate_s5_sleeve_dd_brake(
+            -300.0,
+            eff_equity,
+            max_dd_pct,
+            reset_ts,
+            &mut dd_state
+        ));
+        assert!(dd_state.1.is_none());
+        assert!((dd_state.0 - (-300.0)).abs() < 1e-12);
+
+        // Dropping another 5% below new HWM (-300 -> -800) re-trips the 7d halt
+        assert!(evaluate_s5_sleeve_dd_brake(
+            -800.0,
+            eff_equity,
+            max_dd_pct,
+            reset_ts + 60_000,
+            &mut dd_state
+        ));
+        assert_eq!(dd_state.1, Some(reset_ts + 60_000 + 604_800_000));
+
+        // Zero cap disables brake cleanly
+        let mut disabled_state = (1000.0, None);
+        assert!(!evaluate_s5_sleeve_dd_brake(
+            -5000.0,
+            eff_equity,
+            0.0,
+            t0,
+            &mut disabled_state
+        ));
+        assert!(disabled_state.1.is_none());
+    }
+
+    #[test]
+    fn test_s5_graduated_drawdown_allocator_headroom_and_tier3_disable() {
+        // Pure crypto (`tradfi_sleeve.enabled = false`) stays bit-for-bit identical across all DD tiers
+        let mut crypto_t1 = AllocatorConfig::default();
+        assert!(!crypto_t1.tradfi_sleeve.enabled);
+        let orig_gross = crypto_t1.max_gross_leverage_x;
+        let orig_single = crypto_t1.max_single_asset_weight;
+        apply_graduated_drawdown_to_allocator_config(
+            &mut crypto_t1,
+            DrawdownTier::Tier1HalfGross,
+            None,
+        );
+        assert!((crypto_t1.max_gross_leverage_x - orig_gross * 0.50).abs() < 1e-12);
+        assert!((crypto_t1.max_single_asset_weight - orig_single * 0.50).abs() < 1e-12);
+
+        // S5 enabled (`budget = 0.15`, `max_single_weight = 0.08`): Tier 1 & Tier 2 preserve S5 headroom
+        let mut base_s5 = AllocatorConfig {
+            max_gross_leverage_x: 1.15,
+            max_single_asset_weight: 0.25,
+            ..AllocatorConfig::default()
+        };
+        base_s5.tradfi_sleeve.enabled = true;
+        base_s5.tradfi_sleeve.budget = 0.15;
+        base_s5.tradfi_sleeve.max_single_weight = 0.08;
+
+        let mut s5_t1 = base_s5.clone();
+        apply_graduated_drawdown_to_allocator_config(
+            &mut s5_t1,
+            DrawdownTier::Tier1HalfGross,
+            None,
+        );
+        assert!((s5_t1.max_gross_leverage_x - ((1.15 * 0.50) + 0.15)).abs() < 1e-12);
+        assert!((s5_t1.max_single_asset_weight - 0.125).abs() < 1e-12);
+        assert!(s5_t1.tradfi_sleeve.enabled);
+        assert!((s5_t1.tradfi_sleeve.budget - 0.15).abs() < 1e-12);
+
+        let mut s5_t2 = base_s5.clone();
+        apply_graduated_drawdown_to_allocator_config(
+            &mut s5_t2,
+            DrawdownTier::Tier2QuarterGrossFreezeWeakest,
+            Some(2),
+        );
+        assert!((s5_t2.max_gross_leverage_x - ((1.15 * 0.25) + 0.15)).abs() < 1e-12);
+        // 0.25 * 0.25 = 0.0625 < tradfi.max_single_weight (0.08) -> preserves 0.08
+        assert!((s5_t2.max_single_asset_weight - 0.08).abs() < 1e-12);
+        assert!(s5_t2.tradfi_sleeve.enabled);
+        assert!((s5_t2.tradfi_sleeve.budget - 0.15).abs() < 1e-12);
+
+        // If orig_max_single is smaller than tradfi_sleeve.max_single_weight, it remains capped at orig
+        let mut s5_capped = base_s5.clone();
+        s5_capped.max_single_asset_weight = 0.06;
+        apply_graduated_drawdown_to_allocator_config(
+            &mut s5_capped,
+            DrawdownTier::Tier2QuarterGrossFreezeWeakest,
+            None,
+        );
+        assert!((s5_capped.max_single_asset_weight - 0.06).abs() < 1e-12);
+
+        // Tier 3 halts everything and disables S5 tradfi_sleeve
+        let mut s5_t3 = base_s5;
+        apply_graduated_drawdown_to_allocator_config(
+            &mut s5_t3,
+            DrawdownTier::Tier3Halted,
+            Some(2),
+        );
+        assert!(!s5_t3.tradfi_sleeve.enabled);
+        assert_eq!(s5_t3.tradfi_sleeve.budget, 0.0);
+        assert_eq!(s5_t3.s1_carry_mom_budget, 0.0);
+    }
+
+    #[test]
+    fn test_s5_partitioned_heat_risks_and_crypto_covariance_exposure_isolation() {
+        let mut btc_held = make_test_held(1, 10, "BTC-USDC");
+        btc_held.side = "LONG".to_string();
+        btc_held.entry_price = 100.0;
+        btc_held.quantity = 40.0;
+        btc_held.committed_notional_usdc = 4_000.0;
+        btc_held.protective_stop_px = 85.0; // $600 risk (15% stop)
+
+        let mut eth_ord = make_test_ordered(2, 11, "ETH-USDC");
+        eth_ord.side = "SHORT".to_string();
+        eth_ord.limit_price = 100.0;
+        eth_ord.requested_quantity = 45.0; // $4,500 notional, default 4% stop -> $180 risk
+
+        let mut nvda_held = make_test_held(3, 20, "xyz:NVDA-USDC");
+        nvda_held.side = "LONG".to_string();
+        nvda_held.entry_price = 100.0;
+        nvda_held.quantity = 8.0;
+        nvda_held.committed_notional_usdc = 800.0;
+        nvda_held.protective_stop_px = 95.0; // $40 risk
+
+        let mut eur_ord = make_test_ordered(4, 21, "xyz:EUR-USDC");
+        eur_ord.side = "LONG".to_string();
+        eur_ord.limit_price = 100.0;
+        eur_ord.requested_quantity = 5.0; // $500 notional, default 4% stop -> $20 risk
+
+        let exp = compute_active_exposure_and_heat(
+            &[btc_held, nvda_held],
+            &[eth_ord, eur_ord],
+            1.0,
+            0.04,
+            None,
+        );
+        assert!(exp.tradfi_asset_ids.contains(&20));
+        assert!(exp.tradfi_asset_ids.contains(&21));
+        assert!(!exp.tradfi_asset_ids.contains(&10));
+        assert!(!exp.tradfi_asset_ids.contains(&11));
+
+        // Combined gross notional tracks all active holdings/orders ($4000+$4500+$800+$500 = $9800)
+        assert!((exp.total_gross_notional_usdc - 9_800.0).abs() < 1e-9);
+
+        // Crypto covariance exposures exclude HIP-3 TradFi asset IDs cleanly
+        let crypto_cov = exp.crypto_signed_exposures();
+        assert_eq!(crypto_cov.len(), 2);
+        assert!((crypto_cov[&10] - 4_000.0).abs() < 1e-9);
+        assert!((crypto_cov[&11] - (-4_500.0)).abs() < 1e-9);
+        assert!(!crypto_cov.contains_key(&20));
+        assert!(!crypto_cov.contains_key(&21));
+
+        // RiskEngine with $10k equity, 6% max heat ($600), and 1.0x gross cap ($10,000)
+        let limits = aegis_risk::RiskLimitsConfig {
+            max_portfolio_heat_pct: 0.06,
+            max_gross_leverage_x: 1.0,
+            ..Default::default()
+        };
+        let risk = RiskEngine::new(limits);
+
+        // Crypto heat alone is $600 + $180 = $780; adding $50 breaches $600 cap for any rho in [0,1],
+        // while a $50 stop TradFi order passes partitioned heat ($40 + $20 + $50 = $110 <= $600)
+        let crypto_heat = exp.partitioned_heat_risks(false, 50.0);
+        let tradfi_heat = exp.partitioned_heat_risks(true, 50.0);
+        assert!((crypto_heat.iter().sum::<f64>() - 830.0).abs() < 1e-9);
+        assert!((tradfi_heat.iter().sum::<f64>() - 110.0).abs() < 1e-9);
+
+        assert!(risk
+            .check_portfolio_heat_and_gross_at_fill_with_risks(
+                10_000.0,
+                exp.total_gross_notional_usdc + 150.0,
+                &crypto_heat,
+            )
+            .is_err());
+        assert!(risk
+            .check_portfolio_heat_and_gross_at_fill_with_risks(
+                10_000.0,
+                exp.total_gross_notional_usdc + 150.0,
+                &tradfi_heat,
+            )
+            .is_ok());
+
+        // Combined portfolio gross leverage cap ($9,800 + $500 = $10,300 > $10,000) STILL blocks TradFi
+        assert!(risk
+            .check_portfolio_heat_and_gross_at_fill_with_risks(
+                10_000.0,
+                exp.total_gross_notional_usdc + 500.0,
+                &tradfi_heat,
+            )
+            .is_err());
     }
 }

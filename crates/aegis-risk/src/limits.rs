@@ -96,6 +96,28 @@ pub struct RiskLimitsConfig {
     pub drawdown_tier2_pct: f64,
     #[serde(default = "default_min_maintenance_margin_buffer_mult")]
     pub min_maintenance_margin_buffer_mult: f64,
+    #[serde(default = "default_tradfi_stop_atr_mult")]
+    pub tradfi_stop_atr_mult: f64,
+    #[serde(default = "default_tradfi_stop_default_pct")]
+    pub tradfi_stop_default_pct: f64,
+    #[serde(default = "default_tradfi_max_stop_pct")]
+    pub tradfi_max_stop_pct: f64,
+    #[serde(default = "default_tradfi_min_stop_pct")]
+    pub tradfi_min_stop_pct: f64,
+    #[serde(default = "default_tradfi_tp_atr_mult")]
+    pub tradfi_tp_atr_mult: f64,
+    #[serde(default = "default_tradfi_tp_default_pct")]
+    pub tradfi_tp_default_pct: f64,
+    #[serde(default = "default_tradfi_max_tp_pct")]
+    pub tradfi_max_tp_pct: f64,
+    #[serde(default = "default_tradfi_breakeven_trigger_r")]
+    pub tradfi_breakeven_trigger_r: f64,
+    #[serde(default = "default_tradfi_stagnation_time_stop_hours")]
+    pub tradfi_stagnation_time_stop_hours: f64,
+    #[serde(default = "default_tradfi_stop_out_cooldown_sec")]
+    pub tradfi_stop_out_cooldown_sec: i64,
+    #[serde(default)]
+    pub is_tradfi_sleeve_mode: bool,
 }
 
 fn default_breakeven_trigger_r() -> f64 {
@@ -194,6 +216,55 @@ fn default_min_maintenance_margin_buffer_mult() -> f64 {
     3.0
 }
 
+fn default_tradfi_stop_atr_mult() -> f64 {
+    5.0
+}
+
+fn default_tradfi_stop_default_pct() -> f64 {
+    0.080
+}
+
+fn default_tradfi_max_stop_pct() -> f64 {
+    0.0
+}
+
+fn default_tradfi_min_stop_pct() -> f64 {
+    0.0025
+}
+
+fn default_tradfi_tp_atr_mult() -> f64 {
+    12.0
+}
+
+fn default_tradfi_tp_default_pct() -> f64 {
+    0.250
+}
+
+fn default_tradfi_max_tp_pct() -> f64 {
+    0.0
+}
+
+fn default_tradfi_breakeven_trigger_r() -> f64 {
+    1.50
+}
+
+fn default_tradfi_stagnation_time_stop_hours() -> f64 {
+    0.0
+}
+
+fn default_tradfi_stop_out_cooldown_sec() -> i64 {
+    14_400
+}
+
+#[inline]
+fn sanitize_f64(value: f64, min: f64, max: f64, default: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 impl Default for RiskLimitsConfig {
     fn default() -> Self {
         Self {
@@ -245,6 +316,17 @@ impl Default for RiskLimitsConfig {
             drawdown_tier1_pct: 0.05,
             drawdown_tier2_pct: 0.10,
             min_maintenance_margin_buffer_mult: 3.0,
+            tradfi_stop_atr_mult: 5.0,
+            tradfi_stop_default_pct: 0.080,
+            tradfi_max_stop_pct: 0.0,
+            tradfi_min_stop_pct: 0.0025,
+            tradfi_tp_atr_mult: 12.0,
+            tradfi_tp_default_pct: 0.250,
+            tradfi_max_tp_pct: 0.0,
+            tradfi_breakeven_trigger_r: 1.50,
+            tradfi_stagnation_time_stop_hours: 0.0,
+            tradfi_stop_out_cooldown_sec: 14_400,
+            is_tradfi_sleeve_mode: false,
         }
     }
 }
@@ -363,28 +445,40 @@ impl RiskLimitsConfig {
             min_maintenance_margin_buffer_mult: cfg
                 .get_f64("min_maintenance_margin_buffer_mult", 3.0)
                 .clamp(1.5, 10.0),
+            tradfi_stop_atr_mult: cfg.get_f64("tradfi_stop_atr_mult", 5.0).clamp(0.5, 6.0),
+            tradfi_stop_default_pct: cfg
+                .get_f64("tradfi_stop_default_pct", 0.080)
+                .clamp(0.003, 0.15),
+            tradfi_max_stop_pct: cfg.get_f64("tradfi_max_stop_pct", 0.0).clamp(0.0, 0.25),
+            tradfi_min_stop_pct: cfg
+                .get_f64("tradfi_min_stop_pct", 0.0025)
+                .clamp(0.0005, 0.05),
+            tradfi_tp_atr_mult: cfg.get_f64("tradfi_tp_atr_mult", 12.0).clamp(1.0, 15.0),
+            tradfi_tp_default_pct: cfg
+                .get_f64("tradfi_tp_default_pct", 0.250)
+                .clamp(0.005, 0.30),
+            tradfi_max_tp_pct: cfg.get_f64("tradfi_max_tp_pct", 0.0).clamp(0.0, 0.40),
+            tradfi_breakeven_trigger_r: cfg
+                .get_f64("tradfi_breakeven_trigger_r", 1.50)
+                .clamp(0.25, 1.50),
+            tradfi_stagnation_time_stop_hours: cfg
+                .get_f64("tradfi_stagnation_time_stop_hours", 0.0)
+                .clamp(0.0, 168.0),
+            tradfi_stop_out_cooldown_sec: cfg
+                .get_i64("tradfi_stop_out_cooldown_sec", 14_400)
+                .clamp(0, 86_400),
+            is_tradfi_sleeve_mode: false,
         }
     }
 
     /// Returns a cloned [`RiskLimitsConfig`] scoped to `CHOP_CARRY_RV_PAIR` legs:
     /// fixed fractional SL (`chop_sl_pct`), sub-1R TP (`chop_tp_pct`), and `chop_max_hold_hours`.
     pub fn for_chop_carry_rv(&self) -> Self {
-        let sl_pct = if self.chop_sl_pct.is_finite() {
-            self.chop_sl_pct.clamp(0.006, 0.15)
-        } else {
-            0.026
-        };
-        let tp_pct = if self.chop_tp_pct.is_finite() {
-            self.chop_tp_pct.clamp(0.004, 0.10)
-        } else {
-            0.020
-        };
-        let hold_hours = if self.chop_max_hold_hours.is_finite() {
-            self.chop_max_hold_hours.clamp(1.0, 72.0)
-        } else {
-            18.0
-        };
+        let sl_pct = sanitize_f64(self.chop_sl_pct, 0.006, 0.15, 0.026);
+        let tp_pct = sanitize_f64(self.chop_tp_pct, 0.004, 0.10, 0.020);
+        let hold_hours = sanitize_f64(self.chop_max_hold_hours, 1.0, 72.0, 18.0);
         Self {
+            is_tradfi_sleeve_mode: false,
             allow_sub_1r_tp: true,
             protective_stop_default_pct: sl_pct,
             max_protective_stop_pct: sl_pct,
@@ -404,12 +498,9 @@ impl RiskLimitsConfig {
     /// single-leg TP/stagnation/1R-partial-TP/breakeven/profit-lock ratchets disabled so pair
     /// exits are governed by `carry_pair_sl_pct` and signal spread exits.
     pub fn for_carry_pair(&self) -> Self {
-        let emergency_sl_pct = if self.carry_leg_emergency_sl_pct.is_finite() {
-            self.carry_leg_emergency_sl_pct.clamp(0.02, 0.25)
-        } else {
-            0.060
-        };
+        let emergency_sl_pct = sanitize_f64(self.carry_leg_emergency_sl_pct, 0.02, 0.25, 0.060);
         Self {
+            is_tradfi_sleeve_mode: false,
             is_carry_pair_mode: true,
             protective_stop_default_pct: emergency_sl_pct,
             max_protective_stop_pct: emergency_sl_pct,
@@ -423,6 +514,40 @@ impl RiskLimitsConfig {
             profit_lock_tier2_floor_pct: 0.0,
             profit_lock_tier3_trigger_pct: 0.0,
             profit_lock_tier3_floor_pct: 0.0,
+            ..self.clone()
+        }
+    }
+
+    /// Returns a cloned [`RiskLimitsConfig`] scoped to Sleeve 5 HIP-3 TradFi positions:
+    /// activates `is_tradfi_sleeve_mode`, hydrates stop/TP/breakeven/stagnation/cooldown settings
+    /// from `tradfi_*` configuration fields, sets `stagnation_min_mfe_r = 0.40`, and disables 1R partial TP.
+    pub fn for_tradfi_sleeve(&self) -> Self {
+        Self {
+            is_tradfi_sleeve_mode: true,
+            allow_sub_1r_tp: false,
+            is_carry_pair_mode: false,
+            protective_stop_atr_mult: sanitize_f64(self.tradfi_stop_atr_mult, 0.5, 6.0, 5.0),
+            protective_stop_default_pct: sanitize_f64(
+                self.tradfi_stop_default_pct,
+                0.003,
+                0.15,
+                0.080,
+            ),
+            max_protective_stop_pct: sanitize_f64(self.tradfi_max_stop_pct, 0.0, 0.25, 0.0),
+            tradfi_min_stop_pct: sanitize_f64(self.tradfi_min_stop_pct, 0.0005, 0.05, 0.0025),
+            take_profit_atr_mult: sanitize_f64(self.tradfi_tp_atr_mult, 1.0, 15.0, 12.0),
+            take_profit_default_pct: sanitize_f64(self.tradfi_tp_default_pct, 0.005, 0.30, 0.250),
+            max_take_profit_pct: sanitize_f64(self.tradfi_max_tp_pct, 0.0, 0.40, 0.0),
+            breakeven_trigger_r: sanitize_f64(self.tradfi_breakeven_trigger_r, 0.25, 1.50, 1.50),
+            stagnation_time_stop_hours: sanitize_f64(
+                self.tradfi_stagnation_time_stop_hours,
+                0.0,
+                168.0,
+                0.0,
+            ),
+            stagnation_min_mfe_r: 0.40,
+            stop_out_cooldown_sec: self.tradfi_stop_out_cooldown_sec.clamp(0, 86_400),
+            partial_tp_1r_enabled: false,
             ..self.clone()
         }
     }
@@ -1315,5 +1440,214 @@ mod tests {
         assert!((from_live.taker_fee_bps - 2.6).abs() < 1e-12);
         assert!((from_live.maker_rebate_bps - 0.3).abs() < 1e-12);
         assert!((from_live.effective_maker_fee_bps() - (-0.3)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_tradfi_risk_fields_defaults_config_parsing_clamping_serde_and_scoping() {
+        let defaults = RiskLimitsConfig::default();
+        assert!(!defaults.is_tradfi_sleeve_mode);
+        assert!((defaults.tradfi_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((defaults.tradfi_stop_default_pct - 0.080).abs() < 1e-12);
+        assert_eq!(defaults.tradfi_max_stop_pct, 0.0);
+        assert!((defaults.tradfi_min_stop_pct - 0.0025).abs() < 1e-12);
+        assert!((defaults.tradfi_tp_atr_mult - 12.0).abs() < 1e-12);
+        assert!((defaults.tradfi_tp_default_pct - 0.250).abs() < 1e-12);
+        assert_eq!(defaults.tradfi_max_tp_pct, 0.0);
+        assert!((defaults.tradfi_breakeven_trigger_r - 1.50).abs() < 1e-12);
+        assert_eq!(defaults.tradfi_stagnation_time_stop_hours, 0.0);
+        assert_eq!(defaults.tradfi_stop_out_cooldown_sec, 14_400);
+
+        for cfg in [ConfigMap::new(), ConfigMap::from_defaults()] {
+            let hydrated = RiskLimitsConfig::from_config_map(&cfg);
+            assert!(!hydrated.is_tradfi_sleeve_mode);
+            assert!((hydrated.tradfi_stop_atr_mult - 5.0).abs() < 1e-12);
+            assert!((hydrated.tradfi_stop_default_pct - 0.080).abs() < 1e-12);
+            assert_eq!(hydrated.tradfi_max_stop_pct, 0.0);
+            assert!((hydrated.tradfi_min_stop_pct - 0.0025).abs() < 1e-12);
+            assert!((hydrated.tradfi_tp_atr_mult - 12.0).abs() < 1e-12);
+            assert!((hydrated.tradfi_tp_default_pct - 0.250).abs() < 1e-12);
+            assert_eq!(hydrated.tradfi_max_tp_pct, 0.0);
+            assert!((hydrated.tradfi_breakeven_trigger_r - 1.50).abs() < 1e-12);
+            assert_eq!(hydrated.tradfi_stagnation_time_stop_hours, 0.0);
+            assert_eq!(hydrated.tradfi_stop_out_cooldown_sec, 14_400);
+        }
+
+        // Default wide trend scoping preserves 0.0 uncapped max caps and 0.0h stagnation
+        let default_scoped = defaults.for_tradfi_sleeve();
+        assert!(default_scoped.is_tradfi_sleeve_mode);
+        assert!(!default_scoped.allow_sub_1r_tp);
+        assert!(!default_scoped.is_carry_pair_mode);
+        assert!((default_scoped.protective_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((default_scoped.protective_stop_default_pct - 0.080).abs() < 1e-12);
+        assert_eq!(default_scoped.max_protective_stop_pct, 0.0);
+        assert!((default_scoped.tradfi_min_stop_pct - 0.0025).abs() < 1e-12);
+        assert!((default_scoped.take_profit_atr_mult - 12.0).abs() < 1e-12);
+        assert!((default_scoped.take_profit_default_pct - 0.250).abs() < 1e-12);
+        assert_eq!(default_scoped.max_take_profit_pct, 0.0);
+        assert!((default_scoped.breakeven_trigger_r - 1.50).abs() < 1e-12);
+        assert_eq!(default_scoped.stagnation_time_stop_hours, 0.0);
+        assert!((default_scoped.stagnation_min_mfe_r - 0.40).abs() < 1e-12);
+        assert_eq!(default_scoped.stop_out_cooldown_sec, 14_400);
+        assert!(!default_scoped.partial_tp_1r_enabled);
+
+        // In-range overrides
+        let mut custom = ConfigMap::new();
+        custom.insert("tradfi_stop_atr_mult", "2.5");
+        custom.insert("tradfi_stop_default_pct", "0.015");
+        custom.insert("tradfi_max_stop_pct", "0.045");
+        custom.insert("tradfi_min_stop_pct", "0.0015");
+        custom.insert("tradfi_tp_atr_mult", "4.0");
+        custom.insert("tradfi_tp_default_pct", "0.035");
+        custom.insert("tradfi_max_tp_pct", "0.080");
+        custom.insert("tradfi_breakeven_trigger_r", "0.95");
+        custom.insert("tradfi_stagnation_time_stop_hours", "48.0");
+        custom.insert("tradfi_stop_out_cooldown_sec", "7200");
+        let parsed = RiskLimitsConfig::from_config_map(&custom);
+        assert!(!parsed.is_tradfi_sleeve_mode);
+        assert!((parsed.tradfi_stop_atr_mult - 2.5).abs() < 1e-12);
+        assert!((parsed.tradfi_stop_default_pct - 0.015).abs() < 1e-12);
+        assert!((parsed.tradfi_max_stop_pct - 0.045).abs() < 1e-12);
+        assert!((parsed.tradfi_min_stop_pct - 0.0015).abs() < 1e-12);
+        assert!((parsed.tradfi_tp_atr_mult - 4.0).abs() < 1e-12);
+        assert!((parsed.tradfi_tp_default_pct - 0.035).abs() < 1e-12);
+        assert!((parsed.tradfi_max_tp_pct - 0.080).abs() < 1e-12);
+        assert!((parsed.tradfi_breakeven_trigger_r - 0.95).abs() < 1e-12);
+        assert!((parsed.tradfi_stagnation_time_stop_hours - 48.0).abs() < 1e-12);
+        assert_eq!(parsed.tradfi_stop_out_cooldown_sec, 7200);
+
+        // Upper-bound clamping
+        let mut high_cfg = ConfigMap::new();
+        high_cfg.insert("tradfi_stop_atr_mult", "12.0");
+        high_cfg.insert("tradfi_stop_default_pct", "0.50");
+        high_cfg.insert("tradfi_max_stop_pct", "0.90");
+        high_cfg.insert("tradfi_min_stop_pct", "0.50");
+        high_cfg.insert("tradfi_tp_atr_mult", "30.0");
+        high_cfg.insert("tradfi_tp_default_pct", "0.90");
+        high_cfg.insert("tradfi_max_tp_pct", "0.95");
+        high_cfg.insert("tradfi_breakeven_trigger_r", "3.0");
+        high_cfg.insert("tradfi_stagnation_time_stop_hours", "500.0");
+        high_cfg.insert("tradfi_stop_out_cooldown_sec", "999999");
+        let high = RiskLimitsConfig::from_config_map(&high_cfg);
+        assert!((high.tradfi_stop_atr_mult - 6.0).abs() < 1e-12);
+        assert!((high.tradfi_stop_default_pct - 0.15).abs() < 1e-12);
+        assert!((high.tradfi_max_stop_pct - 0.25).abs() < 1e-12);
+        assert!((high.tradfi_min_stop_pct - 0.05).abs() < 1e-12);
+        assert!((high.tradfi_tp_atr_mult - 15.0).abs() < 1e-12);
+        assert!((high.tradfi_tp_default_pct - 0.30).abs() < 1e-12);
+        assert!((high.tradfi_max_tp_pct - 0.40).abs() < 1e-12);
+        assert!((high.tradfi_breakeven_trigger_r - 1.50).abs() < 1e-12);
+        assert!((high.tradfi_stagnation_time_stop_hours - 168.0).abs() < 1e-12);
+        assert_eq!(high.tradfi_stop_out_cooldown_sec, 86_400);
+
+        // Lower-bound clamping and garbage fallback
+        let mut low_cfg = ConfigMap::new();
+        low_cfg.insert("tradfi_stop_atr_mult", "0.1");
+        low_cfg.insert("tradfi_stop_default_pct", "0.0001");
+        low_cfg.insert("tradfi_max_stop_pct", "-0.05");
+        low_cfg.insert("tradfi_min_stop_pct", "0.00001");
+        low_cfg.insert("tradfi_tp_atr_mult", "0.2");
+        low_cfg.insert("tradfi_tp_default_pct", "0.0001");
+        low_cfg.insert("tradfi_max_tp_pct", "-0.1");
+        low_cfg.insert("tradfi_breakeven_trigger_r", "0.05");
+        low_cfg.insert("tradfi_stagnation_time_stop_hours", "-5.0");
+        low_cfg.insert("tradfi_stop_out_cooldown_sec", "-100");
+        let low = RiskLimitsConfig::from_config_map(&low_cfg);
+        assert!((low.tradfi_stop_atr_mult - 0.5).abs() < 1e-12);
+        assert!((low.tradfi_stop_default_pct - 0.003).abs() < 1e-12);
+        assert_eq!(low.tradfi_max_stop_pct, 0.0);
+        assert!((low.tradfi_min_stop_pct - 0.0005).abs() < 1e-12);
+        assert!((low.tradfi_tp_atr_mult - 1.0).abs() < 1e-12);
+        assert!((low.tradfi_tp_default_pct - 0.005).abs() < 1e-12);
+        assert_eq!(low.tradfi_max_tp_pct, 0.0);
+        assert!((low.tradfi_breakeven_trigger_r - 0.25).abs() < 1e-12);
+        assert_eq!(low.tradfi_stagnation_time_stop_hours, 0.0);
+        assert_eq!(low.tradfi_stop_out_cooldown_sec, 0);
+
+        let mut nan_cfg = ConfigMap::new();
+        nan_cfg.insert("tradfi_stop_atr_mult", "NaN");
+        nan_cfg.insert("tradfi_stop_out_cooldown_sec", "bad");
+        let fallback = RiskLimitsConfig::from_config_map(&nan_cfg);
+        assert!((fallback.tradfi_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert_eq!(fallback.tradfi_stop_out_cooldown_sec, 14_400);
+
+        // Serde backward compatibility when all TradFi keys are missing
+        let mut value = serde_json::to_value(RiskLimitsConfig::default()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        for key in [
+            "tradfi_stop_atr_mult",
+            "tradfi_stop_default_pct",
+            "tradfi_max_stop_pct",
+            "tradfi_min_stop_pct",
+            "tradfi_tp_atr_mult",
+            "tradfi_tp_default_pct",
+            "tradfi_max_tp_pct",
+            "tradfi_breakeven_trigger_r",
+            "tradfi_stagnation_time_stop_hours",
+            "tradfi_stop_out_cooldown_sec",
+            "is_tradfi_sleeve_mode",
+        ] {
+            assert!(obj.remove(key).is_some(), "missing serialized key {key}");
+        }
+        let deser: RiskLimitsConfig = serde_json::from_value(value).unwrap();
+        assert!(!deser.is_tradfi_sleeve_mode);
+        assert!((deser.tradfi_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((deser.tradfi_stop_default_pct - 0.080).abs() < 1e-12);
+        assert_eq!(deser.tradfi_max_stop_pct, 0.0);
+        assert!((deser.tradfi_min_stop_pct - 0.0025).abs() < 1e-12);
+        assert!((deser.tradfi_tp_atr_mult - 12.0).abs() < 1e-12);
+        assert!((deser.tradfi_tp_default_pct - 0.250).abs() < 1e-12);
+        assert_eq!(deser.tradfi_max_tp_pct, 0.0);
+        assert!((deser.tradfi_breakeven_trigger_r - 1.50).abs() < 1e-12);
+        assert_eq!(deser.tradfi_stagnation_time_stop_hours, 0.0);
+        assert_eq!(deser.tradfi_stop_out_cooldown_sec, 14_400);
+
+        // Explicit capped/stagnation override scoping via for_tradfi_sleeve()
+        let scoped = parsed.for_tradfi_sleeve();
+        assert!(scoped.is_tradfi_sleeve_mode);
+        assert!(!scoped.allow_sub_1r_tp);
+        assert!(!scoped.is_carry_pair_mode);
+        assert!((scoped.protective_stop_atr_mult - 2.5).abs() < 1e-12);
+        assert!((scoped.protective_stop_default_pct - 0.015).abs() < 1e-12);
+        assert!((scoped.max_protective_stop_pct - 0.045).abs() < 1e-12);
+        assert!((scoped.tradfi_min_stop_pct - 0.0015).abs() < 1e-12);
+        assert!((scoped.take_profit_atr_mult - 4.0).abs() < 1e-12);
+        assert!((scoped.take_profit_default_pct - 0.035).abs() < 1e-12);
+        assert!((scoped.max_take_profit_pct - 0.080).abs() < 1e-12);
+        assert!((scoped.breakeven_trigger_r - 0.95).abs() < 1e-12);
+        assert!((scoped.stagnation_time_stop_hours - 48.0).abs() < 1e-12);
+        assert!((scoped.stagnation_min_mfe_r - 0.40).abs() < 1e-12);
+        assert_eq!(scoped.stop_out_cooldown_sec, 7200);
+        assert!(!scoped.partial_tp_1r_enabled);
+        // Base remains unmutated
+        assert!(!parsed.is_tradfi_sleeve_mode);
+        assert!(parsed.partial_tp_1r_enabled);
+        assert!((parsed.protective_stop_atr_mult - 2.2).abs() < 1e-12);
+
+        // Non-finite / negative fields fall back cleanly in for_tradfi_sleeve() (preserving 0.0 uncapped & 0h stagnation)
+        let nan_scoped = RiskLimitsConfig {
+            tradfi_stop_atr_mult: f64::NAN,
+            tradfi_stop_default_pct: f64::INFINITY,
+            tradfi_max_stop_pct: f64::NEG_INFINITY,
+            tradfi_min_stop_pct: f64::NAN,
+            tradfi_tp_atr_mult: f64::NAN,
+            tradfi_tp_default_pct: f64::NAN,
+            tradfi_max_tp_pct: f64::NAN,
+            tradfi_breakeven_trigger_r: f64::NAN,
+            tradfi_stagnation_time_stop_hours: -5.0,
+            tradfi_stop_out_cooldown_sec: -42,
+            ..RiskLimitsConfig::default()
+        }
+        .for_tradfi_sleeve();
+        assert!(nan_scoped.is_tradfi_sleeve_mode);
+        assert!((nan_scoped.protective_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((nan_scoped.protective_stop_default_pct - 0.080).abs() < 1e-12);
+        assert_eq!(nan_scoped.max_protective_stop_pct, 0.0);
+        assert!((nan_scoped.tradfi_min_stop_pct - 0.0025).abs() < 1e-12);
+        assert!((nan_scoped.take_profit_atr_mult - 12.0).abs() < 1e-12);
+        assert!((nan_scoped.take_profit_default_pct - 0.250).abs() < 1e-12);
+        assert_eq!(nan_scoped.max_take_profit_pct, 0.0);
+        assert!((nan_scoped.breakeven_trigger_r - 1.50).abs() < 1e-12);
+        assert_eq!(nan_scoped.stagnation_time_stop_hours, 0.0);
+        assert_eq!(nan_scoped.stop_out_cooldown_sec, 0);
     }
 }

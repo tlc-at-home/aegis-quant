@@ -1,6 +1,6 @@
-# Aegis Quant `v3.0.0` — Live Read-Only Mainnet `PAPER` Trial Runbook
+# Aegis Quant `v3.1.0` — Live Read-Only Mainnet `PAPER` Trial Runbook
 
-This runbook configures an isolated `v3.0.0` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
+This runbook configures an isolated `v3.1.0` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
 
 ---
 
@@ -13,7 +13,7 @@ In `PAPER` mode with `paper_market_data_source = 'mainnet'`, Aegis Quant enforce
 - **User WS disabled:** `HyperliquidWsManager` forces an empty wallet in `PAPER` mode, even if `wallet_address` exists in `system_config`.
 - **Local paper accounting:** Fills, stops, take-profits, and hourly funding accrual run locally in MariaDB (`aegis_paper`). Live L2 spread, depth, oracle, and single-shot walk-cost entry gates remain active.
 
-### Build the `v3.0.0` Release Binary
+### Build the `v3.1.0` Release Binary
 
 Run this command from the repository root. Always set `CARGO_TARGET_DIR` so build artifacts do not fill `/tmp`:
 
@@ -21,7 +21,7 @@ Run this command from the repository root. Always set `CARGO_TARGET_DIR` so buil
 CARGO_TARGET_DIR="$PWD/target" cargo build --release --workspace --locked
 ```
 
-Confirm the binary version prints `3.0.0`:
+Confirm the binary version prints `3.1.0`:
 
 ```bash
 ./target/release/aegis-quant --version
@@ -101,7 +101,7 @@ AEGIS_DB_URL="${AEGIS_PAPER_DB_URL}" \
 
 ---
 
-## 4. Configure Mainnet `PAPER` Mode & Apply a `v3.0.0` Profile
+## 4. Configure Mainnet `PAPER` Mode & Apply a `v3.1.0` Profile
 
 ### 4.1 Apply Paper Runtime Settings
 
@@ -326,7 +326,7 @@ curl -sS http://127.0.0.1:8001/api/v1/health | jq '{
 
 Expected values:
 - `status`: `"ok"`
-- `platform_version`: `"3.0.0"`
+- `platform_version`: `"3.1.0"`
 - `database_name`: `"aegis_paper"`
 - `execution_mode`: `"PAPER"`
 - `tables_count`: `11`
@@ -464,9 +464,9 @@ Reference 365-day Hyperliquid Mainnet backtest results (`aegis-backtest`, `$10,0
 | **Native-40** | `v2.2.2_baseline` | `-10.77%` | `-2.36` | `11.68%` | `-25.71%` | `-5.33` | — |
 | **Native-40** | `v3-meds1-diversified` (`MedS1_pos6_cap75_k2`) | **`+69.77%`** | **`+2.29`** | **`10.58%`** | **`+48.88%`** | **`+1.82`** | `+86.78%` (`SR +2.64`) |
 
-### 7.2 HIP-3 `xyz` TradFi Sleeve (`S5`) Empirical Backtest Validation
+### 7.2 Historical `v3.0.0` HIP-3 `xyz` (`S5`) Empirical Backtest Validation
 
-All S5 results below ran in the `v3.0.0` release `aegis-quant` binary (`aegis-backtest`, 45-key `StrategyProfile`, `--trials 25`) on 365-day Hyperliquid Mainnet `4h` datasets (`XYZ-22` and `Combined-62`, `$10,000` starting equity, real hourly funding, depth-based slippage, Wood fees):
+All historical S5 results below ran in the earlier `v3.0.0` `aegis-quant` binary (pre-`trend_carry` / `$15M` OI default) (`aegis-backtest`, 45-key `StrategyProfile`, `--trials 25`) on 365-day Hyperliquid Mainnet `4h` datasets (`XYZ-22` and `Combined-62`, `$10,000` starting equity, real hourly funding, depth-based slippage, Wood fees):
 
 #### Full 365-Day + `1x / 2x / 3x` Cost Stress (`--cost-stress-suite`)
 
@@ -496,6 +496,17 @@ All S5 results below ran in the `v3.0.0` release `aegis-quant` binary (`aegis-ba
 
 - **Primary recommended profile (`v3-meds1-diversified`):** Outperforms `v3-meds1-with-xyz` across every metric (`+61.82%` to `+72.41%`, `Sharpe +2.05` to `+2.39`, `MaxDD 10.15%–10.78%` across 1x–3x cost stress on `Combined-62`). On 6-fold OOS, `Combined-62` `v3-meds1-diversified` matched `Native-40` bit-for-bit (`+48.88%`, `MeanSR +1.82`, `PF 1.42`, `4/6` winning folds), confirming clean HIP-3 TradFi isolation when `enable_hip3_xyz_tradfi = false`.
 - **Opt-in experimental paper-trial profile (`v3-meds1-with-xyz`):** Standalone `XYZ-22` S5 signal exits (`CLOSE + FLIP + REDUCE + TP`) earned **`+$1,325.24`** (`65.0%` win rate across `871` exits, plus `$+90.3` funding), and 6-fold OOS finished near breakeven (`-0.74%`, `PF 1.01`, `3/6` winning folds). However, pairing a 1d mean-reversion sleeve with `v3-meds1-with-xyz`'s wide `5.0 ATR` crypto trend stops and disabled early-loser invalidation produced `105` tail stop-outs (`-$2,089.69`) and negative full-year standalone return (`-7.64%` at 1x, `-8.39%` at 3x), dragging `Combined-62` OOS down to `-1.98%`. Keep `enable_hip3_xyz_tradfi = false` in production and run `v3-meds1-with-xyz` strictly in isolated `PAPER` trials until dedicated tighter TradFi stop rules are validated.
+
+### 7.3 `v3.1.0` Validated `C62 Opt1` (`trend_carry`, `$15M` OI Default) Results
+
+In `v3.1.0`, `v3-meds1-with-xyz` (`s1_carry_mom_budget = 0.88`, `s5_tradfi_budget = 0.12`, `tradfi_max_positions = 3`, `max_open_positions = 6`, `max_single_asset_weight = 0.18`), `tradfi_signal_mode = trend_carry`, `tradfi_min_open_interest_usdc = 15000000.0` default, 21 zero-DDL `tradfi_*` keys, Round 4 cross-sleeve isolation, and the 7d/`5%` S5 drawdown brake passed all 5 Mainnet gates (`365d` `4h`, `$10,000` equity, `--trials 25`, Wood fees):
+
+| Config | 1x Return / SR / MaxDD | 1x S5 Attr (Tr / WR) | 2x / 3x Return (S5) | 6-Fold OOS / MeanSR / WorstDD | OOS S5 (Wins) |
+| --- | --- | --- | --- | --- | --- |
+| **Gate 1 Pure Crypto** (`v3-meds1-diversified`, bit-exact) | `+34.17%` / `1.43` / `12.10%` | `$+0.00` (`0`) | `+19.85%` / `+35.19%` | `+23.76%` / `0.92` / `11.28%` | `$+0.00` (`4/6`) |
+| **`C62 Opt1`** (`v3-meds1-with-xyz`, `$15M` OI default) | **`+46.02%` / `1.75` / `10.56%`** | **`+$825.49`** (`251` / `45.4%`) | `+24.48%` (`+$695.36`) / `+22.03%` (`+$638.97`) | **`+40.71%` / `1.46` / `9.13%`** | **`+$419.45`** (`5/6`, positive in all 6 folds) |
+
+*Note: Existing databases previously seeded with `tradfi_min_open_interest_usdc = 100000.0` should explicitly set `tradfi_min_open_interest_usdc = 15000000.0` (or preview `config sync-roadmap --dry-run`) because `config apply-profile` only updates the 45-key `StrategyProfile` table.*
 
 ---
 

@@ -51,6 +51,8 @@ impl RiskTierLeverageExt for RiskTier {
 pub struct HysteresisConfig {
     pub min_rebalance_delta_weight: f64,
     pub early_loser_invalidation_enabled: bool,
+    #[serde(default)]
+    pub tradfi_early_loser_invalidation_enabled: bool,
     #[serde(default = "default_early_loser_r0_mult")]
     pub early_loser_r0_mult: f64,
     #[serde(default = "default_early_loser_max_loss_pct")]
@@ -90,6 +92,7 @@ impl Default for HysteresisConfig {
         Self {
             min_rebalance_delta_weight: 0.025,
             early_loser_invalidation_enabled: true,
+            tradfi_early_loser_invalidation_enabled: false,
             early_loser_r0_mult: 0.25,
             early_loser_max_loss_pct: 0.009,
             s1_reversal_mom_threshold: 0.08,
@@ -514,6 +517,8 @@ pub struct AllocatorConfig {
     pub neutral_long_weight_mult: f64,
     #[serde(default = "default_signal_exit_confirm_bars")]
     pub signal_exit_confirm_bars: u32,
+    #[serde(default = "default_tradfi_signal_exit_confirm_bars")]
+    pub tradfi_signal_exit_confirm_bars: u32,
     #[serde(default)]
     pub suppress_direct_flips: bool,
     #[serde(default = "default_one")]
@@ -664,6 +669,10 @@ fn default_signal_exit_confirm_bars() -> u32 {
     1
 }
 
+fn default_tradfi_signal_exit_confirm_bars() -> u32 {
+    2
+}
+
 fn default_one() -> f64 {
     1.0
 }
@@ -698,6 +707,7 @@ impl Default for AllocatorConfig {
             chop_short_weight_mult: 0.65,
             neutral_long_weight_mult: 0.65,
             signal_exit_confirm_bars: 1,
+            tradfi_signal_exit_confirm_bars: 2,
             suppress_direct_flips: false,
             max_net_exposure_ratio_of_gross: 1.0,
             solo_s1_max_weight: 0.0,
@@ -780,6 +790,9 @@ impl AllocatorConfig {
                 .get_f64("neutral_long_weight_mult", 0.65)
                 .clamp(0.0, 1.0),
             signal_exit_confirm_bars: cfg.get_i64("signal_exit_confirm_bars", 1).clamp(1, 5) as u32,
+            tradfi_signal_exit_confirm_bars: cfg
+                .get_i64("tradfi_signal_exit_confirm_bars", 2)
+                .clamp(1, 5) as u32,
             suppress_direct_flips: cfg.get_bool("suppress_direct_flips", false),
             max_net_exposure_ratio_of_gross: cfg
                 .get_f64("max_net_exposure_ratio_of_gross", 1.0)
@@ -806,6 +819,8 @@ impl AllocatorConfig {
                 min_rebalance_delta_weight,
                 early_loser_invalidation_enabled: cfg
                     .get_bool("early_loser_invalidation_enabled", true),
+                tradfi_early_loser_invalidation_enabled: cfg
+                    .get_bool("tradfi_early_loser_invalidation_enabled", false),
                 early_loser_r0_mult: cfg.get_f64("early_loser_r0_mult", 0.25).clamp(0.05, 1.0),
                 early_loser_max_loss_pct: cfg
                     .get_f64("early_loser_max_loss_pct", 0.009)
@@ -1084,7 +1099,12 @@ fn apply_held_exit_hysteresis(
 
     let short_flush_emergency = !input.is_tradfi_leg
         && ((input.cur_w < 0.0 && input.is_downward_flush) || input.s3_flush_atr_mult <= -3.5);
-    let base_emergency = input.counter_regime_held || short_flush_emergency;
+    let tradfi_shock_emergency = cfg.tradfi_early_loser_invalidation_enabled
+        && input.is_tradfi_leg
+        && ((input.cur_w > 0.0 && input.s3_flush_atr_mult <= -2.5)
+            || (input.cur_w < 0.0 && input.s3_flush_atr_mult >= 2.5));
+    let base_emergency =
+        input.counter_regime_held || short_flush_emergency || tradfi_shock_emergency;
 
     let min_delta = cfg.min_rebalance_delta_weight.max(1e-4);
     let min_hold_band = (min_delta * 0.5).max(1e-3);
@@ -1102,14 +1122,19 @@ fn apply_held_exit_hysteresis(
         cfg.early_loser_r0_mult,
         cfg.early_loser_max_loss_pct,
     );
+    let eff_early_loser = if input.is_tradfi_leg {
+        cfg.tradfi_early_loser_invalidation_enabled
+    } else {
+        cfg.early_loser_invalidation_enabled
+    };
     let is_neutral_pair_leg = input.is_chop_leg || input.is_carry_leg;
     let is_loser = !is_neutral_pair_leg
-        && cfg.early_loser_invalidation_enabled
+        && eff_early_loser
         && input.unrealized_pnl_pct.is_finite()
         && input.unrealized_pnl_pct <= loser_thresh;
     let pair_exit_flat = is_neutral_pair_leg && input.w_s3.abs() <= 1e-6;
     let is_winner = !pair_exit_flat
-        && cfg.early_loser_invalidation_enabled
+        && eff_early_loser
         && input.unrealized_pnl_pct.is_finite()
         && input.unrealized_pnl_pct >= 0.005;
 
@@ -1130,11 +1155,13 @@ fn apply_held_exit_hysteresis(
         if is_loser {
             let hard_invalidated = (input.s2_trend_alignment < 0
                 && input.s1_mom_score <= -rev_thresh)
+                || (input.is_tradfi_leg && input.tradfi_composite_score <= -rev_thresh)
                 || input.counter_regime_held
                 || input.unrealized_pnl_pct <= loser_thresh * 1.75;
             let soft_invalidated = (input.s2_trend_alignment <= 0 && input.s1_mom_score < 0.0)
                 || input.s2_trend_alignment < 0
-                || input.s1_mom_score <= -loser_mom_thresh;
+                || input.s1_mom_score <= -loser_mom_thresh
+                || (input.is_tradfi_leg && input.tradfi_composite_score < 0.0);
             if hard_invalidated || soft_invalidated {
                 let exit_w = if input.unblocked_scaled_weight > 0.0 {
                     0.0
@@ -1186,11 +1213,13 @@ fn apply_held_exit_hysteresis(
         if is_loser {
             let hard_invalidated = (input.s2_trend_alignment > 0
                 && input.s1_mom_score >= rev_thresh)
+                || (input.is_tradfi_leg && input.tradfi_composite_score >= rev_thresh)
                 || input.counter_regime_held
                 || input.unrealized_pnl_pct <= loser_thresh * 1.75;
             let soft_invalidated = (input.s2_trend_alignment >= 0 && input.s1_mom_score > 0.0)
                 || input.s2_trend_alignment > 0
-                || input.s1_mom_score >= loser_mom_thresh;
+                || input.s1_mom_score >= loser_mom_thresh
+                || (input.is_tradfi_leg && input.tradfi_composite_score > 0.0);
             if hard_invalidated || soft_invalidated {
                 let exit_w = if input.unblocked_scaled_weight < 0.0 {
                     0.0
@@ -1565,6 +1594,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
         regime_blocked: bool,
         overextended_blocked: bool,
         range_bottom_blocked: bool,
+        is_tradfi_asset: bool,
         event_trigger: Option<String>,
     }
 
@@ -1642,8 +1672,10 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
                 beta_num += raw.abs() * beta;
                 beta_den += raw.abs();
             }
-            vol_num += raw.abs() * vol;
-            vol_den += raw.abs();
+            if !is_tradfi_sig {
+                vol_num += raw.abs() * vol;
+                vol_den += raw.abs();
+            }
         }
         pre_drafts.push(PreDraft {
             w_s1,
@@ -1820,6 +1852,13 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
         }
     }
 
+    let tradfi_slot_w = if cfg.tradfi_sleeve.budget.is_finite() && cfg.tradfi_sleeve.budget > 0.0 {
+        (cfg.tradfi_sleeve.budget * lev_mult) / (cfg.tradfi_sleeve.max_positions.max(1) as f64)
+    } else {
+        0.04
+    };
+    let tradfi_min_delta = eff_min_delta.min((tradfi_slot_w * 0.25).max(0.005));
+
     for (asset, pre) in assets.iter().zip(pre_drafts) {
         let s1 = s1_map.get(&asset.id);
         let s2 = s2_map.get(&asset.id);
@@ -1843,6 +1882,11 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
         let is_tradfi_sig = pre.is_tradfi_sig;
         let is_tradfi_asset =
             is_tradfi_sig || is_hip3_tradfi_coin(&asset.coin) || is_hip3_tradfi_coin(&asset.symbol);
+        let asset_min_delta = if is_tradfi_asset {
+            tradfi_min_delta
+        } else {
+            eff_min_delta
+        };
         let is_btc_hedge_leg = pre.is_btc_hedge_leg;
         let w_s1 = pre.w_s1;
         let w_s2 = pre.w_s2;
@@ -1892,9 +1936,14 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
             cfg.hysteresis.early_loser_r0_mult,
             cfg.hysteresis.early_loser_max_loss_pct,
         );
+        let eff_early_loser = if is_tradfi_asset {
+            cfg.hysteresis.tradfi_early_loser_invalidation_enabled
+        } else {
+            cfg.hysteresis.early_loser_invalidation_enabled
+        };
         let is_loser = !is_chop_leg
             && !is_carry_leg
-            && cfg.hysteresis.early_loser_invalidation_enabled
+            && eff_early_loser
             && ctx.unrealized_pnl_pct.is_finite()
             && ctx.unrealized_pnl_pct <= loser_thresh;
 
@@ -1960,7 +2009,8 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
         };
 
         let raw_combined_weight = round_dp(w_s1 + w_s2 + w_s3, 4);
-        let unblocked_scaled_weight = round_dp(raw_combined_weight * lev_mult * vol_mult, 4);
+        let eff_vol_mult = if is_tradfi_asset { 1.0 } else { vol_mult };
+        let unblocked_scaled_weight = round_dp(raw_combined_weight * lev_mult * eff_vol_mult, 4);
 
         let in_cooldown = cooldown_ids.contains(&asset.id)
             || cooldown_symbols.contains(&asset.symbol.to_ascii_uppercase());
@@ -2025,14 +2075,20 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
             s3_flush_atr_mult,
         };
         let (mut effective_desired_weight, mut hysteresis_held, emergency_exit_bypass) =
-            apply_held_exit_hysteresis(&hyst_input, &hyst_cfg);
+            if is_tradfi_asset {
+                let mut asset_hyst_cfg = hyst_cfg;
+                asset_hyst_cfg.min_rebalance_delta_weight = asset_min_delta;
+                apply_held_exit_hysteresis(&hyst_input, &asset_hyst_cfg)
+            } else {
+                apply_held_exit_hysteresis(&hyst_input, &hyst_cfg)
+            };
 
         // Defense-in-depth Breadth Regime Gate (`P1-Strat`) + unconfirmed macro regime flip gate:
         // NEVER blocks CLOSE or REDUCE! Bypassed by delta-neutral carry pairs and HIP-3 TradFi S5.
         let mut regime_blocked = false;
         let apply_side_block = |desired: f64, block_dir: f64, blocked_flag: &mut bool| -> f64 {
             if cur_w.abs() < 1e-4 && desired * block_dir > 0.0 {
-                if desired.abs() >= eff_min_delta {
+                if desired.abs() >= asset_min_delta {
                     *blocked_flag = true;
                 }
                 0.0
@@ -2040,7 +2096,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
                 // Opposite-side held position flipping into blocked direction -> CLOSE instead of FLIP
                 0.0
             } else if cur_w * block_dir > 0.0 && desired * block_dir > cur_w * block_dir {
-                if (desired - cur_w).abs() >= eff_min_delta {
+                if (desired - cur_w).abs() >= asset_min_delta {
                     *blocked_flag = true;
                 }
                 cur_w
@@ -2176,7 +2232,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
                 );
             if ext_24h || ext_atr || ext_72h {
                 if cur_w.abs() < 1e-4 {
-                    if capped_single.abs() >= eff_min_delta {
+                    if capped_single.abs() >= asset_min_delta {
                         overextended_blocked = true;
                     }
                     capped_single = 0.0;
@@ -2204,7 +2260,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
             && cur_w.abs() <= max_single + 1e-9
             && capped_single * cur_w > 0.0
             && capped_single.abs() < cur_w.abs()
-            && (capped_single - cur_w).abs() >= eff_min_delta
+            && (capped_single - cur_w).abs() >= asset_min_delta
         {
             let min_reduce_edge = min_reduce_breakeven_edge_pct(
                 hyst_cfg.maker_fee_bps,
@@ -2219,7 +2275,11 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
         }
 
         // Lever N2: multi-bar confirmation for non-emergency ACTION_CLOSE (with mandatory R13-S1 bypass).
-        let confirm_bars = cfg.signal_exit_confirm_bars.clamp(1, 5);
+        let confirm_bars = if is_tradfi_asset {
+            cfg.tradfi_signal_exit_confirm_bars.clamp(1, 5)
+        } else {
+            cfg.signal_exit_confirm_bars.clamp(1, 5)
+        };
         if cur_w.abs() < 1e-4 || confirm_bars <= 1 {
             exit_confirm_by_asset.remove(&asset.id);
         } else {
@@ -2229,7 +2289,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
                 effective_desired_weight,
                 in_cooldown,
                 regime_blocked,
-                eff_min_delta,
+                asset_min_delta,
             );
             if tentative_action == ACTION_CLOSE && !emergency_exit_bypass {
                 let bar_ts = bar_ts_by_asset.get(&asset.id).copied().unwrap_or(0);
@@ -2284,6 +2344,7 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
             regime_blocked,
             overextended_blocked,
             range_bottom_blocked,
+            is_tradfi_asset,
             event_trigger,
         });
     }
@@ -2300,8 +2361,11 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
             for d in &drafts {
                 let is_special = matches!(
                     d.event_trigger.as_deref(),
-                    Some(TRIGGER_CARRY_PAIR) | Some(TRIGGER_CHOP_CARRY_RV_PAIR)
-                );
+                    Some(TRIGGER_CARRY_PAIR)
+                        | Some(TRIGGER_CHOP_CARRY_RV_PAIR)
+                        | Some(TRIGGER_TRADFI_REV_CARRY)
+                ) || is_hip3_tradfi_coin(&d.asset.coin)
+                    || is_hip3_tradfi_coin(&d.asset.symbol);
                 if !is_special
                     && d.current_weight.abs() >= 1e-4
                     && d.capped_single_weight.abs() >= 1e-4
@@ -2315,8 +2379,11 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
                 .filter(|(_, d)| {
                     let is_special = matches!(
                         d.event_trigger.as_deref(),
-                        Some(TRIGGER_CARRY_PAIR) | Some(TRIGGER_CHOP_CARRY_RV_PAIR)
-                    );
+                        Some(TRIGGER_CARRY_PAIR)
+                            | Some(TRIGGER_CHOP_CARRY_RV_PAIR)
+                            | Some(TRIGGER_TRADFI_REV_CARRY)
+                    ) || is_hip3_tradfi_coin(&d.asset.coin)
+                        || is_hip3_tradfi_coin(&d.asset.symbol);
                     !is_special
                         && d.current_weight.abs() < 1e-4
                         && d.capped_single_weight.abs() >= 1e-4
@@ -2359,17 +2426,30 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
         }
     }
 
+    let non_tradfi_count = drafts
+        .iter()
+        .filter(|d| !is_hip3_tradfi_coin(&d.asset.coin) && !is_hip3_tradfi_coin(&d.asset.symbol))
+        .count();
     let prune_cap = cfg.max_open_positions.saturating_add(6).max(12);
-    if drafts.len() > prune_cap {
+    if non_tradfi_count > prune_cap {
         let mut keep_ids: HashSet<i64> = HashSet::new();
         for d in &drafts {
-            if d.current_weight.abs() >= 1e-4 && d.capped_single_weight.abs() >= 1e-4 {
+            if !is_hip3_tradfi_coin(&d.asset.coin)
+                && !is_hip3_tradfi_coin(&d.asset.symbol)
+                && d.current_weight.abs() >= 1e-4
+                && d.capped_single_weight.abs() >= 1e-4
+            {
                 keep_ids.insert(d.asset.id);
             }
         }
         let mut ranked: Vec<(i64, f64, f64, f64)> = drafts
             .iter()
-            .filter(|d| !keep_ids.contains(&d.asset.id) && d.capped_single_weight.abs() > 1e-6)
+            .filter(|d| {
+                !is_hip3_tradfi_coin(&d.asset.coin)
+                    && !is_hip3_tradfi_coin(&d.asset.symbol)
+                    && !keep_ids.contains(&d.asset.id)
+                    && d.capped_single_weight.abs() > 1e-6
+            })
             .map(|d| {
                 (
                     d.asset.id,
@@ -2392,11 +2472,42 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
             keep_ids.insert(id);
         }
         for d in &mut drafts {
-            if !keep_ids.contains(&d.asset.id) {
+            if !is_hip3_tradfi_coin(&d.asset.coin)
+                && !is_hip3_tradfi_coin(&d.asset.symbol)
+                && !keep_ids.contains(&d.asset.id)
+            {
                 d.capped_single_weight = 0.0;
                 d.w_s1 = 0.0;
                 d.w_s2 = 0.0;
                 d.w_s3 = 0.0;
+            }
+        }
+    }
+
+    if cfg.tradfi_sleeve.enabled {
+        let tradfi_budget_cap = if cfg.tradfi_sleeve.budget.is_finite() {
+            cfg.tradfi_sleeve.budget.clamp(0.0, 1.50) * lev_mult
+        } else {
+            0.0
+        };
+        let tradfi_gross: f64 = drafts
+            .iter()
+            .filter(|d| {
+                is_hip3_tradfi_coin(&d.asset.coin)
+                    || is_hip3_tradfi_coin(&d.asset.symbol)
+                    || d.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY)
+            })
+            .map(|d| d.capped_single_weight.abs())
+            .sum();
+        if tradfi_gross > tradfi_budget_cap + 1e-9 && tradfi_gross > 1e-8 {
+            let tradfi_scale = (tradfi_budget_cap / tradfi_gross).clamp(0.0, 1.0);
+            for d in &mut drafts {
+                if is_hip3_tradfi_coin(&d.asset.coin)
+                    || is_hip3_tradfi_coin(&d.asset.symbol)
+                    || d.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY)
+                {
+                    d.capped_single_weight *= tradfi_scale;
+                }
             }
         }
     }
@@ -2480,13 +2591,18 @@ pub(crate) fn allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
         let w_s1_scaled = round_dp(d.w_s1 * eff_sleeve_scale, 4);
         let w_s2_scaled = round_dp(d.w_s2 * eff_sleeve_scale, 4);
         let w_s3_scaled = round_dp(d.w_s3 * eff_sleeve_scale, 4);
+        let action_min_delta = if d.is_tradfi_asset {
+            tradfi_min_delta
+        } else {
+            eff_min_delta
+        };
         let mut rebalance_action = classify_rebalance_action_with_gates(
             d.current_weight,
             target_weight,
             d.effective_desired_weight,
             d.in_cooldown,
             d.regime_blocked,
-            eff_min_delta,
+            action_min_delta,
         );
         if rebalance_action == ACTION_HOLD
             && d.current_weight.abs() < 1e-4
@@ -6161,5 +6277,862 @@ mod tests {
         // Held xyz:GOLD is NOT forced closed by BearContraction
         assert!((by_id[&103].target_weight - 0.12).abs() < 1e-6);
         assert_eq!(by_id[&103].rebalance_action, ACTION_HOLD);
+    }
+
+    #[test]
+    fn test_tradfi_early_loser_invalidation_independent_of_crypto_and_shock_emergency() {
+        let btc = test_asset(1, 50_000_000.0);
+        let mut nvda = test_asset(101, 25_000_000.0);
+        nvda.coin = "xyz:NVDA".to_string();
+        nvda.symbol = "xyz:NVDA-USDC".to_string();
+        let mut gold = test_asset(102, 20_000_000.0);
+        gold.coin = "xyz:GOLD".to_string();
+        gold.symbol = "xyz:GOLD-USDC".to_string();
+        let mut oil = test_asset(103, 20_000_000.0);
+        oil.coin = "xyz:BRENTOIL".to_string();
+        oil.symbol = "xyz:BRENTOIL-USDC".to_string();
+
+        let s1_map = HashMap::from([(
+            1,
+            CarryMomentumMetrics {
+                asset_id: 1,
+                symbol: btc.symbol.clone(),
+                annualized_vol: 0.50,
+                market_beta: 1.0,
+                s1_mom_score: -0.04,
+                s1_carry_score: 0.05,
+                w_s1_carry_mom: 0.0,
+                passes_quality: true,
+            },
+        )]);
+        let s3_map = HashMap::from([
+            (
+                101,
+                EventReversionMetrics {
+                    asset_id: 101,
+                    symbol: nvda.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            ),
+            (
+                102,
+                EventReversionMetrics {
+                    asset_id: 102,
+                    symbol: gold.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            ),
+            (
+                103,
+                EventReversionMetrics {
+                    asset_id: 103,
+                    symbol: oil.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: -2.75, // triggers tradfi_shock_emergency on held LONG
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        let held = HashMap::from([
+            (
+                1,
+                HeldPositionContext {
+                    current_weight: 0.12,
+                    unrealized_pnl_pct: -0.008, // loser, but crypto early_loser_invalidation_enabled=false
+                    entry_r0_pct: 0.02,
+                    ..Default::default()
+                },
+            ),
+            (
+                101,
+                HeldPositionContext {
+                    current_weight: 0.05,
+                    unrealized_pnl_pct: -0.008,
+                    entry_r0_pct: 0.02,
+                    ..Default::default()
+                },
+            ),
+            (
+                102,
+                HeldPositionContext {
+                    current_weight: -0.05,
+                    unrealized_pnl_pct: -0.008,
+                    entry_r0_pct: 0.02,
+                    ..Default::default()
+                },
+            ),
+            (
+                103,
+                HeldPositionContext {
+                    current_weight: 0.05,
+                    unrealized_pnl_pct: 0.001, // non-loser, but shock <= -2.5 bypasses confirm_bars=2
+                    entry_r0_pct: 0.02,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let s5_comp = HashMap::from([
+            (101, -0.04), // held long soft-invalidated (< 0.0)
+            (102, 0.04),  // held short soft-invalidated (> 0.0)
+            (103, 0.02),  // below sup_thresh, shock emergency closes immediately
+        ]);
+
+        let mut cfg = AllocatorConfig {
+            signal_exit_confirm_bars: 2,
+            tradfi_signal_exit_confirm_bars: 1,
+            ..AllocatorConfig::default()
+        };
+        cfg.hysteresis.early_loser_invalidation_enabled = false;
+        cfg.hysteresis.tradfi_early_loser_invalidation_enabled = true;
+        cfg.tradfi_sleeve.enabled = true;
+
+        let mut exit_confirm = HashMap::new();
+        let bar_ts = HashMap::from([(1, 1000), (101, 1000), (102, 1000), (103, 1000)]);
+        let out = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[btc.clone(), nvda.clone(), gold.clone(), oil.clone()],
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut exit_confirm,
+            None,
+            None,
+            Some(&s5_comp),
+        );
+        let by_id: HashMap<i64, &SleeveSignalInput> = out.iter().map(|s| (s.asset_id, s)).collect();
+
+        // Crypto loser stays held (early_loser_invalidation_enabled = false & confirm_bars = 2)
+        assert_eq!(by_id[&1].rebalance_action, ACTION_HOLD);
+        assert!(by_id[&1].target_weight > 0.0);
+
+        // TradFi losers & shock emergency close immediately on bar 1!
+        assert_eq!(by_id[&101].rebalance_action, ACTION_CLOSE);
+        assert_eq!(by_id[&101].target_weight, 0.0);
+        assert_eq!(by_id[&102].rebalance_action, ACTION_CLOSE);
+        assert_eq!(by_id[&102].target_weight, 0.0);
+        assert_eq!(by_id[&103].rebalance_action, ACTION_CLOSE);
+        assert_eq!(by_id[&103].target_weight, 0.0);
+
+        // Even with tradfi_signal_exit_confirm_bars = 2, hard invalidation (<= -rev_thresh) and
+        // tradfi_shock_emergency (<= -2.5 ATR) bypass confirm_bars on bar 1!
+        cfg.tradfi_signal_exit_confirm_bars = 2;
+        let s5_comp_hard = HashMap::from([
+            (101, -0.10), // hard-invalidated (<= -0.08)
+            (102, 0.10),  // hard-invalidated (>= 0.08)
+            (103, 0.02),  // shock emergency
+        ]);
+        let mut exit_confirm_hard = HashMap::new();
+        let out_hard = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[btc, nvda, gold, oil],
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut exit_confirm_hard,
+            None,
+            None,
+            Some(&s5_comp_hard),
+        );
+        let hard_by_id: HashMap<i64, &SleeveSignalInput> =
+            out_hard.iter().map(|s| (s.asset_id, s)).collect();
+        assert_eq!(hard_by_id[&101].rebalance_action, ACTION_CLOSE);
+        assert_eq!(hard_by_id[&102].rebalance_action, ACTION_CLOSE);
+        assert_eq!(hard_by_id[&103].rebalance_action, ACTION_CLOSE);
+    }
+
+    #[test]
+    fn test_tradfi_confirm_bars_1_while_crypto_confirm_bars_2() {
+        let btc = test_asset(1, 50_000_000.0);
+        let mut nvda = test_asset(101, 25_000_000.0);
+        nvda.coin = "xyz:NVDA".to_string();
+        nvda.symbol = "xyz:NVDA-USDC".to_string();
+
+        let s1_map = HashMap::from([(
+            1,
+            CarryMomentumMetrics {
+                asset_id: 1,
+                symbol: btc.symbol.clone(),
+                annualized_vol: 0.50,
+                market_beta: 1.0,
+                s1_mom_score: 0.0,
+                s1_carry_score: 0.0,
+                w_s1_carry_mom: 0.0,
+                passes_quality: true,
+            },
+        )]);
+        let s3_map = HashMap::from([(
+            101,
+            EventReversionMetrics {
+                asset_id: 101,
+                symbol: nvda.symbol.clone(),
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: 0.0,
+                w_s3_event_reversion: 0.0,
+                event_trigger: None,
+                passes_quality: true,
+            },
+        )]);
+        let held = HashMap::from([
+            (
+                1,
+                HeldPositionContext {
+                    current_weight: 0.12,
+                    unrealized_pnl_pct: 0.001, // neutral band, not loser/winner
+                    ..Default::default()
+                },
+            ),
+            (
+                101,
+                HeldPositionContext {
+                    current_weight: 0.05,
+                    unrealized_pnl_pct: 0.001,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let s5_comp = HashMap::from([(101, 0.0)]);
+
+        let mut cfg = AllocatorConfig {
+            signal_exit_confirm_bars: 2,
+            tradfi_signal_exit_confirm_bars: 1,
+            ..AllocatorConfig::default()
+        };
+        cfg.tradfi_sleeve.enabled = true;
+
+        let mut exit_confirm = HashMap::new();
+        let bar_ts1 = HashMap::from([(1, 1000), (101, 1000)]);
+        let out1 = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[btc.clone(), nvda.clone()],
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut exit_confirm,
+            None,
+            None,
+            Some(&s5_comp),
+        );
+        let b1: HashMap<i64, &SleeveSignalInput> = out1.iter().map(|s| (s.asset_id, s)).collect();
+        assert_eq!(b1[&1].rebalance_action, ACTION_HOLD, "Crypto waits 2 bars");
+        assert_eq!(
+            b1[&101].rebalance_action, ACTION_CLOSE,
+            "TradFi closes on bar 1"
+        );
+
+        // Bar 2: crypto confirms close
+        let bar_ts2 = HashMap::from([(1, 2000), (101, 2000)]);
+        let out2 = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[btc, nvda],
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts2,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut exit_confirm,
+            None,
+            None,
+            Some(&s5_comp),
+        );
+        let b2: HashMap<i64, &SleeveSignalInput> = out2.iter().map(|s| (s.asset_id, s)).collect();
+        assert_eq!(b2[&1].rebalance_action, ACTION_CLOSE);
+    }
+
+    #[test]
+    fn test_tradfi_allocator_isolation_vol_corr_prune_cap_and_tradfi_budget() {
+        // 1. vol_num/vol_den isolation + corr_cluster isolation + prune_cap isolation + TradFi budget cap
+        let mut assets = Vec::new();
+        let mut s1_map = HashMap::new();
+        // 14 crypto assets (> prune_cap=12 when max_open_positions=6), all with annualized_vol=0.60
+        for i in 1..=14_i64 {
+            let a = test_asset(i, 50_000_000.0 - (i as f64) * 1_000_000.0);
+            s1_map.insert(
+                i,
+                CarryMomentumMetrics {
+                    asset_id: i,
+                    symbol: a.symbol.clone(),
+                    annualized_vol: 0.60,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.50,
+                    s1_carry_score: 0.10,
+                    w_s1_carry_mom: 0.05,
+                    passes_quality: true,
+                },
+            );
+            assets.push(a);
+        }
+
+        // 3 HIP-3 TradFi assets with low annualized_vol=0.08 and corr=0.90 to crypto ids 1 & 2
+        let mut s3_map = HashMap::new();
+        let mut corr = HashMap::new();
+        for (idx, coin) in [(101_i64, "xyz:NVDA"), (102, "xyz:EUR"), (103, "xyz:GOLD")] {
+            let mut a = test_asset(idx, 10_000_000.0);
+            a.coin = coin.to_string();
+            a.symbol = format!("{coin}-USDC");
+            s1_map.insert(
+                idx,
+                CarryMomentumMetrics {
+                    asset_id: idx,
+                    symbol: a.symbol.clone(),
+                    annualized_vol: 0.08,
+                    market_beta: 0.25,
+                    s1_mom_score: 0.0,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    passes_quality: true,
+                },
+            );
+            s3_map.insert(
+                idx,
+                EventReversionMetrics {
+                    asset_id: idx,
+                    symbol: a.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.06, // sum = 0.18 > budget 0.12
+                    event_trigger: Some(TRIGGER_TRADFI_REV_CARRY.to_string()),
+                    passes_quality: true,
+                },
+            );
+            assets.push(a);
+            corr.insert(crate::correlation::corr_pair_key(idx, 1), 0.90);
+            corr.insert(crate::correlation::corr_pair_key(idx, 2), 0.90);
+        }
+
+        let mut cfg = AllocatorConfig {
+            max_open_positions: 6, // prune_cap = 12
+            max_single_asset_weight: 0.18,
+            max_gross_leverage_x: 2.50,
+            portfolio_vol_target: 0.30, // vol_mult = 0.30 / 0.60 = 0.50 (unless TradFi 0.08 pollutes vol_num!)
+            vol_target_min_mult: 0.40,
+            vol_target_max_mult: 1.40,
+            corr_cluster_max_corr_threshold: 0.75,
+            corr_cluster_max_same_side: 2,
+            enable_beta_neutralization: false,
+            enable_regime_budget_multipliers: false,
+            solo_s1_max_weight: 0.0,
+            ..AllocatorConfig::default()
+        };
+        cfg.tradfi_sleeve.enabled = true;
+        cfg.tradfi_sleeve.budget = 0.12;
+
+        // Baseline pure crypto (first 14 assets)
+        let mut ec_crypto = HashMap::new();
+        let crypto_only = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &assets[..14],
+            &s1_map,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut ec_crypto,
+            None,
+            Some(&corr),
+            None,
+        );
+        let mut ec_comb = HashMap::new();
+        let combined = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &assets,
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &HashMap::new(),
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut ec_comb,
+            None,
+            Some(&corr),
+            None,
+        );
+
+        let crypto_map: HashMap<i64, f64> = crypto_only
+            .iter()
+            .map(|s| (s.asset_id, s.target_weight))
+            .collect();
+        let comb_map: HashMap<i64, f64> = combined
+            .iter()
+            .map(|s| (s.asset_id, s.target_weight))
+            .collect();
+
+        // Every single crypto asset weight is bit-for-bit identical (vol_num, corr_cluster, prune_cap isolated!)
+        for id in 1..=14_i64 {
+            assert!(
+                (crypto_map[&id] - comb_map[&id]).abs() < 1e-12,
+                "Crypto id={id} weight changed from {} to {}",
+                crypto_map[&id],
+                comb_map[&id]
+            );
+        }
+        // Top 12 crypto kept, 13 & 14 pruned, while ALL 3 TradFi drafts survive prune_cap!
+        assert_eq!(comb_map[&13], 0.0);
+        assert_eq!(comb_map[&14], 0.0);
+        for tid in [101_i64, 102, 103] {
+            assert!(
+                comb_map[&tid] > 0.0,
+                "TradFi id={tid} must survive prune_cap and crypto corr_cluster"
+            );
+        }
+
+        // Now verify TradFi gross budget cap keeps raw TradFi sum (0.18) capped to tradfi_sleeve.budget*lev_mult (0.12)
+        // cleanly even when crypto vol_mult shifts to 1.20.
+        let mut cfg_hi_vol = cfg.clone();
+        cfg_hi_vol.portfolio_vol_target = 0.72; // crypto vol_mult = 0.72 / 0.60 = 1.20; TradFi keeps eff_vol_mult = 1.0 -> 0.18 > 0.12
+        let mut ec_hi = HashMap::new();
+        let out_hi = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &assets,
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &HashMap::new(),
+            &[],
+            &RegimeGateState::default(),
+            &cfg_hi_vol,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut ec_hi,
+            None,
+            Some(&corr),
+            None,
+        );
+        let tradfi_gross: f64 = out_hi
+            .iter()
+            .filter(|s| is_hip3_tradfi_coin(&s.coin))
+            .map(|s| s.target_weight.abs())
+            .sum();
+        assert!(
+            (0.119..=0.12 + 1e-4).contains(&tradfi_gross),
+            "TradFi gross must be capped to budget*lev_mult=0.12, got {tradfi_gross}"
+        );
+    }
+
+    #[test]
+    fn test_tradfi_round2a_defaults_and_gated_shock_emergency() {
+        let def_alloc = AllocatorConfig::default();
+        assert_eq!(def_alloc.tradfi_signal_exit_confirm_bars, 2);
+        assert!(!def_alloc.hysteresis.tradfi_early_loser_invalidation_enabled);
+        let parsed = AllocatorConfig::from_config_map(&aegis_core::ConfigMap::from_defaults());
+        assert_eq!(parsed.tradfi_signal_exit_confirm_bars, 2);
+        assert!(!parsed.hysteresis.tradfi_early_loser_invalidation_enabled);
+
+        let mut nvda = test_asset(101, 25_000_000.0);
+        nvda.coin = "xyz:NVDA".to_string();
+        nvda.symbol = "xyz:NVDA-USDC".to_string();
+        let mut oil = test_asset(102, 20_000_000.0);
+        oil.coin = "xyz:BRENTOIL".to_string();
+        oil.symbol = "xyz:BRENTOIL-USDC".to_string();
+
+        let s3_map = HashMap::from([
+            (
+                101,
+                EventReversionMetrics {
+                    asset_id: 101,
+                    symbol: nvda.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            ),
+            (
+                102,
+                EventReversionMetrics {
+                    asset_id: 102,
+                    symbol: oil.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: -2.75, // shock <= -2.5, gated off when tradfi_early_loser_invalidation_enabled = false
+                    w_s3_event_reversion: 0.0,
+                    event_trigger: None,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        let held = HashMap::from([
+            (
+                101,
+                HeldPositionContext {
+                    current_weight: 0.05,
+                    unrealized_pnl_pct: -0.008,
+                    entry_r0_pct: 0.02,
+                    ..Default::default()
+                },
+            ),
+            (
+                102,
+                HeldPositionContext {
+                    current_weight: 0.05,
+                    unrealized_pnl_pct: 0.001,
+                    entry_r0_pct: 0.02,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let s5_comp = HashMap::from([(101, -0.04), (102, 0.02)]);
+
+        let mut cfg = AllocatorConfig::default();
+        cfg.tradfi_sleeve.enabled = true;
+
+        let mut exit_confirm = HashMap::new();
+        let bar_ts1 = HashMap::from([(101, 1000), (102, 1000)]);
+        let out1 = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[nvda.clone(), oil.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &s3_map,
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts1,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut exit_confirm,
+            None,
+            None,
+            Some(&s5_comp),
+        );
+        let b1: HashMap<i64, &SleeveSignalInput> = out1.iter().map(|s| (s.asset_id, s)).collect();
+        assert_eq!(
+            b1[&101].rebalance_action, ACTION_HOLD,
+            "TradFi loser waits 2 confirm bars when early loser invalidation is off"
+        );
+        assert_eq!(
+            b1[&102].rebalance_action, ACTION_HOLD,
+            "TradFi shock emergency is gated off by tradfi_early_loser_invalidation_enabled=false"
+        );
+
+        let bar_ts2 = HashMap::from([(101, 2000), (102, 2000)]);
+        let out2 = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[nvda, oil],
+            &HashMap::new(),
+            &HashMap::new(),
+            &s3_map,
+            &held,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &bar_ts2,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut exit_confirm,
+            None,
+            None,
+            Some(&s5_comp),
+        );
+        let b2: HashMap<i64, &SleeveSignalInput> = out2.iter().map(|s| (s.asset_id, s)).collect();
+        assert_eq!(b2[&101].rebalance_action, ACTION_CLOSE);
+        assert_eq!(b2[&102].rebalance_action, ACTION_CLOSE);
+    }
+
+    #[test]
+    fn test_tradfi_round3_vol_mult_exemption_and_min_delta_hysteresis() {
+        let btc = test_asset(1, 50_000_000.0);
+        let eth = test_asset(2, 40_000_000.0);
+        let mut nvda = test_asset(101, 25_000_000.0);
+        nvda.coin = "xyz:NVDA".to_string();
+        nvda.symbol = "xyz:NVDA-USDC".to_string();
+        let mut slv = test_asset(102, 20_000_000.0);
+        slv.coin = "xyz:SLV".to_string();
+        slv.symbol = "xyz:SLV-USDC".to_string();
+        let mut gold = test_asset(103, 20_000_000.0);
+        gold.coin = "xyz:GOLD".to_string();
+        gold.symbol = "xyz:GOLD-USDC".to_string();
+
+        let s1_map = HashMap::from([
+            (
+                1,
+                CarryMomentumMetrics {
+                    asset_id: 1,
+                    symbol: btc.symbol.clone(),
+                    annualized_vol: 0.60,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.50,
+                    s1_carry_score: 0.10,
+                    w_s1_carry_mom: 0.05, // 0.05 * 0.40 = 0.020 < eff_min_delta(0.025) -> HOLD
+                    passes_quality: true,
+                },
+            ),
+            (
+                2,
+                CarryMomentumMetrics {
+                    asset_id: 2,
+                    symbol: eth.symbol.clone(),
+                    annualized_vol: 0.60,
+                    market_beta: 1.0,
+                    s1_mom_score: 0.60,
+                    s1_carry_score: 0.10,
+                    w_s1_carry_mom: 0.08, // 0.08 * 0.40 = 0.032 >= eff_min_delta(0.025) -> OPEN_LONG
+                    passes_quality: true,
+                },
+            ),
+            (
+                101,
+                CarryMomentumMetrics {
+                    asset_id: 101,
+                    symbol: nvda.symbol.clone(),
+                    annualized_vol: 0.25,
+                    market_beta: 0.20,
+                    s1_mom_score: 0.0,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    passes_quality: true,
+                },
+            ),
+            (
+                102,
+                CarryMomentumMetrics {
+                    asset_id: 102,
+                    symbol: slv.symbol.clone(),
+                    annualized_vol: 0.25,
+                    market_beta: 0.20,
+                    s1_mom_score: 0.0,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    passes_quality: true,
+                },
+            ),
+            (
+                103,
+                CarryMomentumMetrics {
+                    asset_id: 103,
+                    symbol: gold.symbol.clone(),
+                    annualized_vol: 0.20,
+                    market_beta: 0.10,
+                    s1_mom_score: 0.0,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    passes_quality: true,
+                },
+            ),
+        ]);
+        let s3_map = HashMap::from([
+            (
+                101,
+                EventReversionMetrics {
+                    asset_id: 101,
+                    symbol: nvda.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.020, // in [0.015, 0.040], clears tradfi_min_delta=0.010
+                    event_trigger: Some(TRIGGER_TRADFI_REV_CARRY.to_string()),
+                    passes_quality: true,
+                },
+            ),
+            (
+                102,
+                EventReversionMetrics {
+                    asset_id: 102,
+                    symbol: slv.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.038,
+                    event_trigger: Some(TRIGGER_TRADFI_REV_CARRY.to_string()),
+                    passes_quality: true,
+                },
+            ),
+            (
+                103,
+                EventReversionMetrics {
+                    asset_id: 103,
+                    symbol: gold.symbol.clone(),
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s3_event_reversion: 0.025, // |0.025 - 0.040| = 0.015 >= tradfi_min_delta(0.010)
+                    event_trigger: Some(TRIGGER_TRADFI_REV_CARRY.to_string()),
+                    passes_quality: true,
+                },
+            ),
+        ]);
+
+        let mut cfg = AllocatorConfig {
+            portfolio_vol_target: 0.30, // with realized_vol=0.90 -> 0.333 clamped to vol_target_min_mult=0.40
+            vol_target_min_mult: 0.40,
+            vol_target_max_mult: 1.40,
+            min_rebalance_delta_weight: 0.025,
+            max_single_asset_weight: 0.18,
+            enable_beta_neutralization: false,
+            enable_regime_budget_multipliers: false,
+            solo_s1_max_weight: 0.0,
+            ..AllocatorConfig::default()
+        };
+        cfg.tradfi_sleeve.enabled = true;
+        cfg.tradfi_sleeve.budget = 0.12;
+        cfg.tradfi_sleeve.max_positions = 3; // tradfi_slot_w=0.04 -> tradfi_min_delta=0.010
+
+        // 1. Crypto baseline with vol_mult = 0.40
+        let mut ec_crypto = HashMap::new();
+        let crypto_out = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[btc.clone(), eth.clone()],
+            &s1_map,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut ec_crypto,
+            Some(0.90),
+            None,
+            None,
+        );
+        let c_map: HashMap<i64, &SleeveSignalInput> =
+            crypto_out.iter().map(|s| (s.asset_id, s)).collect();
+        assert!((c_map[&1].target_weight - 0.020).abs() < 1e-9);
+        assert_eq!(c_map[&1].rebalance_action, ACTION_HOLD);
+        assert!((c_map[&2].target_weight - 0.032).abs() < 1e-9);
+        assert_eq!(c_map[&2].rebalance_action, ACTION_OPEN_LONG);
+
+        // 2. Combined with low-profit held xyz:GOLD (triggers R14-W2 reduce suppression at 0.015 >= tradfi_min_delta)
+        let held_low_pnl = HashMap::from([(
+            103,
+            HeldPositionContext {
+                current_weight: 0.040,
+                unrealized_pnl_pct: 0.0005, // < 14bps breakeven hurdle
+                ..Default::default()
+            },
+        )]);
+        let s5_comp = HashMap::from([(101, 0.35), (102, 0.50), (103, 0.30)]);
+        let mut ec_comb = HashMap::new();
+        let comb_out = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[
+                btc.clone(),
+                eth.clone(),
+                nvda.clone(),
+                slv.clone(),
+                gold.clone(),
+            ],
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &held_low_pnl,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut ec_comb,
+            Some(0.90),
+            None,
+            Some(&s5_comp),
+        );
+        let m_map: HashMap<i64, &SleeveSignalInput> =
+            comb_out.iter().map(|s| (s.asset_id, s)).collect();
+
+        // Non-TradFi assets remain bit-for-bit identical!
+        for cid in [1_i64, 2] {
+            assert!((m_map[&cid].target_weight - c_map[&cid].target_weight).abs() < 1e-12);
+            assert_eq!(m_map[&cid].rebalance_action, c_map[&cid].rebalance_action);
+        }
+
+        // S5 TradFi exempt from vol_mult=0.40 and uses tradfi_min_delta=0.010 -> opens cleanly!
+        assert!((m_map[&101].target_weight - 0.020).abs() < 1e-9);
+        assert_eq!(m_map[&101].rebalance_action, ACTION_OPEN_LONG);
+        assert!((m_map[&102].target_weight - 0.038).abs() < 1e-9);
+        assert_eq!(m_map[&102].rebalance_action, ACTION_OPEN_LONG);
+        // R14-W2 suppresses calm fee-losing trim (0.015 >= tradfi_min_delta)
+        assert!((m_map[&103].target_weight - 0.040).abs() < 1e-9);
+        assert_eq!(m_map[&103].rebalance_action, ACTION_HOLD);
+
+        // 3. When held TradFi clears breakeven edge (+0.010), 0.015 >= tradfi_min_delta emits ACTION_REDUCE!
+        let held_prof = HashMap::from([(
+            103,
+            HeldPositionContext {
+                current_weight: 0.040,
+                unrealized_pnl_pct: 0.010,
+                ..Default::default()
+            },
+        )]);
+        let mut ec_prof = HashMap::new();
+        let prof_out = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            &[btc, eth, nvda, slv, gold],
+            &s1_map,
+            &HashMap::new(),
+            &s3_map,
+            &held_prof,
+            &[],
+            &RegimeGateState::default(),
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            &mut ec_prof,
+            Some(0.90),
+            None,
+            Some(&s5_comp),
+        );
+        let p_map: HashMap<i64, &SleeveSignalInput> =
+            prof_out.iter().map(|s| (s.asset_id, s)).collect();
+        assert!((p_map[&103].target_weight - 0.025).abs() < 1e-9);
+        assert_eq!(p_map[&103].rebalance_action, ACTION_REDUCE);
     }
 }

@@ -15,8 +15,9 @@ use crate::reconcile::orders::{
 use crate::signing::infer_tick_size;
 use crate::tpsl_sync::{sync_tpsl_batch_for_positions, TpslSyncRequest};
 use aegis_core::{
-    normalize_hyperliquid_symbol, parse_hl_f64, round_dp, ConfigMap, ExchangeAsset, HeldAssetView,
-    OrderSide, OrderedAssetView, PositionStatus, Result, ENTRY_PARTIAL_GRACE_MS,
+    is_hip3_tradfi_coin, normalize_hyperliquid_symbol, parse_hl_f64, round_dp, ConfigMap,
+    ExchangeAsset, HeldAssetView, OrderSide, OrderedAssetView, PositionStatus, Result,
+    ENTRY_PARTIAL_GRACE_MS,
 };
 use aegis_db::{
     AssetUpsertInput, BarUpsertInput, DatabaseManager, ExchangeOpenPositionSyncInput,
@@ -30,6 +31,34 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) type MetaCatalog = HashMap<String, (u32, u32, f64)>;
+
+#[inline]
+pub(crate) fn resolve_reconciled_position_risk_limits(
+    limits: &RiskLimitsConfig,
+    is_carry: bool,
+    is_tradfi: bool,
+) -> RiskLimitsConfig {
+    if is_carry {
+        limits.for_carry_pair()
+    } else if is_tradfi {
+        limits.for_tradfi_sleeve()
+    } else {
+        limits.clone()
+    }
+}
+
+#[inline]
+pub(crate) fn resolve_reconciled_flat_loss_cooldown_sec(
+    limits: &RiskLimitsConfig,
+    is_tradfi: bool,
+    chop_cd: i64,
+) -> i64 {
+    if is_tradfi {
+        limits.tradfi_stop_out_cooldown_sec.clamp(0, 86_400)
+    } else {
+        limits.stop_out_cooldown_sec.max(60).max(chop_cd)
+    }
+}
 
 pub(crate) fn fetch_meta_catalog_unlocked(
     http: &HyperliquidHttpClient,
@@ -670,21 +699,19 @@ pub(crate) fn commit_positions_and_ledger_locked(
             .get(&prep.coin_upper)
             .is_some_and(|e| carry_pids.contains(&e.position_id))
             || working_carry_asset_ids.contains(&asset.id);
-        let eff_limits = if is_carry {
-            limits.for_carry_pair()
-        } else {
-            limits.clone()
-        };
+        let is_tradfi = !is_carry && is_hip3_tradfi_coin(&asset.coin);
+        let eff_limits = resolve_reconciled_position_risk_limits(&limits, is_carry, is_tradfi);
         let tick = asset.tick_size.max(1e-8);
         let atr_opt = if is_carry {
             None
         } else {
-            crate::engine::resolve_signal_matched_atr_from_db(
+            crate::engine::resolve_signal_matched_atr_from_db_with_tradfi(
                 db,
                 asset.id,
                 fresh_cfg,
                 prep.mark_px,
                 eff_limits.protective_stop_default_pct,
+                is_tradfi,
             )
         };
         let entry_stop =
@@ -852,32 +879,35 @@ pub(crate) fn commit_positions_and_ledger_locked(
                         .map(|c| c.id)
                 });
 
+            let is_tradfi = is_hip3_tradfi_coin(&asset.coin);
+            let eff_ord_limits = resolve_reconciled_position_risk_limits(&limits, false, is_tradfi);
             let tick = asset.tick_size.max(1e-8);
             let ref_px = if asset.mark_price > 0.0 {
                 asset.mark_price
             } else {
                 entry_ord.limit_price
             };
-            let atr_opt = crate::engine::resolve_signal_matched_atr_from_db(
+            let atr_opt = crate::engine::resolve_signal_matched_atr_from_db_with_tradfi(
                 db,
                 asset.id,
                 fresh_cfg,
                 ref_px,
-                limits.protective_stop_default_pct,
+                eff_ord_limits.protective_stop_default_pct,
+                is_tradfi,
             );
             let stop_px = compute_initial_protective_stop(
                 entry_ord.side,
                 entry_ord.limit_price,
                 atr_opt,
                 tick,
-                &limits,
+                &eff_ord_limits,
             );
             let tp_px = compute_initial_take_profit(
                 entry_ord.side,
                 entry_ord.limit_price,
                 atr_opt,
                 tick,
-                &limits,
+                &eff_ord_limits,
             );
             let reserved_usdc = round_dp(entry_ord.limit_price * entry_ord.quantity, 4);
             let pw = round_dp(
@@ -958,6 +988,9 @@ pub(crate) fn commit_positions_and_ledger_locked(
                 continue;
             }
             let is_chop = chop_pids.contains(&h.position_id);
+            let is_tradfi = !is_chop
+                && !carry_pids_after_sync.contains(&h.position_id)
+                && is_hip3_tradfi_coin(&h.symbol);
             let coin_upper = h.coin.to_ascii_uppercase();
             let (exit_px, close_fee) =
                 resolve_flat_exit_fill_stats(h, parsed_fills_by_coin.get(&coin_upper));
@@ -974,16 +1007,19 @@ pub(crate) fn commit_positions_and_ledger_locked(
                         0
                     };
                     if realized_pnl < 0.0 {
-                        let cd_sec = limits.stop_out_cooldown_sec.max(60).max(chop_cd);
-                        let _ = db.insert_asset_cooldown(
-                            h.asset_id,
-                            "STOP_OUT",
-                            &format!(
-                                "Exchange-reconciled flat loss on {} (${realized_pnl:.2})",
-                                h.symbol
-                            ),
-                            cd_sec,
-                        );
+                        let cd_sec =
+                            resolve_reconciled_flat_loss_cooldown_sec(&limits, is_tradfi, chop_cd);
+                        if cd_sec > 0 {
+                            let _ = db.insert_asset_cooldown(
+                                h.asset_id,
+                                "STOP_OUT",
+                                &format!(
+                                    "Exchange-reconciled flat loss on {} (${realized_pnl:.2})",
+                                    h.symbol
+                                ),
+                                cd_sec,
+                            );
+                        }
                     } else if realized_pnl > 0.0 || chop_cd > 0 {
                         let cd_sec = 300_i64.max(chop_cd);
                         let _ = db.insert_asset_cooldown(
@@ -1253,4 +1289,114 @@ pub(crate) fn collect_meta_coins_needed(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_core::OhlcvBar;
+
+    #[test]
+    fn test_s5_reconciled_tradfi_limits_atr_floor_and_cooldown_parity() {
+        let base = RiskLimitsConfig::default();
+        let crypto_limits = resolve_reconciled_position_risk_limits(&base, false, false);
+        assert!(!crypto_limits.is_tradfi_sleeve_mode);
+        assert!((crypto_limits.protective_stop_default_pct - 0.04).abs() < 1e-12);
+
+        let tradfi_limits = resolve_reconciled_position_risk_limits(&base, false, true);
+        assert!(tradfi_limits.is_tradfi_sleeve_mode);
+        assert!(!tradfi_limits.is_carry_pair_mode);
+        assert!(!tradfi_limits.partial_tp_1r_enabled);
+        assert!((tradfi_limits.protective_stop_atr_mult - 5.0).abs() < 1e-12);
+        assert!((tradfi_limits.take_profit_atr_mult - 12.0).abs() < 1e-12);
+        assert_eq!(tradfi_limits.max_protective_stop_pct, 0.0);
+        assert_eq!(tradfi_limits.max_take_profit_pct, 0.0);
+
+        // FX 15 bps bars reconcile to ~75 bps SL and ~180 bps TP under wide trend defaults
+        let fx_px = 1.10;
+        let fx_bars: Vec<OhlcvBar> = (0..20)
+            .map(|i| {
+                let ts = 1_700_000_000_000 + i * 14_400_000;
+                OhlcvBar {
+                    id: i + 1,
+                    asset_id: 1,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: ts,
+                    open: fx_px,
+                    high: fx_px * 1.00075,
+                    low: fx_px * 0.99925,
+                    close: fx_px,
+                    volume: 5_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                }
+            })
+            .collect();
+        let tradfi_atr = crate::engine::compute_scaled_atr_from_bars_with_tradfi(
+            &fx_bars,
+            14,
+            1.0,
+            fx_px,
+            tradfi_limits.protective_stop_default_pct,
+            true,
+        )
+        .unwrap();
+        let stop_px = compute_initial_protective_stop(
+            OrderSide::Long,
+            fx_px,
+            Some(tradfi_atr),
+            0.00001,
+            &tradfi_limits,
+        );
+        let tp_px = compute_initial_take_profit(
+            OrderSide::Long,
+            fx_px,
+            Some(tradfi_atr),
+            0.00001,
+            &tradfi_limits,
+        );
+        assert!(((fx_px - stop_px) / fx_px - 0.0075).abs() < 5e-5);
+        assert!(((tp_px - fx_px) / fx_px - 0.0180).abs() < 5e-5);
+
+        // Explicit tight-config override mode restores ~30 bps SL and ~52.5 bps TP on 15 bps FX ATR
+        let mut tight_cfg = ConfigMap::from_defaults();
+        tight_cfg.insert("tradfi_stop_atr_mult", "2.0");
+        tight_cfg.insert("tradfi_max_stop_pct", "0.030");
+        tight_cfg.insert("tradfi_tp_atr_mult", "3.5");
+        tight_cfg.insert("tradfi_max_tp_pct", "0.060");
+        let tight_base = RiskLimitsConfig::from_config_map(&tight_cfg);
+        let tight_tradfi = resolve_reconciled_position_risk_limits(&tight_base, false, true);
+        let tight_stop = compute_initial_protective_stop(
+            OrderSide::Long,
+            fx_px,
+            Some(tradfi_atr),
+            0.00001,
+            &tight_tradfi,
+        );
+        let tight_tp = compute_initial_take_profit(
+            OrderSide::Long,
+            fx_px,
+            Some(tradfi_atr),
+            0.00001,
+            &tight_tradfi,
+        );
+        assert!(((fx_px - tight_stop) / fx_px - 0.0030).abs() < 5e-5);
+        assert!(((tight_tp - fx_px) / fx_px - 0.00525).abs() < 5e-5);
+
+        // Carry precedence beats TradFi if is_carry is true
+        let carry_limits = resolve_reconciled_position_risk_limits(&base, true, true);
+        assert!(carry_limits.is_carry_pair_mode);
+        assert!(!carry_limits.is_tradfi_sleeve_mode);
+
+        // Flat loss cooldown parity: 14_400s for TradFi vs 1800s for crypto
+        assert_eq!(
+            resolve_reconciled_flat_loss_cooldown_sec(&base, true, 0),
+            14_400
+        );
+        assert_eq!(
+            resolve_reconciled_flat_loss_cooldown_sec(&base, false, 0),
+            1800
+        );
+    }
 }

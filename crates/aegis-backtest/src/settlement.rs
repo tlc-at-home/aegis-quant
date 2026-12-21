@@ -7,10 +7,11 @@ use aegis_core::{
     PositionRecord, PositionStatus, Result,
 };
 use aegis_risk::{
-    compute_atr_from_bars, compute_covariance_matrix_30d, evaluate_carry_pair_stops,
-    evaluate_graduated_drawdown, extract_carry_pair_group_id, find_linked_carry_peer_position_id,
-    round_to_lot, round_to_tick, CapitalLedgerState, CarryPairLegSnapshot, DrawdownTier,
-    RiskEngine, StopEvaluationInput, EXIT_REASON_CARRY_PAIR_STOP, EXIT_REASON_CARRY_PEER_STOPPED,
+    compute_atr_from_bars, compute_atr_from_bars_with_floor, compute_covariance_matrix_30d,
+    evaluate_carry_pair_stops, evaluate_graduated_drawdown, extract_carry_pair_group_id,
+    find_linked_carry_peer_position_id, round_to_lot, round_to_tick, CapitalLedgerState,
+    CarryPairLegSnapshot, DrawdownTier, RiskEngine, StopEvaluationInput,
+    EXIT_REASON_CARRY_PAIR_STOP, EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{
     effective_early_loser_threshold, SignalCycleOutput, SleeveSignalInput, ACTION_CLOSE,
@@ -74,6 +75,9 @@ pub struct SimulationState {
     pub s3_attribution_usdc: f64,
     pub s4_attribution_usdc: f64,
     pub s5_attribution_usdc: f64,
+    pub s5_high_watermark_usdc: f64,
+    pub s5_dd_halted_bars: usize,
+    pub s5_dd_cooldown_until_ms: Option<i64>,
     pub sleeve_breakdown: BTreeMap<String, SleeveAttributionBreakdown>,
     pub bar_hours_sum: f64,
     pub bar_hours_samples: usize,
@@ -135,6 +139,9 @@ impl SimulationState {
             s3_attribution_usdc: 0.0,
             s4_attribution_usdc: 0.0,
             s5_attribution_usdc: 0.0,
+            s5_high_watermark_usdc: 0.0,
+            s5_dd_halted_bars: 0,
+            s5_dd_cooldown_until_ms: None,
             sleeve_breakdown: BTreeMap::new(),
             bar_hours_sum: 0.0,
             bar_hours_samples: 0,
@@ -208,8 +215,33 @@ pub(crate) fn resolve_bar_atr(
     config: &BacktestConfig,
     bar_duration_ms: i64,
 ) -> f64 {
+    resolve_bar_atr_for_asset(
+        bars,
+        mark_price,
+        default_pct,
+        config,
+        bar_duration_ms,
+        false,
+    )
+}
+
+/// Computes wall-clock normalized ATR for crypto (`is_tradfi = false`, 40 bps floor) or
+/// HIP-3 TradFi (`is_tradfi = true`, 10 bps floor) assets.
+pub(crate) fn resolve_bar_atr_for_asset(
+    bars: &[OhlcvBar],
+    mark_price: f64,
+    default_pct: f64,
+    config: &BacktestConfig,
+    bar_duration_ms: i64,
+    is_tradfi: bool,
+) -> f64 {
+    let base_floor = if is_tradfi { 0.0010 } else { 0.004 };
     if !config.wall_clock_normalize_indicators {
-        return compute_atr_from_bars(bars, 14, mark_price, default_pct);
+        return if is_tradfi {
+            compute_atr_from_bars_with_floor(bars, 14, mark_price, default_pct, base_floor)
+        } else {
+            compute_atr_from_bars(bars, 14, mark_price, default_pct)
+        };
     }
     let bar_ms = bars
         .last()
@@ -218,13 +250,18 @@ pub(crate) fn resolve_bar_atr(
         .max(60_000);
     let bar_hours = (bar_ms as f64) / 3_600_000.0;
     if (bar_hours - 4.0).abs() < 0.05 {
-        return compute_atr_from_bars(bars, 14, mark_price, default_pct);
+        return if is_tradfi {
+            compute_atr_from_bars_with_floor(bars, 14, mark_price, default_pct, base_floor)
+        } else {
+            compute_atr_from_bars(bars, 14, mark_price, default_pct)
+        };
     }
     let mult = (4.0 / bar_hours).clamp(0.25, 16.0);
     let period = (14.0 * mult).round().clamp(2.0, 224.0) as usize;
     let scale = mult.sqrt();
-    let floor_pct = 0.004 / scale;
-    let fallback_pct = default_pct.max(0.005) / (2.2 * scale);
+    let floor_pct = base_floor / scale;
+    let min_default = if is_tradfi { base_floor * 2.2 } else { 0.005 };
+    let fallback_pct = default_pct.max(min_default) / (2.2 * scale);
     core_compute_atr(
         bars,
         period,
@@ -912,6 +949,8 @@ pub fn fill_working_orders_with_config(
         .then(|| RiskEngine::new(risk_engine.limits.for_chop_carry_rv()));
     let carry_risk = (!state.carry_position_pids.is_empty())
         .then(|| RiskEngine::new(risk_engine.limits.for_carry_pair()));
+    let tradfi_risk = (!state.tradfi_position_pids.is_empty())
+        .then(|| RiskEngine::new(risk_engine.limits.for_tradfi_sleeve()));
     let mut just_opened_assets = HashSet::new();
 
     for asset in point_assets {
@@ -978,6 +1017,29 @@ pub fn fill_working_orders_with_config(
                         true,
                         asset.tick_size,
                         None,
+                        &pre_ledger,
+                    )
+                } else if is_tradfi {
+                    let eff_tradfi_risk = tradfi_risk
+                        .as_ref()
+                        .expect("tradfi_risk built when tradfi_position_pids is non-empty");
+                    let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
+                    let atr = resolve_bar_atr_for_asset(
+                        bars,
+                        asset.mark_price,
+                        eff_tradfi_risk.limits.protective_stop_default_pct,
+                        config,
+                        bar_duration_ms,
+                        true,
+                    );
+                    eff_tradfi_risk.confirm_order_fill_to_open(
+                        side,
+                        pos.entry_price,
+                        eff_qty,
+                        pos.reserved_margin_usdc,
+                        true,
+                        asset.tick_size,
+                        Some(atr),
                         &pre_ledger,
                     )
                 } else {
@@ -1186,6 +1248,8 @@ pub fn process_intrabar_stops_and_funding(
         .then(|| RiskEngine::new(risk_engine.limits.for_chop_carry_rv()));
     let carry_risk = (!state.carry_position_pids.is_empty())
         .then(|| RiskEngine::new(risk_engine.limits.for_carry_pair()));
+    let tradfi_risk = (!state.tradfi_position_pids.is_empty())
+        .then(|| RiskEngine::new(risk_engine.limits.for_tradfi_sleeve()));
     let asset_by_id: HashMap<i64, &ExchangeAsset> =
         point_assets.iter().map(|a| (a.id, a)).collect();
     struct StoppedAssetClose {
@@ -1215,6 +1279,7 @@ pub fn process_intrabar_stops_and_funding(
         let side = OrderSide::parse(&pos.side)?;
         let is_chop = state.chop_position_pids.contains(&pos.id);
         let is_carry = state.carry_position_pids.contains(&pos.id);
+        let is_tradfi = state.tradfi_position_pids.contains(&pos.id);
         let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
         let (eval_risk, atr_opt) = if is_chop {
             (
@@ -1230,6 +1295,19 @@ pub fn process_intrabar_stops_and_funding(
                     .expect("carry_risk built when carry_position_pids is non-empty"),
                 None,
             )
+        } else if is_tradfi {
+            let eff_tradfi_risk = tradfi_risk
+                .as_ref()
+                .expect("tradfi_risk built when tradfi_position_pids is non-empty");
+            let atr = resolve_bar_atr_for_asset(
+                bars,
+                asset.mark_price,
+                eff_tradfi_risk.limits.protective_stop_default_pct,
+                config,
+                bar_duration_ms,
+                true,
+            );
+            (eff_tradfi_risk, Some(atr))
         } else {
             let atr = resolve_bar_atr(
                 bars,
@@ -1276,7 +1354,7 @@ pub fn process_intrabar_stops_and_funding(
                         raw_px,
                         fill_px,
                         "PROTECTIVE_STOP_LONG".to_string(),
-                        risk_engine.limits.stop_out_cooldown_sec * 1000,
+                        eval_risk.limits.stop_out_cooldown_sec * 1000,
                         walk_bps,
                         exit_notional,
                     ))
@@ -1332,7 +1410,7 @@ pub fn process_intrabar_stops_and_funding(
                         raw_px,
                         fill_px,
                         "PROTECTIVE_STOP_SHORT".to_string(),
-                        risk_engine.limits.stop_out_cooldown_sec * 1000,
+                        eval_risk.limits.stop_out_cooldown_sec * 1000,
                         walk_bps,
                         exit_notional,
                     ))
@@ -1432,7 +1510,8 @@ pub fn process_intrabar_stops_and_funding(
         });
 
         // ME-2 Step 2: Check whether bar close breached the newly ratcheted stop (or stagnation/close TP/1R partial TP).
-        let already_partial = is_chop || is_carry || state.partial_tp_taken_pids.contains(&pos.id);
+        let already_partial =
+            is_chop || is_carry || is_tradfi || state.partial_tp_taken_pids.contains(&pos.id);
         let stop_eval = eval_risk.evaluate_1s_position_lifecycle_with_partial(
             StopEvaluationInput {
                 side,
@@ -1493,7 +1572,7 @@ pub fn process_intrabar_stops_and_funding(
                 walk_cost_bps: walk_bps,
                 exit_notional,
             });
-        } else if !is_chop && !is_carry && stop_eval.partial_tp_1r_triggered {
+        } else if !is_chop && !is_carry && !is_tradfi && stop_eval.partial_tp_1r_triggered {
             partial_tp_assets.push((asset.id, side, eval_risk.limits.partial_tp_1r_fraction));
         }
     }
@@ -1587,6 +1666,7 @@ pub fn process_intrabar_stops_and_funding(
             let pid = pos.id;
             let is_chop_closed = state.chop_position_pids.contains(&pid);
             let is_carry_closed = state.carry_position_pids.contains(&pid);
+            let is_tradfi_closed = state.tradfi_position_pids.contains(&pid);
             let closed_side = OrderSide::parse(&pos.side)?;
             let closed_coid = pos.client_order_id.clone();
             let closed = settle_full_close(
@@ -1633,9 +1713,13 @@ pub fn process_intrabar_stops_and_funding(
                     .stop_out_cooldown_override_bars
                     .map(|bars| (bars as i64) * bar_duration_ms)
                     .unwrap_or_else(|| {
-                        eval_cd_ms
-                            .max(risk_engine.limits.stop_out_cooldown_sec * 1000)
-                            .max(chop_cd_ms)
+                        if is_tradfi_closed {
+                            eval_cd_ms
+                        } else {
+                            eval_cd_ms
+                                .max(risk_engine.limits.stop_out_cooldown_sec * 1000)
+                                .max(chop_cd_ms)
+                        }
                     });
                 if cd_ms > 0 {
                     state
@@ -1984,7 +2068,10 @@ fn signal_dominant_sleeve(sig: &SleeveSignalInput) -> &'static str {
     if sig.event_trigger.as_deref() == Some(TRIGGER_CARRY_PAIR) {
         return "S4";
     }
-    if sig.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY) {
+    if sig.event_trigger.as_deref() == Some(TRIGGER_TRADFI_REV_CARRY)
+        || aegis_core::is_hip3_tradfi_coin(&sig.coin)
+        || aegis_core::is_hip3_tradfi_coin(&sig.symbol)
+    {
         return "S5";
     }
     let w1 = sig.w_s1_carry_mom.abs();
@@ -2012,6 +2099,37 @@ fn position_early_loser_threshold(pos: &PositionRecord, r0_mult: f64, max_loss_p
         0.0
     };
     effective_early_loser_threshold(entry_r0_pct, r0_mult, max_loss_pct)
+}
+
+/// Evaluates held duration and whether an `OPEN` position qualifies for early-loser `min_hold_ms` bypass.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_early_loser_hold_bypass(
+    pos: &PositionRecord,
+    side: OrderSide,
+    mark_price: f64,
+    bar_close_ts_ms: i64,
+    config: &BacktestConfig,
+    is_chop_pos: bool,
+    is_carry_pos: bool,
+    is_tradfi_pos: bool,
+) -> (i64, bool) {
+    let h = &config.allocator.hysteresis;
+    let eff_early_loser = if is_tradfi_pos {
+        h.tradfi_early_loser_invalidation_enabled
+    } else {
+        h.early_loser_invalidation_enabled
+    };
+    let opened_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
+    let held_ms = bar_close_ts_ms.saturating_sub(opened_ts);
+    let upnl_frac = ((mark_price - pos.entry_price) / pos.entry_price.max(1e-12)) * side.sign();
+    let loser_thresh =
+        position_early_loser_threshold(pos, h.early_loser_r0_mult, h.early_loser_max_loss_pct);
+    let bypass_hold = !is_chop_pos
+        && !is_carry_pos
+        && eff_early_loser
+        && upnl_frac <= loser_thresh
+        && held_ms >= 120_000;
+    (held_ms, bypass_hold)
 }
 
 /// Auto-closes unhedged Sleeve 4 `CARRY_PAIR` `OPEN` legs older than `carry_unhedged_max_hold_hours` (`v2.2`),
@@ -2081,13 +2199,11 @@ pub fn execute_rebalance_actions_with_duration(
         .max(1e-4)
         .min(config.allocator.max_single_asset_weight.max(1e-4));
     let min_hold_ms = config.min_position_hold_sec.max(0) * 1000;
-    let early_loser_enabled = config.allocator.hysteresis.early_loser_invalidation_enabled;
-    let early_loser_r0_mult = config.allocator.hysteresis.early_loser_r0_mult;
-    let early_loser_max_loss_pct = config.allocator.hysteresis.early_loser_max_loss_pct;
     let eff_bar_duration_ms = bar_duration_ms.max(60_000);
     let bar_open_ts_ms = bar_close_ts_ms - eff_bar_duration_ms;
     let chop_risk = RiskEngine::new(risk_engine.limits.for_chop_carry_rv());
     let carry_risk = RiskEngine::new(risk_engine.limits.for_carry_pair());
+    let tradfi_risk = RiskEngine::new(risk_engine.limits.for_tradfi_sleeve());
 
     let asset_by_id: HashMap<i64, &ExchangeAsset> =
         point_assets.iter().map(|a| (a.id, a)).collect();
@@ -2137,7 +2253,6 @@ pub fn execute_rebalance_actions_with_duration(
             ("S2", state.s2_attribution_usdc),
             ("S3", state.s3_attribution_usdc),
             ("S4", state.s4_attribution_usdc),
-            ("S5", state.s5_attribution_usdc),
         ]
         .into_iter()
         .filter(|(_, pnl)| pnl.is_finite() && *pnl < 0.0)
@@ -2157,6 +2272,50 @@ pub fn execute_rebalance_actions_with_duration(
         state.ruin_halted = true;
     }
     let entries_halted = drawdown_halted || ruin_halted;
+
+    // Per-sleeve Sleeve 5 (HIP-3 TradFi) drawdown circuit breaker with 7-day auto-cooldown reset
+    // (never blocks Phase-1 exits or halts Crypto S1)
+    let s5_open_upnl: f64 = state
+        .active_positions
+        .values()
+        .filter(|pos| {
+            state.tradfi_position_pids.contains(&pos.id)
+                && PositionStatus::parse(&pos.status) == PositionStatus::Open
+        })
+        .map(|pos| pos.unrealized_pnl_usdc - pos.fees_paid_usdc + pos.funding_accrued_usdc)
+        .filter(|v| v.is_finite())
+        .sum();
+    let s5_total_pnl = state.s5_attribution_usdc + s5_open_upnl;
+    let s5_dd_cap = config
+        .raw_config
+        .get_f64("tradfi_sleeve_max_drawdown_pct", 0.05)
+        .clamp(0.0, 0.50);
+    if let Some(until) = state.s5_dd_cooldown_until_ms {
+        if bar_close_ts_ms >= until {
+            state.s5_dd_cooldown_until_ms = None;
+            state.s5_high_watermark_usdc = if s5_total_pnl.is_finite() {
+                s5_total_pnl
+            } else {
+                0.0
+            };
+        }
+    } else if s5_total_pnl.is_finite() {
+        state.s5_high_watermark_usdc = state.s5_high_watermark_usdc.max(s5_total_pnl);
+        if s5_dd_cap > 0.0
+            && config.initial_equity_usdc.is_finite()
+            && config.initial_equity_usdc > 0.0
+            && (state.s5_high_watermark_usdc - s5_total_pnl)
+                >= (config.initial_equity_usdc * s5_dd_cap)
+        {
+            state.s5_dd_cooldown_until_ms = Some(bar_close_ts_ms + 7 * 86_400_000);
+        }
+    }
+    let s5_dd_halted = state
+        .s5_dd_cooldown_until_ms
+        .is_some_and(|until| bar_close_ts_ms < until);
+    if s5_dd_halted {
+        state.s5_dd_halted_bars += 1;
+    }
 
     // Auto-close unhedged Sleeve 4 CARRY_PAIR legs older than `carry_unhedged_max_hold_hours` (`v2.2`)
     let _ = close_stale_unhedged_carry_legs(
@@ -2219,21 +2378,16 @@ pub fn execute_rebalance_actions_with_duration(
                 if PositionStatus::parse(&pos.status) == PositionStatus::Open {
                     let side = OrderSide::parse(&pos.side)?;
                     let is_carry_pos = state.carry_position_pids.contains(&pos.id);
-                    let opened_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
-                    let held_ms = bar_close_ts_ms.saturating_sub(opened_ts);
-                    let upnl_frac = ((asset.mark_price - pos.entry_price)
-                        / pos.entry_price.max(1e-12))
-                        * side.sign();
-                    let loser_thresh = position_early_loser_threshold(
+                    let (held_ms, bypass_hold) = evaluate_early_loser_hold_bypass(
                         pos,
-                        early_loser_r0_mult,
-                        early_loser_max_loss_pct,
+                        side,
+                        asset.mark_price,
+                        bar_close_ts_ms,
+                        config,
+                        state.chop_position_pids.contains(&pos.id),
+                        is_carry_pos,
+                        state.tradfi_position_pids.contains(&pos.id),
                     );
-                    let bypass_hold = !state.chop_position_pids.contains(&pos.id)
-                        && !is_carry_pos
-                        && early_loser_enabled
-                        && upnl_frac <= loser_thresh
-                        && held_ms >= 120_000;
                     let favorable_funding = -side.sign() * asset.funding_rate_hourly;
                     let adverse_funding = side.sign() * asset.funding_rate_hourly;
                     let defer_for_favorable_funding = !is_carry_pos
@@ -2360,21 +2514,16 @@ pub fn execute_rebalance_actions_with_duration(
                         }
                     };
                     let mut full_close = false;
-                    let opened_ts = pos.opened_at_ms.unwrap_or(pos.created_at_ms);
-                    let held_ms = bar_close_ts_ms.saturating_sub(opened_ts);
-                    let upnl_frac = ((asset.mark_price - pos.entry_price)
-                        / pos.entry_price.max(1e-12))
-                        * side.sign();
-                    let loser_thresh = position_early_loser_threshold(
+                    let (held_ms, bypass_hold) = evaluate_early_loser_hold_bypass(
                         &pos,
-                        early_loser_r0_mult,
-                        early_loser_max_loss_pct,
+                        side,
+                        asset.mark_price,
+                        bar_close_ts_ms,
+                        config,
+                        state.chop_position_pids.contains(&pos.id),
+                        state.carry_position_pids.contains(&pos.id),
+                        state.tradfi_position_pids.contains(&pos.id),
                     );
-                    let bypass_hold = !state.chop_position_pids.contains(&pos.id)
-                        && !state.carry_position_pids.contains(&pos.id)
-                        && early_loser_enabled
-                        && upnl_frac <= loser_thresh
-                        && held_ms >= 120_000;
                     let favorable_funding = -side.sign() * asset.funding_rate_hourly;
                     let defer_reduce = config.funding_exit_timing_enabled
                         && !bypass_hold
@@ -2499,7 +2648,10 @@ pub fn execute_rebalance_actions_with_duration(
                             pos.chase_count += 1;
                             pos.updated_at_ms = bar_close_ts_ms;
                         }
-                    } else if pos.chase_count >= config.max_alo_chase_ticks && !entries_halted {
+                    } else if pos.chase_count >= config.max_alo_chase_ticks
+                        && !entries_halted
+                        && !(s5_dd_halted && state.tradfi_position_pids.contains(&pos.id))
+                    {
                         escalate_ioc = true;
                     } else if new_px > 0.0 {
                         pos.entry_price = new_px;
@@ -2534,23 +2686,34 @@ pub fn execute_rebalance_actions_with_duration(
             }
         } else if escalate_ioc {
             if let Some(w_side) = working_side_opt {
-                let (is_chop_working, is_carry_working, req_qty) = state
+                let (is_chop_working, is_carry_working, is_tradfi_working, req_qty) = state
                     .active_positions
                     .get(&sig.asset_id)
                     .map(|p| {
                         (
                             state.chop_position_pids.contains(&p.id),
                             state.carry_position_pids.contains(&p.id),
+                            state.tradfi_position_pids.contains(&p.id),
                             p.requested_quantity,
                         )
                     })
-                    .unwrap_or((false, false, 0.0));
+                    .unwrap_or((false, false, false, 0.0));
                 let cur_vec = state.active_positions_snapshot();
                 let cur_ledger = risk_engine.evaluate_ledger(state.realized_cash_equity, &cur_vec);
                 let (eff_risk, atr_opt) = if is_chop_working {
                     (&chop_risk, None)
                 } else if is_carry_working {
                     (&carry_risk, None)
+                } else if is_tradfi_working {
+                    let atr = resolve_bar_atr_for_asset(
+                        bars,
+                        asset.mark_price,
+                        tradfi_risk.limits.protective_stop_default_pct,
+                        config,
+                        eff_bar_duration_ms,
+                        true,
+                    );
+                    (&tradfi_risk, Some(atr))
                 } else {
                     let atr = resolve_bar_atr(
                         bars,
@@ -2680,12 +2843,31 @@ pub fn execute_rebalance_actions_with_duration(
                 .then_with(|| a.asset_id.cmp(&b.asset_id))
         });
 
-        // Precompute empirical 30d covariance matrix once across active + candidate assets when multi-bar return history exists
+        // Precompute empirical 30d covariance matrix once across non-TradFi active + candidate assets when multi-bar return history exists
+        let is_tradfi_asset_id = |aid: i64| -> bool {
+            asset_by_id.get(&aid).is_some_and(|a| {
+                aegis_core::is_hip3_tradfi_coin(&a.coin)
+                    || aegis_core::is_hip3_tradfi_coin(&a.symbol)
+            })
+        };
         let mut cov_asset_ids: Vec<i64> = state
             .active_positions
-            .keys()
-            .copied()
-            .chain(candidates.iter().map(|c| c.asset_id))
+            .values()
+            .filter(|p| {
+                !state.tradfi_position_pids.contains(&p.id) && !is_tradfi_asset_id(p.asset_id)
+            })
+            .map(|p| p.asset_id)
+            .chain(
+                candidates
+                    .iter()
+                    .filter(|c| {
+                        c.event_trigger.as_deref() != Some(TRIGGER_TRADFI_REV_CARRY)
+                            && !aegis_core::is_hip3_tradfi_coin(&c.coin)
+                            && !aegis_core::is_hip3_tradfi_coin(&c.symbol)
+                            && !is_tradfi_asset_id(c.asset_id)
+                    })
+                    .map(|c| c.asset_id),
+            )
             .collect();
         cov_asset_ids.sort_unstable();
         cov_asset_ids.dedup();
@@ -2741,11 +2923,19 @@ pub fn execute_rebalance_actions_with_duration(
                 }
                 continue;
             };
+            let is_tradfi_sig = is_tradfi_sig
+                || aegis_core::is_hip3_tradfi_coin(&asset.coin)
+                || aegis_core::is_hip3_tradfi_coin(&asset.symbol);
+
+            if s5_dd_halted && is_tradfi_sig {
+                continue;
+            }
 
             if let Some(weak_sleeve) = frozen_weakest_sleeve {
                 if !is_flipped_entry
                     && !is_chop_hedge_leg
                     && !is_carry_hedge_leg
+                    && !is_tradfi_sig
                     && signal_dominant_sleeve(sig) == weak_sleeve
                 {
                     if is_carry_sig && !is_increase {
@@ -2799,19 +2989,39 @@ pub fn execute_rebalance_actions_with_duration(
                 && !partner_active_opposite_carry;
 
             let active_slots = state.active_positions.len() + state.pending_increases.len();
-            let max_slots = config.max_open_positions.max(1);
-            if requires_fresh_carry_pair {
-                if active_slots + 2 > max_slots {
+            let active_tradfi_slots = state
+                .active_positions
+                .values()
+                .chain(state.pending_increases.values())
+                .filter(|p| {
+                    state.tradfi_position_pids.contains(&p.id)
+                        || asset_by_id
+                            .get(&p.asset_id)
+                            .is_some_and(|a| aegis_core::is_hip3_tradfi_coin(&a.coin))
+                })
+                .count();
+            let active_crypto_slots = active_slots.saturating_sub(active_tradfi_slots);
+            if is_tradfi_sig {
+                let max_tradfi_slots = config.allocator.tradfi_sleeve.max_positions.max(1);
+                if active_tradfi_slots >= max_tradfi_slots {
                     state.max_positions_blocks += 1;
-                    failed_carry_assets.insert(sig.asset_id);
                     continue;
                 }
-            } else if active_slots >= max_slots {
-                state.max_positions_blocks += 1;
-                if is_carry_sig && !is_increase {
-                    failed_carry_assets.insert(sig.asset_id);
+            } else {
+                let max_slots = config.max_open_positions.max(1);
+                if requires_fresh_carry_pair {
+                    if active_crypto_slots + 2 > max_slots {
+                        state.max_positions_blocks += 1;
+                        failed_carry_assets.insert(sig.asset_id);
+                        continue;
+                    }
+                } else if active_crypto_slots >= max_slots {
+                    state.max_positions_blocks += 1;
+                    if is_carry_sig && !is_increase {
+                        failed_carry_assets.insert(sig.asset_id);
+                    }
+                    continue;
                 }
-                continue;
             }
 
             if config.max_entries_per_bar > 0 {
@@ -2891,18 +3101,32 @@ pub fn execute_rebalance_actions_with_duration(
             let raw_capped_weight = sig
                 .target_weight
                 .clamp(-max_per_pos_weight, max_per_pos_weight);
-            let capped_target_weight =
-                if dd_gross_mult < 1.0 && !is_chop_hedge_leg && !is_carry_hedge_leg {
-                    raw_capped_weight * dd_gross_mult
-                } else {
-                    raw_capped_weight
-                };
+            let capped_target_weight = if dd_gross_mult < 1.0
+                && !is_chop_hedge_leg
+                && !is_carry_hedge_leg
+                && !is_tradfi_sig
+            {
+                raw_capped_weight * dd_gross_mult
+            } else {
+                raw_capped_weight
+            };
             let cur_vec = state.active_positions_snapshot();
             let cur_ledger = risk_engine.evaluate_ledger(state.realized_cash_equity, &cur_vec);
             let (eff_risk, atr_opt) = if is_chop_sig {
                 (&chop_risk, None)
             } else if is_carry_sig {
                 (&carry_risk, None)
+            } else if is_tradfi_sig {
+                let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
+                let atr = resolve_bar_atr_for_asset(
+                    bars,
+                    asset.mark_price,
+                    tradfi_risk.limits.protective_stop_default_pct,
+                    config,
+                    eff_bar_duration_ms,
+                    true,
+                );
+                (&tradfi_risk, Some(atr))
             } else {
                 let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
                 let atr = resolve_bar_atr(
@@ -2963,6 +3187,7 @@ pub fn execute_rebalance_actions_with_duration(
             if config.enable_funding_hold_cost_gate
                 && !is_chop_sig
                 && !is_carry_sig
+                && !is_tradfi_sig
                 && !is_flipped_entry
                 && !is_increase
                 && sig.event_trigger.as_deref() != Some("CAPITULATION_FLUSH")
@@ -2979,13 +3204,23 @@ pub fn execute_rebalance_actions_with_duration(
             }
 
             // Empirical 30d covariance portfolio sigma ceiling (`v2.2`)
-            if !is_chop_sig && !is_carry_sig && has_empirical_cov && !cov_matrix.is_empty() {
+            if !is_chop_sig
+                && !is_carry_sig
+                && !is_tradfi_sig
+                && has_empirical_cov
+                && !cov_matrix.is_empty()
+            {
                 let mut base_exposures = vec![0.0_f64; cov_asset_ids.len()];
                 for pos in state
                     .active_positions
                     .values()
                     .chain(state.pending_increases.values())
                 {
+                    if state.tradfi_position_pids.contains(&pos.id)
+                        || is_tradfi_asset_id(pos.asset_id)
+                    {
+                        continue;
+                    }
                     if let (Some(&idx), Ok(p_side)) = (
                         cov_idx_by_asset.get(&pos.asset_id),
                         OrderSide::parse(&pos.side),

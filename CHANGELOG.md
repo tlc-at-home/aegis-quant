@@ -6,7 +6,39 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [3.0.0] — Unreleased
+## [3.1.0] — 2026-12-21
+
+Validated HIP-3 `xyz` TradFi Sleeve 5 (`trend_carry`) upgrade with cross-sleeve isolation, zero DDL changes, and `C62 Opt1` (`0.88 / 0.12 @ 1.00x`, `$15M` OI default).
+
+### Highlights
+- **Sleeve 5 `trend_carry` Signal & `C62 Opt1` Defaults**:
+  - Updated `StrategyProfile::V3MedS1WithXyz` (`v3-meds1-with-xyz`, 45-key schema preserved) to `s1_carry_mom_budget = 0.88`, `s5_tradfi_budget = 0.12`, `tradfi_max_positions = 3`, `max_open_positions = 6`, and `max_single_asset_weight = 0.18`.
+  - Raised default `tradfi_min_open_interest_usdc` from `100000.0` to **`15000000.0`** (`$15M` Tier-1 OI) in `aegis-core`, `aegis-db`, `aegis-signals`, and `aegis-execution`.
+- **21 Zero-DDL `tradfi_*` System Config Keys**:
+  - Added and validated `tradfi_signal_mode` (`trend_carry` default), `tradfi_stop_atr_mult` (`5.0`), `tradfi_stop_default_pct` (`0.080`), `tradfi_max_stop_pct` (`0.0`), `tradfi_min_stop_pct` (`0.0025`), `tradfi_tp_atr_mult` (`12.0`), `tradfi_tp_default_pct` (`0.250`), `tradfi_max_tp_pct` (`0.0`), `tradfi_breakeven_trigger_r` (`1.50`), `tradfi_stagnation_time_stop_hours` (`0.0`), `tradfi_stop_out_cooldown_sec` (`14400`), `tradfi_early_loser_invalidation_enabled` (`false`), `tradfi_signal_exit_confirm_bars` (`2`), `tradfi_entry_min_composite` (`0.20`), `tradfi_hold_min_composite` (`0.06`), `tradfi_shock_veto_atr` (`2.25`), `tradfi_sizing_vol_floor` (`0.15`), `tradfi_max_single_weight` (`0.06`), `tradfi_min_edge_to_cost_mult` (`2.5`), `tradfi_block_weekend_entries` (`true`), and `tradfi_sleeve_max_drawdown_pct` (`0.05`).
+- **Cross-Sleeve Isolation & 7d/5% S5 Drawdown Brake (Round 4 Live/Paper/Backtest Parity)**:
+  - Isolated Sleeve 5 from crypto `dd_gross_mult` Tier 1/2 scaling (keeping Tier 3, 24h DD halt, and `RUIN_HALT` strictly active), exempted S5 from Tier 2 `frozen_weakest_sleeve`, isolated 30-day covariance sigma checks to crypto positions, partitioned portfolio heat across crypto vs TradFi, and exempted S5 from crypto funding hold-cost gating.
+  - Added the per-sleeve 7-day / `5%` S5 drawdown circuit breaker (`tradfi_sleeve_max_drawdown_pct = 0.05`) in both backtest and live/paper execution.
+- **Version Bump**:
+  - Updated workspace crates, `PLATFORM_VERSION`, `system_config` seed/description, WebUI fallback, CLI help, and deployment scripts to `3.1.0`.
+
+### Verified Round 4 Mainnet Benchmarks (365d `4h`, `$10,000` Equity, `--trials 25`, Wood Fees)
+- **Gate 1 — Pure Crypto Invariance (`v3-meds1-diversified`, `N40/C62/C92` bit-exact)**:
+  - `1x`: `+34.17%` | `SR 1.43` | `MaxDD 12.10%` | `PF 1.34` | `364` trades | `0` halts
+  - `6-fold WF (60d/45d)`: `+23.76%` | `MeanSR 0.92` | `WorstDD 11.28%` | `4/6` wins
+- **`C62 Opt1` (`v3-meds1-with-xyz`, `0.88 / 0.12 @ 1.00x`, `$15M` OI default, `trend_carry`) — PASSES ALL 5 GATES**:
+  - `1x`: **`+46.02%`** | **`SR 1.75`** | **`MaxDD 10.56%`** | `PF 1.35` | `623` trades | `S5 +$825.49` (`251` trades, `0` dead months) | `0` halts
+  - `2x / 3x`: `+24.48%` (`SR 1.22`, `S5 +$695.36`) / `+22.03%` (`SR 1.12`, `S5 +$638.97`)
+  - `6-fold WF (60d/45d)`: **`+40.71%`** | **`MeanSR 1.46`** | **`WorstDD 9.13%`** | **`5/6` wins** | **`S5_OOS +$419.45`** (`186` trades, positive in all 6 folds)
+
+### Upgrade Guide (`v3.0.0` -> `v3.1.0`)
+1. Build or deploy the `v3.1.0` `aegis-quant` release binary.
+2. Run `aegis-quant db --init` to seed the 21 new `tradfi_*` keys and update `platform_version` to `3.1.0` (zero DDL changes; existing custom values remain intact).
+3. On databases previously seeded with `tradfi_min_open_interest_usdc = 100000.0`, run `aegis-quant config sync-roadmap --dry-run` / explicitly update `tradfi_min_open_interest_usdc` to `15000000.0` if desired, and preview `aegis-quant config apply-profile v3-meds1-with-xyz --dry-run` before `--apply`.
+
+---
+
+## [3.0.0] — Merged in PR #9 (untagged)
 
 Major strategy, multi-asset, and paper-trading release built on 365-day Hyperliquid Mainnet research.
 

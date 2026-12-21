@@ -6031,7 +6031,7 @@ mod tests {
                 oracle_price: last_close,
                 funding_rate_hourly: fr,
                 day_volume_usdc: 30_000_000.0,
-                open_interest_usdc: 12_000_000.0,
+                open_interest_usdc: 20_000_000.0,
                 prev_day_price: last_close,
                 is_core_eligible: true,
                 is_event_eligible: true,
@@ -6084,5 +6084,1481 @@ mod tests {
         let rep_crypto = bt_crypto.run_walk_forward(&assets, &bars_by_asset).unwrap();
         assert_eq!(rep_crypto.s5_attribution_usdc, 0.0);
         assert!(!rep_crypto.sleeve_breakdown.contains_key("S5"));
+    }
+
+    fn s5_test_asset(
+        base: &ExchangeAsset,
+        id: i64,
+        sym: &str,
+        coin: &str,
+        px: f64,
+        tick: f64,
+    ) -> ExchangeAsset {
+        let mut a = base.clone();
+        a.id = id;
+        a.symbol = sym.to_string();
+        a.coin = coin.to_string();
+        a.mark_price = px;
+        a.mid_price = px;
+        a.oracle_price = px;
+        a.tick_size = tick;
+        a.lot_step_size = 0.001;
+        a.funding_rate_hourly = 0.0;
+        a.day_volume_usdc = 50_000_000.0;
+        a
+    }
+
+    fn s5_test_bars(asset_id: i64, t0: i64, bar_ms: i64, px: f64, half_frac: f64) -> Vec<OhlcvBar> {
+        (0..20)
+            .map(|i| {
+                let ts = t0 + (i as i64) * bar_ms;
+                OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: ts,
+                    open: px,
+                    high: px * (1.0 + half_frac),
+                    low: px * (1.0 - half_frac),
+                    close: px,
+                    volume: 500_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                }
+            })
+            .collect()
+    }
+
+    fn s5_test_sig(
+        asset: &ExchangeAsset,
+        w: f64,
+        action: &str,
+        is_tradfi: bool,
+    ) -> aegis_signals::SleeveSignalInput {
+        aegis_signals::SleeveSignalInput {
+            asset_id: asset.id,
+            symbol: asset.symbol.clone(),
+            coin: asset.coin.clone(),
+            mark_price: asset.mark_price,
+            day_volume_usdc: asset.day_volume_usdc,
+            funding_rate_hourly: 0.0,
+            annualized_vol: if is_tradfi { 0.15 } else { 0.25 },
+            market_beta: if is_tradfi { 0.2 } else { 0.5 },
+            s1_mom_score: if is_tradfi { 0.0 } else { 0.8 },
+            s1_carry_score: 0.0,
+            s2_trend_alignment: 0,
+            s2_vol_surge_ratio: 1.0,
+            s3_funding_zscore: 0.0,
+            s3_flush_atr_mult: 0.0,
+            w_s1_carry_mom: if is_tradfi { 0.0 } else { w },
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: if is_tradfi { w } else { 0.0 },
+            raw_combined_weight: w,
+            target_weight: w,
+            current_weight: 0.0,
+            delta_weight: w,
+            event_trigger: is_tradfi.then(|| aegis_signals::TRIGGER_TRADFI_REV_CARRY.to_string()),
+            rebalance_action: action.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_s5_tradfi_risk_atr_floor_fill_ioc_stop_be_stagnation_and_early_loser_parity() {
+        use crate::settlement::{
+            execute_rebalance_actions_with_duration, fill_working_orders_with_config,
+            process_intrabar_stops_and_funding, resolve_bar_atr_for_asset,
+        };
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput};
+
+        let mut base_cfg_map = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1WithXyz.apply_to(&mut base_cfg_map);
+        base_cfg_map.insert("min_position_hold_sec", "900");
+        base_cfg_map.insert("min_entry_interval_sec", "0");
+        base_cfg_map.insert("max_alo_chase_ticks", "2");
+        base_cfg_map.insert("maker_first_low_urgency_entries", "false");
+        base_cfg_map.insert("backtest_enable_queue_partial_fills", "false");
+        base_cfg_map.insert("slippage_bps", "0.0");
+        base_cfg_map.insert("backtest_half_spread_bps", "0.0");
+        base_cfg_map.insert("backtest_impact_coeff_bps", "0.0");
+        base_cfg_map.insert("backtest_simulated_latency_ms", "0");
+        base_cfg_map.insert("funding_entry_timing_enabled", "false");
+        base_cfg_map.insert("funding_exit_timing_enabled", "false");
+        base_cfg_map.insert("profit_gate_signal_exits", "false");
+
+        let wide_cfg = BacktestConfig::from_config_map(&base_cfg_map, 10);
+        let wide_risk = RiskEngine::new(wide_cfg.risk_limits.clone());
+
+        let (base_assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let eur = s5_test_asset(
+            &base_assets[0],
+            1001,
+            "xyz:EUR-USDC",
+            "xyz:EUR",
+            1.10,
+            0.0001,
+        );
+        let nvda = s5_test_asset(
+            &base_assets[0],
+            1002,
+            "xyz:NVDA-USDC",
+            "xyz:NVDA",
+            120.0,
+            0.01,
+        );
+        let btc = s5_test_asset(&base_assets[0], 1, "BTC-USDC", "BTC", 120.0, 0.01);
+        let assets = vec![eur.clone(), nvda.clone(), btc.clone()];
+
+        let t0 = 1_700_000_000_000_i64;
+        let bar_ms = 14_400_000_i64; // 4h
+        let mut bars_map = HashMap::new();
+        bars_map.insert(1001_i64, s5_test_bars(1001, t0, bar_ms, 1.10, 0.00075)); // 15 bps TR
+        bars_map.insert(1002_i64, s5_test_bars(1002, t0, bar_ms, 120.0, 0.00075)); // 15 bps TR
+        bars_map.insert(1_i64, s5_test_bars(1, t0, bar_ms, 120.0, 0.00075)); // 15 bps TR
+        let flat_tiny_bars = s5_test_bars(9999, t0, bar_ms, 100.0, 0.00025); // 5 bps TR -> tests 10 bps vs 40 bps floor
+
+        // Verify resolve_bar_atr_for_asset floors: 10 bps for TradFi vs 40 bps for crypto
+        let tf_atr =
+            resolve_bar_atr_for_asset(&flat_tiny_bars, 100.0, 0.08, &wide_cfg, bar_ms, true);
+        let cr_atr =
+            resolve_bar_atr_for_asset(&flat_tiny_bars, 100.0, 0.04, &wide_cfg, bar_ms, false);
+        assert!(
+            (tf_atr / 100.0 - 0.0010).abs() < 1e-6,
+            "TradFi ATR floor must be 10 bps, got {}",
+            tf_atr / 100.0
+        );
+        assert!(
+            (cr_atr / 100.0 - 0.0040).abs() < 1e-6,
+            "Crypto ATR floor must be 40 bps, got {}",
+            cr_atr / 100.0
+        );
+
+        let point_bars: HashMap<i64, &[OhlcvBar]> =
+            bars_map.iter().map(|(&k, v)| (k, v.as_slice())).collect();
+        let entry_ts = t0 + 20 * bar_ms;
+        let base_cycle = SignalCycleOutput {
+            signals: vec![
+                s5_test_sig(&eur, 0.06, "OPEN_LONG", true),
+                s5_test_sig(&nvda, 0.06, "OPEN_LONG", true),
+                s5_test_sig(&btc, 0.12, "OPEN_LONG", false),
+            ],
+            breadth: MarketBreadthSnapshot::default(),
+            risk_tier: aegis_core::RiskTier::Standard,
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.12,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            s5_gross_weight: 0.12,
+            total_gross_weight: 0.24,
+            total_net_weight: 0.24,
+            carry_partner_by_asset: HashMap::new(),
+        };
+
+        // ── Part A: Round 2A wide trend defaults (5.0x ATR SL, 12.0x ATR TP, 1.50R BE, 0h stag, early_loser=false) ──
+        let mut wide_state = SimulationState::new(10_000.0);
+        let wide_ledger = wide_risk.evaluate_ledger(10_000.0, &[]);
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &base_cycle,
+            &wide_ledger,
+            entry_ts,
+            bar_ms,
+            &wide_cfg,
+            &wide_risk,
+            &mut wide_state,
+        )
+        .unwrap();
+
+        let fill_eur = OhlcvBar {
+            high: 1.1005,
+            low: 1.0995,
+            ..bars_map[&1001][19].clone()
+        };
+        let fill_btc = OhlcvBar {
+            high: 120.05,
+            low: 119.95,
+            ..bars_map[&1][19].clone()
+        };
+        let mut cur_fill = HashMap::new();
+        cur_fill.insert(1001_i64, &fill_eur);
+        cur_fill.insert(1_i64, &fill_btc);
+        fill_working_orders_with_config(
+            &[eur.clone(), btc.clone()],
+            &point_bars,
+            &cur_fill,
+            entry_ts + bar_ms,
+            bar_ms,
+            wide_cfg.effective_maker_fee_bps(),
+            &wide_cfg,
+            &wide_risk,
+            &mut wide_state,
+        )
+        .unwrap();
+        let wide_eur = &wide_state.active_positions[&1001];
+        let wide_sl_pct =
+            (wide_eur.entry_price - wide_eur.protective_stop_px) / wide_eur.entry_price;
+        let wide_tp_pct = (wide_eur.take_profit_px - wide_eur.entry_price) / wide_eur.entry_price;
+        assert!(
+            (wide_sl_pct - 0.0075).abs() < 0.0005,
+            "Round 2A wide default xyz:EUR fill SL must be ~75 bps (15 bps * 5.0), got {:.5}",
+            wide_sl_pct
+        );
+        assert!(
+            (wide_tp_pct - 0.0180).abs() < 0.0008,
+            "Round 2A wide default xyz:EUR fill TP must be ~180 bps (15 bps * 12.0), got {:.5}",
+            wide_tp_pct
+        );
+        let wide_btc = &wide_state.active_positions[&1];
+        let wide_btc_sl_pct =
+            (wide_btc.entry_price - wide_btc.protective_stop_px) / wide_btc.entry_price;
+        assert!(wide_btc_sl_pct >= 0.0080);
+
+        // Wide IOC escalation for xyz:NVDA (~75 bps SL)
+        wide_state
+            .active_positions
+            .get_mut(&1002)
+            .unwrap()
+            .chase_count = 2;
+        let wide_ioc_ledger = wide_risk.evaluate_ledger(
+            wide_state.realized_cash_equity,
+            &wide_state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            std::slice::from_ref(&nvda),
+            &point_bars,
+            &SignalCycleOutput {
+                signals: vec![s5_test_sig(&nvda, 0.06, "HOLD", true)],
+                ..base_cycle.clone()
+            },
+            &wide_ioc_ledger,
+            entry_ts + bar_ms,
+            bar_ms,
+            &wide_cfg,
+            &wide_risk,
+            &mut wide_state,
+        )
+        .unwrap();
+        assert_eq!(wide_state.ioc_escalations, 1);
+        let wide_nvda = &wide_state.active_positions[&1002];
+        let wide_nvda_sl =
+            (wide_nvda.entry_price - wide_nvda.protective_stop_px) / wide_nvda.entry_price;
+        assert!((wide_nvda_sl - 0.0075).abs() < 0.0005);
+
+        // Wide 1.50R BE: +0.88R does NOT ratchet stop above entry; +1.55R DOES ratchet above entry
+        let w_eur_entry = wide_state.active_positions[&1001].entry_price;
+        let w_eur_r0 = wide_state.active_positions[&1001].entry_r0;
+        let mut w_eur_088 = eur.clone();
+        w_eur_088.mark_price = w_eur_entry + 0.50 * w_eur_r0;
+        let bar_088 = OhlcvBar {
+            open: w_eur_entry,
+            high: w_eur_entry + 0.88 * w_eur_r0,
+            low: w_eur_entry,
+            close: w_eur_088.mark_price,
+            ..bars_map[&1001][19].clone()
+        };
+        let mut cur_w_be = HashMap::new();
+        cur_w_be.insert(1001_i64, &bar_088);
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&w_eur_088),
+            &point_bars,
+            &cur_w_be,
+            &HashSet::new(),
+            entry_ts + 2 * bar_ms,
+            bar_ms,
+            4.0,
+            &wide_cfg,
+            &wide_risk,
+            &mut wide_state,
+        )
+        .unwrap();
+        assert!(
+            wide_state.active_positions[&1001].protective_stop_px < w_eur_entry,
+            "Round 2A 1.50R BE must NOT ratchet at +0.88R"
+        );
+        let mut w_eur_155 = eur.clone();
+        w_eur_155.mark_price = w_eur_entry + 1.10 * w_eur_r0;
+        let bar_155 = OhlcvBar {
+            high: w_eur_entry + 1.55 * w_eur_r0,
+            close: w_eur_155.mark_price,
+            ..bar_088.clone()
+        };
+        cur_w_be.insert(1001_i64, &bar_155);
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&w_eur_155),
+            &point_bars,
+            &cur_w_be,
+            &HashSet::new(),
+            entry_ts + 3 * bar_ms,
+            bar_ms,
+            4.0,
+            &wide_cfg,
+            &wide_risk,
+            &mut wide_state,
+        )
+        .unwrap();
+        assert!(
+            wide_state.active_positions[&1001].protective_stop_px > w_eur_entry,
+            "Round 2A 1.50R BE must ratchet above entry at +1.55R"
+        );
+
+        // Wide 0h stagnation & early_loser=false defaults: 36h flat stays open, early REDUCE stays held
+        let w_nvda_opened = wide_state.active_positions[&1002].opened_at_ms.unwrap();
+        let w_nvda_entry = wide_state.active_positions[&1002].entry_price;
+        let mut flat_nvda = nvda.clone();
+        flat_nvda.mark_price = w_nvda_entry;
+        let stag_nvda_bar = OhlcvBar {
+            open: w_nvda_entry,
+            high: w_nvda_entry + 0.02,
+            low: w_nvda_entry - 0.02,
+            close: w_nvda_entry,
+            ..bars_map[&1002][19].clone()
+        };
+        let mut cur_w_stag = HashMap::new();
+        cur_w_stag.insert(1002_i64, &stag_nvda_bar);
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&flat_nvda),
+            &point_bars,
+            &cur_w_stag,
+            &HashSet::new(),
+            w_nvda_opened + 36 * 3_600_000,
+            bar_ms,
+            4.0,
+            &wide_cfg,
+            &wide_risk,
+            &mut wide_state,
+        )
+        .unwrap();
+        assert!(wide_state.active_positions.contains_key(&1002));
+        assert_eq!(wide_state.stagnation_stop_count, 0);
+
+        let mut w_nvda_loss = nvda.clone();
+        w_nvda_loss.mark_price = w_nvda_entry * 0.98;
+        if let Some(p) = wide_state.active_positions.get_mut(&1002) {
+            p.opened_at_ms = Some(entry_ts);
+        }
+        let w_el_ledger = wide_risk.evaluate_ledger(
+            wide_state.realized_cash_equity,
+            &wide_state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            std::slice::from_ref(&w_nvda_loss),
+            &point_bars,
+            &SignalCycleOutput {
+                signals: vec![s5_test_sig(&w_nvda_loss, 0.0, "REDUCE", true)],
+                ..base_cycle.clone()
+            },
+            &w_el_ledger,
+            entry_ts + 240_000,
+            bar_ms,
+            &wide_cfg,
+            &wide_risk,
+            &mut wide_state,
+        )
+        .unwrap();
+        assert!(
+            wide_state.active_positions.contains_key(&1002),
+            "Round 2A tradfi_early_loser_invalidation_enabled=false must respect min_hold_ms"
+        );
+
+        // ── Part B: Explicit tight overrides (2.0 ATR SL -> ~30 bps, 3.5 ATR TP -> ~52.5 bps, 0.85R BE, 36h stag, 4h CD, early_loser=true) ──
+        let mut tight_cfg_map = base_cfg_map;
+        tight_cfg_map.insert("tradfi_stop_atr_mult", "2.0");
+        tight_cfg_map.insert("tradfi_stop_default_pct", "0.020");
+        tight_cfg_map.insert("tradfi_max_stop_pct", "0.030");
+        tight_cfg_map.insert("tradfi_tp_atr_mult", "3.5");
+        tight_cfg_map.insert("tradfi_tp_default_pct", "0.040");
+        tight_cfg_map.insert("tradfi_max_tp_pct", "0.060");
+        tight_cfg_map.insert("tradfi_breakeven_trigger_r", "0.85");
+        tight_cfg_map.insert("tradfi_stagnation_time_stop_hours", "36.0");
+        tight_cfg_map.insert("tradfi_early_loser_invalidation_enabled", "true");
+        let cfg = BacktestConfig::from_config_map(&tight_cfg_map, 10);
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        let mut state = SimulationState::new(10_000.0);
+        let ledger = risk_engine.evaluate_ledger(10_000.0, &[]);
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &base_cycle,
+            &ledger,
+            entry_ts,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+
+        let opened = fill_working_orders_with_config(
+            &[eur.clone(), btc.clone()],
+            &point_bars,
+            &cur_fill,
+            entry_ts + bar_ms,
+            bar_ms,
+            cfg.effective_maker_fee_bps(),
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(opened.contains(&1001) && opened.contains(&1));
+        let eur_open = &state.active_positions[&1001];
+        let eur_sl_pct =
+            (eur_open.entry_price - eur_open.protective_stop_px) / eur_open.entry_price;
+        let eur_tp_pct = (eur_open.take_profit_px - eur_open.entry_price) / eur_open.entry_price;
+        assert!(
+            (eur_sl_pct - 0.0030).abs() < 0.0005,
+            "Tight xyz:EUR passive fill SL must be ~30 bps (15 bps ATR * 2.0), got {:.5}",
+            eur_sl_pct
+        );
+        assert!(
+            (eur_tp_pct - 0.00525).abs() < 0.0006,
+            "Tight xyz:EUR passive fill TP must be ~52.5 bps (15 bps ATR * 3.5), got {:.5}",
+            eur_tp_pct
+        );
+
+        state.active_positions.get_mut(&1002).unwrap().chase_count = 2;
+        let cur_ledger = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            std::slice::from_ref(&nvda),
+            &point_bars,
+            &SignalCycleOutput {
+                signals: vec![s5_test_sig(&nvda, 0.06, "HOLD", true)],
+                ..base_cycle.clone()
+            },
+            &cur_ledger,
+            entry_ts + bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.ioc_escalations, 1);
+        let nvda_open = &state.active_positions[&1002];
+        let nvda_sl_pct =
+            (nvda_open.entry_price - nvda_open.protective_stop_px) / nvda_open.entry_price;
+        assert!((nvda_sl_pct - 0.0030).abs() < 0.0005);
+
+        // 0.85R BE ratchet on xyz:EUR
+        let eur_entry = state.active_positions[&1001].entry_price;
+        let eur_r0 = state.active_positions[&1001].entry_r0;
+        let mut eur_be_asset = eur.clone();
+        eur_be_asset.mark_price = eur_entry + 0.50 * eur_r0;
+        let eur_be_bar = OhlcvBar {
+            open: eur_entry,
+            high: eur_entry + 0.88 * eur_r0,
+            low: eur_entry,
+            close: eur_be_asset.mark_price,
+            ..bars_map[&1001][19].clone()
+        };
+        let mut cur_be = HashMap::new();
+        cur_be.insert(1001_i64, &eur_be_bar);
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&eur_be_asset),
+            &point_bars,
+            &cur_be,
+            &HashSet::new(),
+            entry_ts + 2 * bar_ms,
+            bar_ms,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.active_positions[&1001].protective_stop_px > eur_entry);
+
+        // 36h stagnation time-stop on xyz:NVDA (35h open, 36h closes)
+        let nvda_opened = state.active_positions[&1002].opened_at_ms.unwrap();
+        let nvda_entry = state.active_positions[&1002].entry_price;
+        flat_nvda.mark_price = nvda_entry;
+        let tight_stag_bar = OhlcvBar {
+            open: nvda_entry,
+            high: nvda_entry + 0.02,
+            low: nvda_entry - 0.02,
+            close: nvda_entry,
+            ..bars_map[&1002][19].clone()
+        };
+        let mut cur_stag = HashMap::new();
+        cur_stag.insert(1002_i64, &tight_stag_bar);
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&flat_nvda),
+            &point_bars,
+            &cur_stag,
+            &HashSet::new(),
+            nvda_opened + 35 * 3_600_000,
+            bar_ms,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.active_positions.contains_key(&1002));
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&flat_nvda),
+            &point_bars,
+            &cur_stag,
+            &HashSet::new(),
+            nvda_opened + 36 * 3_600_000,
+            bar_ms,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(!state.active_positions.contains_key(&1002));
+        assert_eq!(state.stagnation_stop_count, 1);
+
+        // 4h (14_400s) TradFi stop-out cooldown
+        let stop_ts = entry_ts + 3 * bar_ms;
+        let eur_sl_px = state.active_positions[&1001].protective_stop_px;
+        let eur_sl_bar = OhlcvBar {
+            open: eur_sl_px + 0.001,
+            high: eur_sl_px + 0.002,
+            low: eur_sl_px - 0.002,
+            close: eur_sl_px,
+            ..bars_map[&1001][19].clone()
+        };
+        let mut cur_sl = HashMap::new();
+        cur_sl.insert(1001_i64, &eur_sl_bar);
+        let mut sl_cfg = cfg.clone();
+        sl_cfg.stop_out_cooldown_override_bars = None;
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&eur),
+            &point_bars,
+            &cur_sl,
+            &HashSet::new(),
+            stop_ts,
+            bar_ms,
+            4.0,
+            &sl_cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            state.cooldown_until_ms.get(&1001).map(|(exp, _, _)| *exp),
+            Some(stop_ts + 14_400_000)
+        );
+
+        // Early-loser hold bypass when tradfi_early_loser_invalidation_enabled=true vs crypto=false
+        let mut el_state = SimulationState::new(10_000.0);
+        let mut eur_loss_pos = state.closed_positions[0].clone();
+        eur_loss_pos.id = 501;
+        eur_loss_pos.asset_id = 1001;
+        eur_loss_pos.status = "OPEN".to_string();
+        eur_loss_pos.fsm_state = "FILLED_OPEN".to_string();
+        eur_loss_pos.entry_price = 1.10;
+        eur_loss_pos.entry_r0 = 0.0033;
+        eur_loss_pos.filled_quantity = 100.0;
+        eur_loss_pos.requested_quantity = 100.0;
+        eur_loss_pos.opened_at_ms = Some(entry_ts);
+        eur_loss_pos.created_at_ms = entry_ts;
+        eur_loss_pos.exit_price = None;
+        eur_loss_pos.closed_at_ms = None;
+        eur_loss_pos.exit_reason = None;
+        el_state.tradfi_position_pids.insert(501);
+        el_state.active_positions.insert(1001, eur_loss_pos);
+
+        let mut btc_loss_pos = state.active_positions.remove(&1).unwrap();
+        btc_loss_pos.id = 502;
+        btc_loss_pos.entry_price = 120.0;
+        btc_loss_pos.entry_r0 = 2.40;
+        btc_loss_pos.opened_at_ms = Some(entry_ts);
+        btc_loss_pos.created_at_ms = entry_ts;
+        el_state.active_positions.insert(1, btc_loss_pos);
+
+        let mut eur_down = eur.clone();
+        eur_down.mark_price = 1.08;
+        let mut btc_down = btc.clone();
+        btc_down.mark_price = 114.0;
+        let el_ledger = risk_engine.evaluate_ledger(
+            el_state.realized_cash_equity,
+            &el_state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            &[eur_down.clone(), btc_down.clone()],
+            &point_bars,
+            &SignalCycleOutput {
+                signals: vec![
+                    s5_test_sig(&eur_down, 0.0, "REDUCE", true),
+                    s5_test_sig(&btc_down, 0.0, "REDUCE", false),
+                ],
+                ..base_cycle
+            },
+            &el_ledger,
+            entry_ts + 240_000,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut el_state,
+        )
+        .unwrap();
+        assert!(!el_state.active_positions.contains_key(&1001));
+        assert!(el_state.active_positions.contains_key(&1));
+    }
+
+    #[test]
+    fn test_s5_partitioned_slot_pools_isolate_crypto_and_tradfi_caps() {
+        use crate::settlement::execute_rebalance_actions_with_duration;
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput, SleeveSignalInput};
+
+        let mut cfg_map = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1WithXyz.apply_to(&mut cfg_map);
+        cfg_map.insert("max_open_positions", "6");
+        cfg_map.insert("tradfi_max_positions", "3");
+        cfg_map.insert("min_entry_interval_sec", "0");
+        cfg_map.insert("funding_entry_timing_enabled", "false");
+        let cfg = BacktestConfig::from_config_map(&cfg_map, 10);
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        let (base_assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let mut assets = Vec::new();
+        for id in 1..=7_i64 {
+            assets.push(s5_test_asset(
+                &base_assets[0],
+                id,
+                &format!("C{id}-USDC"),
+                &format!("C{id}"),
+                100.0,
+                0.01,
+            ));
+        }
+        for (idx, coin) in ["xyz:NVDA", "xyz:EUR", "xyz:BRENTOIL", "xyz:GOLD"]
+            .iter()
+            .enumerate()
+        {
+            let id = 1001 + idx as i64;
+            assets.push(s5_test_asset(
+                &base_assets[0],
+                id,
+                &format!("{coin}-USDC"),
+                coin,
+                100.0,
+                0.01,
+            ));
+        }
+
+        let t0 = 1_700_000_000_000_i64;
+        let bar_ms = 14_400_000_i64;
+        let bars_map: HashMap<i64, Vec<OhlcvBar>> = assets
+            .iter()
+            .map(|a| (a.id, s5_test_bars(a.id, t0, bar_ms, 100.0, 0.005)))
+            .collect();
+        let point_bars: HashMap<i64, &[OhlcvBar]> =
+            bars_map.iter().map(|(&k, v)| (k, v.as_slice())).collect();
+
+        let mk_open_pos = |pid: i64, aid: i64| PositionRecord {
+            id: pid,
+            asset_id: aid,
+            client_order_id: format!("bt-init-{pid}"),
+            side: "LONG".to_string(),
+            status: "OPEN".to_string(),
+            fsm_state: "FILLED_OPEN".to_string(),
+            entry_price: 100.0,
+            current_price: 100.0,
+            exit_price: None,
+            requested_quantity: 0.5,
+            filled_quantity: 0.5,
+            reserved_margin_usdc: 0.0,
+            committed_notional_usdc: 50.0,
+            portfolio_weight: 0.005,
+            s1_weight_contrib: 0.005,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            protective_stop_px: 98.0,
+            entry_r0: 2.0,
+            protective_stop_oid: None,
+            take_profit_px: 105.0,
+            take_profit_oid: None,
+            highest_price_seen: 100.0,
+            lowest_price_seen: 100.0,
+            chase_count: 0,
+            realized_pnl_usdc: 0.0,
+            unrealized_pnl_usdc: 0.0,
+            fees_paid_usdc: 0.0,
+            funding_accrued_usdc: 0.0,
+            slippage_paid_usdc: 0.0,
+            exchange_order_id: Some(format!("hl-{pid}")),
+            created_at_ms: t0,
+            opened_at_ms: Some(t0),
+            closed_at_ms: None,
+            updated_at_ms: t0,
+            exit_reason: None,
+        };
+
+        // Case A: 6 full crypto positions do NOT block 3 S5 TradFi entries; 4th TradFi & 7th crypto ARE blocked
+        let mut st_a = SimulationState::new(100_000.0);
+        for aid in 1..=6_i64 {
+            st_a.active_positions.insert(aid, mk_open_pos(aid, aid));
+        }
+        st_a.next_pos_id = 100;
+        let ledger_a = risk_engine.evaluate_ledger(100_000.0, &st_a.active_positions_snapshot());
+        let cycle_a = SignalCycleOutput {
+            signals: vec![
+                s5_test_sig(&assets[6], 0.10, "OPEN_LONG", false), // 7th crypto -> blocked
+                s5_test_sig(&assets[7], 0.06, "OPEN_LONG", true),  // xyz:NVDA -> enters
+                s5_test_sig(&assets[8], 0.06, "OPEN_LONG", true),  // xyz:EUR -> enters
+                s5_test_sig(&assets[9], 0.06, "OPEN_LONG", true),  // xyz:BRENTOIL -> enters
+                s5_test_sig(&assets[10], 0.06, "OPEN_LONG", true), // xyz:GOLD -> blocked
+            ],
+            breadth: MarketBreadthSnapshot::default(),
+            risk_tier: aegis_core::RiskTier::Standard,
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.70,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            s5_gross_weight: 0.24,
+            total_gross_weight: 0.94,
+            total_net_weight: 0.94,
+            carry_partner_by_asset: HashMap::new(),
+        };
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle_a,
+            &ledger_a,
+            t0 + 20 * bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut st_a,
+        )
+        .unwrap();
+        assert!(!st_a.active_positions.contains_key(&7));
+        assert!(st_a.active_positions.contains_key(&1001));
+        assert!(st_a.active_positions.contains_key(&1002));
+        assert!(st_a.active_positions.contains_key(&1003));
+        assert!(!st_a.active_positions.contains_key(&1004));
+        assert_eq!(st_a.active_positions.len(), 9);
+        assert_eq!(st_a.max_positions_blocks, 2);
+
+        // Case B: 3 full S5 TradFi positions do NOT block 6 crypto entries; 7th crypto & 4th TradFi ARE blocked
+        let mut st_b = SimulationState::new(100_000.0);
+        for (idx, aid) in (1001..=1003_i64).enumerate() {
+            let pid = 50 + idx as i64;
+            st_b.tradfi_position_pids.insert(pid);
+            st_b.active_positions.insert(aid, mk_open_pos(pid, aid));
+        }
+        st_b.next_pos_id = 100;
+        let ledger_b = risk_engine.evaluate_ledger(100_000.0, &st_b.active_positions_snapshot());
+        let mut sigs_b: Vec<SleeveSignalInput> = (0..7)
+            .map(|i| s5_test_sig(&assets[i], 0.10, "OPEN_LONG", false))
+            .collect();
+        sigs_b.push(s5_test_sig(&assets[10], 0.06, "OPEN_LONG", true));
+        let cycle_b = SignalCycleOutput {
+            signals: sigs_b,
+            ..cycle_a
+        };
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle_b,
+            &ledger_b,
+            t0 + 20 * bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut st_b,
+        )
+        .unwrap();
+        let entered_crypto = (1..=7_i64)
+            .filter(|aid| st_b.active_positions.contains_key(aid))
+            .count();
+        assert_eq!(entered_crypto, 6);
+        assert!(!st_b.active_positions.contains_key(&1004));
+        assert_eq!(st_b.active_positions.len(), 9);
+        assert_eq!(st_b.max_positions_blocks, 2);
+    }
+
+    #[test]
+    fn test_s5_per_sleeve_drawdown_brake_freezes_only_s5_while_s1_continues() {
+        use crate::settlement::execute_rebalance_actions_with_duration;
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput};
+
+        let mut cfg_map = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1WithXyz.apply_to(&mut cfg_map);
+        // Leave tradfi_sleeve_max_drawdown_pct at default (0.05 = 5.0% -> $500 on $10,000)
+        cfg_map.insert("min_position_hold_sec", "0");
+        cfg_map.insert("min_entry_interval_sec", "0");
+        cfg_map.insert("funding_entry_timing_enabled", "false");
+        cfg_map.insert("funding_exit_timing_enabled", "false");
+        cfg_map.insert("profit_gate_signal_exits", "false");
+        let cfg = BacktestConfig::from_config_map(&cfg_map, 10);
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        let (base_assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let btc = s5_test_asset(&base_assets[0], 1, "BTC-USDC", "BTC", 100.0, 0.01);
+        let eth = s5_test_asset(&base_assets[0], 2, "ETH-USDC", "ETH", 100.0, 0.01);
+        let nvda = s5_test_asset(
+            &base_assets[0],
+            1001,
+            "xyz:NVDA-USDC",
+            "xyz:NVDA",
+            100.0,
+            0.01,
+        );
+        let eur = s5_test_asset(
+            &base_assets[0],
+            1002,
+            "xyz:EUR-USDC",
+            "xyz:EUR",
+            100.0,
+            0.01,
+        );
+        let brent = s5_test_asset(
+            &base_assets[0],
+            1003,
+            "xyz:BRENTOIL-USDC",
+            "xyz:BRENTOIL",
+            100.0,
+            0.01,
+        );
+        let gold = s5_test_asset(
+            &base_assets[0],
+            1004,
+            "xyz:GOLD-USDC",
+            "xyz:GOLD",
+            100.0,
+            0.01,
+        );
+        let assets = vec![
+            btc.clone(),
+            eth.clone(),
+            nvda.clone(),
+            eur.clone(),
+            brent.clone(),
+            gold.clone(),
+        ];
+
+        let t0 = 1_700_000_000_000_i64;
+        let bar_ms = 14_400_000_i64;
+        let bars_map: HashMap<i64, Vec<OhlcvBar>> = assets
+            .iter()
+            .map(|a| (a.id, s5_test_bars(a.id, t0, bar_ms, 100.0, 0.005)))
+            .collect();
+        let point_bars: HashMap<i64, &[OhlcvBar]> =
+            bars_map.iter().map(|(&k, v)| (k, v.as_slice())).collect();
+
+        // Bar 0: S5 realized +$200 -> HWM advances to +$200 without halting
+        let mut state = SimulationState::new(10_000.0);
+        state.realized_cash_equity = 10_200.0;
+        state.s5_attribution_usdc = 200.0;
+        state.next_pos_id = 20;
+        let empty_cycle = SignalCycleOutput {
+            signals: vec![],
+            breadth: MarketBreadthSnapshot::default(),
+            risk_tier: aegis_core::RiskTier::Standard,
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.0,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
+            total_gross_weight: 0.0,
+            total_net_weight: 0.0,
+            carry_partner_by_asset: HashMap::new(),
+        };
+        let ledger0 = risk_engine.evaluate_ledger(state.realized_cash_equity, &[]);
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &empty_cycle,
+            &ledger0,
+            t0 + 19 * bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.s5_dd_halted_bars, 0);
+        assert_eq!(state.s5_dd_cooldown_until_ms, None);
+        assert!((state.s5_high_watermark_usdc - 200.0).abs() < 1e-6);
+
+        // Open xyz:NVDA at -$350 net uPnL (DD = 3.5% < 5.0% default) -> must NOT trip yet
+        state.tradfi_position_pids.insert(10);
+        state.active_positions.insert(
+            1001,
+            PositionRecord {
+                id: 10,
+                asset_id: 1001,
+                client_order_id: "bt-nvda-10".to_string(),
+                side: "LONG".to_string(),
+                status: "OPEN".to_string(),
+                fsm_state: "FILLED_OPEN".to_string(),
+                entry_price: 110.0,
+                current_price: 100.0,
+                exit_price: None,
+                requested_quantity: 54.0,
+                filled_quantity: 54.0,
+                reserved_margin_usdc: 0.0,
+                committed_notional_usdc: 5_940.0,
+                portfolio_weight: 0.06,
+                s1_weight_contrib: 0.0,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 90.0,
+                entry_r0: 2.0,
+                protective_stop_oid: None,
+                take_profit_px: 120.0,
+                take_profit_oid: None,
+                highest_price_seen: 110.0,
+                lowest_price_seen: 100.0,
+                chase_count: 0,
+                realized_pnl_usdc: 0.0,
+                unrealized_pnl_usdc: -340.0,
+                fees_paid_usdc: 10.0,
+                funding_accrued_usdc: 0.0,
+                slippage_paid_usdc: 0.0,
+                exchange_order_id: Some("hl-10".to_string()),
+                created_at_ms: t0,
+                opened_at_ms: Some(t0),
+                closed_at_ms: None,
+                updated_at_ms: t0,
+                exit_reason: None,
+            },
+        );
+        let ledger_sub = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &empty_cycle,
+            &ledger_sub,
+            t0 + 20 * bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.s5_dd_halted_bars, 0);
+        assert_eq!(state.s5_dd_cooldown_until_ms, None);
+
+        // Bar 1: Loss worsens to -$550 net uPnL (DD = $550 >= 5.0% of $10,000 = $500)
+        // -> 7d cooldown triggers; CLOSE xyz:NVDA allowed, OPEN_LONG xyz:EUR blocked, OPEN_LONG BTC enters!
+        state
+            .active_positions
+            .get_mut(&1001)
+            .unwrap()
+            .unrealized_pnl_usdc = -540.0;
+        let trip_ts = t0 + 21 * bar_ms;
+        let ledger1 = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        let cycle1 = SignalCycleOutput {
+            signals: vec![
+                s5_test_sig(&nvda, 0.0, "CLOSE", true),
+                s5_test_sig(&eur, 0.06, "OPEN_LONG", true),
+                s5_test_sig(&btc, 0.12, "OPEN_LONG", false),
+            ],
+            s1_gross_weight: 0.12,
+            s5_gross_weight: 0.06,
+            total_gross_weight: 0.18,
+            total_net_weight: 0.18,
+            ..empty_cycle.clone()
+        };
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle1,
+            &ledger1,
+            trip_ts,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+
+        assert_eq!(state.s5_dd_halted_bars, 1);
+        assert_eq!(
+            state.s5_dd_cooldown_until_ms,
+            Some(trip_ts + 7 * 86_400_000)
+        );
+        assert!((state.s5_high_watermark_usdc - 200.0).abs() < 1e-6);
+        assert_eq!(state.drawdown_halt_bars, 0);
+        assert!(!state.active_positions.contains_key(&1001) && state.closed_positions.len() == 1);
+        assert!(!state.active_positions.contains_key(&1002));
+        assert!(state.active_positions.contains_key(&1));
+
+        // Bar 2 (6 days later, < 7d): S5 still frozen (xyz:BRENTOIL blocked), Crypto S1 ETH enters
+        let ledger2 = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        let cycle2 = SignalCycleOutput {
+            signals: vec![
+                s5_test_sig(&brent, 0.06, "OPEN_LONG", true),
+                s5_test_sig(&eth, 0.12, "OPEN_LONG", false),
+            ],
+            ..cycle1.clone()
+        };
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle2,
+            &ledger2,
+            trip_ts + 6 * 86_400_000,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.s5_dd_halted_bars, 2);
+        assert!(!state.active_positions.contains_key(&1003));
+        assert!(state.active_positions.contains_key(&2));
+
+        // Bar 3 (7 days later, >= cooldown expiry): cooldown clears, HWM resets to s5_total_pnl, xyz:BRENTOIL enters!
+        let resume_ts = trip_ts + 7 * 86_400_000;
+        let expected_reset_hwm = state.s5_attribution_usdc;
+        let ledger3 = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &SignalCycleOutput {
+                signals: vec![s5_test_sig(&brent, 0.06, "OPEN_LONG", true)],
+                ..cycle1.clone()
+            },
+            &ledger3,
+            resume_ts,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.s5_dd_halted_bars, 2);
+        assert_eq!(state.s5_dd_cooldown_until_ms, None);
+        assert!((state.s5_high_watermark_usdc - expected_reset_hwm).abs() < 1e-6);
+        assert!(
+            state.active_positions.contains_key(&1003),
+            "S5 must resume cleanly after 7-day auto-cooldown reset"
+        );
+
+        // Bar 4: Subsequent 5% drawdown from the reset HWM re-trips the 7-day cooldown
+        state.s5_attribution_usdc = expected_reset_hwm - 520.0;
+        let re_trip_ts = resume_ts + bar_ms;
+        let ledger4 = risk_engine.evaluate_ledger(
+            state.realized_cash_equity,
+            &state.active_positions_snapshot(),
+        );
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &SignalCycleOutput {
+                signals: vec![s5_test_sig(&gold, 0.06, "OPEN_LONG", true)],
+                ..cycle1
+            },
+            &ledger4,
+            re_trip_ts,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.s5_dd_halted_bars, 3);
+        assert_eq!(
+            state.s5_dd_cooldown_until_ms,
+            Some(re_trip_ts + 7 * 86_400_000)
+        );
+        assert!(!state.active_positions.contains_key(&1004));
+    }
+
+    #[test]
+    fn test_s5_exempt_from_tier2_weakest_freeze_and_dd_gross_mult_but_halted_at_tier3() {
+        use crate::settlement::execute_rebalance_actions_with_duration;
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput};
+
+        let mut cfg_map = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1WithXyz.apply_to(&mut cfg_map);
+        cfg_map.insert("drawdown_tier1_pct", "0.05");
+        cfg_map.insert("drawdown_tier2_pct", "0.10");
+        cfg_map.insert("max_daily_drawdown_pct", "0.15");
+        cfg_map.insert("tradfi_sleeve_max_drawdown_pct", "0.05");
+        cfg_map.insert("min_entry_interval_sec", "0");
+        cfg_map.insert("funding_entry_timing_enabled", "false");
+        cfg_map.insert("enable_funding_hold_cost_gate", "true");
+        let cfg = BacktestConfig::from_config_map(&cfg_map, 10);
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        let (base_assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let btc = s5_test_asset(&base_assets[0], 1, "BTC-USDC", "BTC", 100.0, 0.01);
+        let eth = s5_test_asset(&base_assets[0], 2, "ETH-USDC", "ETH", 100.0, 0.01);
+        let mut sol = s5_test_asset(&base_assets[0], 3, "SOL-USDC", "SOL", 100.0, 0.01);
+        sol.funding_rate_hourly = 0.005; // adverse for LONG -> blocked by hold-cost gate on crypto
+        let eur = s5_test_asset(
+            &base_assets[0],
+            1001,
+            "xyz:EUR-USDC",
+            "xyz:EUR",
+            100.0,
+            0.01,
+        );
+        let mut nvda = s5_test_asset(
+            &base_assets[0],
+            1002,
+            "xyz:NVDA-USDC",
+            "xyz:NVDA",
+            100.0,
+            0.01,
+        );
+        nvda.funding_rate_hourly = 0.005; // exempt for TradFi S5
+        let assets = vec![
+            btc.clone(),
+            eth.clone(),
+            sol.clone(),
+            eur.clone(),
+            nvda.clone(),
+        ];
+
+        let t0 = 1_700_000_000_000_i64;
+        let bar_ms = 14_400_000_i64;
+        let bars_map: HashMap<i64, Vec<OhlcvBar>> = assets
+            .iter()
+            .map(|a| (a.id, s5_test_bars(a.id, t0, bar_ms, 100.0, 0.005)))
+            .collect();
+        let point_bars: HashMap<i64, &[OhlcvBar]> =
+            bars_map.iter().map(|(&k, v)| (k, v.as_slice())).collect();
+
+        // 1. Tier 2 DD (11% >= 10%, < 15%): S1=+1000, S5=-200 (< 5% S5 DD cap).
+        //    S5 must NOT be frozen by frozen_weakest_sleeve and must open at full 0.06 (unscaled by 0.25x),
+        //    while Crypto S1 BTC is scaled by 0.25x (0.12 -> 0.03), and S5 bypasses hold-cost gate.
+        let mut state = SimulationState::new(10_000.0);
+        state.drawdown_high_watermark_usdc = 10_000.0;
+        state.realized_cash_equity = 8_900.0;
+        state.s1_attribution_usdc = 1_000.0;
+        state.s5_attribution_usdc = -200.0;
+        state.rolling_24h_equity.push_back((t0, 8_900.0));
+
+        let ledger_t2 = risk_engine.evaluate_ledger(state.realized_cash_equity, &[]);
+        let cycle_t2 = SignalCycleOutput {
+            signals: vec![
+                s5_test_sig(&eur, 0.06, "OPEN_LONG", true),
+                s5_test_sig(&nvda, 0.06, "OPEN_LONG", true),
+                s5_test_sig(&btc, 0.12, "OPEN_LONG", false),
+                s5_test_sig(&sol, 0.12, "OPEN_LONG", false),
+            ],
+            breadth: MarketBreadthSnapshot::default(),
+            risk_tier: aegis_core::RiskTier::Standard,
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.24,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            s5_gross_weight: 0.12,
+            total_gross_weight: 0.36,
+            total_net_weight: 0.36,
+            carry_partner_by_asset: HashMap::new(),
+        };
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle_t2,
+            &ledger_t2,
+            t0 + 20 * bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.drawdown_tier,
+            aegis_risk::DrawdownTier::Tier2QuarterGrossFreezeWeakest
+        );
+        assert_eq!(state.drawdown_halt_bars, 0);
+        assert_eq!(state.s5_dd_halted_bars, 0);
+        let eur_pos = state
+            .active_positions
+            .get(&1001)
+            .expect("S5 xyz:EUR must NOT be frozen by Tier 2 frozen_weakest_sleeve");
+        assert!(
+            (eur_pos.portfolio_weight - 0.06).abs() < 1e-4,
+            "S5 must remain unscaled by Tier 2 dd_gross_mult=0.25 (expected 0.06, got {})",
+            eur_pos.portfolio_weight
+        );
+        assert!(
+            state.active_positions.contains_key(&1002),
+            "S5 xyz:NVDA must bypass enable_funding_hold_cost_gate"
+        );
+        assert!(
+            !state.active_positions.contains_key(&3) && state.funding_hold_cost_blocks == 1,
+            "Crypto SOL must still be gated by enable_funding_hold_cost_gate"
+        );
+        let btc_pos = state
+            .active_positions
+            .get(&1)
+            .expect("Crypto BTC should enter at 0.25x scale");
+        assert!(
+            (btc_pos.portfolio_weight - 0.03).abs() < 1e-4,
+            "Crypto S1 must be scaled by Tier 2 dd_gross_mult=0.25 (expected 0.03, got {})",
+            btc_pos.portfolio_weight
+        );
+
+        // 2. Tier 3 DD (16% >= 15%): catastrophic halt stops BOTH Crypto S1 and S5 entries.
+        let mut t3_state = SimulationState::new(10_000.0);
+        t3_state.drawdown_high_watermark_usdc = 10_000.0;
+        t3_state.realized_cash_equity = 8_400.0;
+        t3_state.rolling_24h_equity.push_back((t0, 8_400.0));
+        let ledger_t3 = risk_engine.evaluate_ledger(t3_state.realized_cash_equity, &[]);
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &SignalCycleOutput {
+                signals: vec![
+                    s5_test_sig(&nvda, 0.06, "OPEN_LONG", true),
+                    s5_test_sig(&eth, 0.12, "OPEN_LONG", false),
+                ],
+                ..cycle_t2
+            },
+            &ledger_t3,
+            t0 + 21 * bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut t3_state,
+        )
+        .unwrap();
+        assert_eq!(
+            t3_state.drawdown_tier,
+            aegis_risk::DrawdownTier::Tier3Halted
+        );
+        assert_eq!(t3_state.drawdown_halt_bars, 1);
+        assert!(!t3_state.active_positions.contains_key(&1002));
+        assert!(!t3_state.active_positions.contains_key(&2));
+    }
+
+    #[test]
+    fn test_s5_isolated_from_crypto_empirical_covariance_sigma_gate() {
+        use crate::settlement::execute_rebalance_actions_with_duration;
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput};
+
+        let mut cfg_map = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1WithXyz.apply_to(&mut cfg_map);
+        cfg_map.insert("max_portfolio_sigma_pct", "0.05");
+        cfg_map.insert("max_open_positions", "6");
+        cfg_map.insert("tradfi_max_positions", "3");
+        cfg_map.insert("min_entry_interval_sec", "0");
+        cfg_map.insert("funding_entry_timing_enabled", "false");
+        let cfg = BacktestConfig::from_config_map(&cfg_map, 10);
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        let (base_assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let btc = s5_test_asset(&base_assets[0], 1, "BTC-USDC", "BTC", 100.0, 0.01);
+        let eth = s5_test_asset(&base_assets[0], 2, "ETH-USDC", "ETH", 100.0, 0.01);
+        let sol = s5_test_asset(&base_assets[0], 3, "SOL-USDC", "SOL", 100.0, 0.01);
+        let eur = s5_test_asset(
+            &base_assets[0],
+            1001,
+            "xyz:EUR-USDC",
+            "xyz:EUR",
+            100.0,
+            0.01,
+        );
+        let nvda = s5_test_asset(
+            &base_assets[0],
+            1002,
+            "xyz:NVDA-USDC",
+            "xyz:NVDA",
+            100.0,
+            0.01,
+        );
+        let assets = vec![
+            btc.clone(),
+            eth.clone(),
+            sol.clone(),
+            eur.clone(),
+            nvda.clone(),
+        ];
+
+        let t0 = 1_700_000_000_000_i64;
+        let bar_ms = 14_400_000_i64;
+        let mk_osc_bars = |aid: i64, amp: f64| -> Vec<OhlcvBar> {
+            (0..25)
+                .map(|i| {
+                    let ts = t0 + (i as i64) * bar_ms;
+                    let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    let close = 100.0 * (1.0 + sign * amp);
+                    OhlcvBar {
+                        id: (i + 1) as i64,
+                        asset_id: aid,
+                        timeframe: "4h".to_string(),
+                        timestamp_ms: ts,
+                        open: 100.0,
+                        high: close.max(100.0) * 1.005,
+                        low: close.min(100.0) * 0.995,
+                        close,
+                        volume: 500_000.0,
+                        funding_rate: 0.0,
+                        created_at_ms: ts,
+                        updated_at_ms: ts,
+                    }
+                })
+                .collect()
+        };
+        let mut bars_map = HashMap::new();
+        bars_map.insert(1_i64, mk_osc_bars(1, 0.04));
+        bars_map.insert(2_i64, mk_osc_bars(2, 0.04));
+        bars_map.insert(3_i64, mk_osc_bars(3, 0.005));
+        bars_map.insert(1001_i64, mk_osc_bars(1001, 0.04));
+        bars_map.insert(1002_i64, mk_osc_bars(1002, 0.12));
+        let point_bars: HashMap<i64, &[OhlcvBar]> =
+            bars_map.iter().map(|(&k, v)| (k, v.as_slice())).collect();
+
+        let mk_open = |pid: i64, aid: i64, notional: f64| PositionRecord {
+            id: pid,
+            asset_id: aid,
+            client_order_id: format!("bt-cov-{pid}"),
+            side: "LONG".to_string(),
+            status: "OPEN".to_string(),
+            fsm_state: "FILLED_OPEN".to_string(),
+            entry_price: 100.0,
+            current_price: 100.0,
+            exit_price: None,
+            requested_quantity: notional / 100.0,
+            filled_quantity: notional / 100.0,
+            reserved_margin_usdc: 0.0,
+            committed_notional_usdc: notional,
+            portfolio_weight: notional / 10_000.0,
+            s1_weight_contrib: 0.0,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            protective_stop_px: 95.0,
+            entry_r0: 5.0,
+            protective_stop_oid: None,
+            take_profit_px: 115.0,
+            take_profit_oid: None,
+            highest_price_seen: 100.0,
+            lowest_price_seen: 100.0,
+            chase_count: 0,
+            realized_pnl_usdc: 0.0,
+            unrealized_pnl_usdc: 0.0,
+            fees_paid_usdc: 0.0,
+            funding_accrued_usdc: 0.0,
+            slippage_paid_usdc: 0.0,
+            exchange_order_id: Some(format!("hl-{pid}")),
+            created_at_ms: t0,
+            opened_at_ms: Some(t0),
+            closed_at_ms: None,
+            updated_at_ms: t0,
+            exit_reason: None,
+        };
+
+        // Case A: Open BTC ($9,000, +/-4% bars) saturates cur_sigma >= max_sigma=0.05.
+        // Correlated ETH must be blocked by covariance_heat_blocks, while S5 xyz:EUR enters cleanly.
+        let mut st_a = SimulationState::new(10_000.0);
+        st_a.active_positions.insert(1, mk_open(1, 1, 9_000.0));
+        st_a.next_pos_id = 10;
+        let ledger_a = risk_engine.evaluate_ledger(10_000.0, &st_a.active_positions_snapshot());
+        let cycle_a = SignalCycleOutput {
+            signals: vec![
+                s5_test_sig(&eth, 0.12, "OPEN_LONG", false),
+                s5_test_sig(&eur, 0.06, "OPEN_LONG", true),
+            ],
+            breadth: MarketBreadthSnapshot::default(),
+            risk_tier: aegis_core::RiskTier::Standard,
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.12,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            s5_gross_weight: 0.06,
+            total_gross_weight: 0.18,
+            total_net_weight: 0.18,
+            carry_partner_by_asset: HashMap::new(),
+        };
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle_a,
+            &ledger_a,
+            t0 + 25 * bar_ms,
+            bar_ms,
+            &cfg,
+            &risk_engine,
+            &mut st_a,
+        )
+        .unwrap();
+        assert!(
+            !st_a.active_positions.contains_key(&2) && st_a.covariance_heat_blocks == 1,
+            "Crypto ETH must be blocked when BTC saturates covariance sigma ceiling"
+        );
+        assert!(
+            st_a.active_positions.contains_key(&1001),
+            "S5 xyz:EUR must NOT be blocked by crypto covariance sigma gate"
+        );
+
+        // Case B: Open high-vol S5 xyz:NVDA ($2,000, +/-12% bars -> annualized sigma > 2.0 >> 0.10)
+        // must NOT perturb crypto SOL's covariance sizing (and stays well under 1.0x gross cap).
+        let mut cfg_b = cfg.clone();
+        cfg_b.risk_limits.max_portfolio_sigma_pct = 0.10;
+        let risk_b = RiskEngine::new(cfg_b.risk_limits.clone());
+
+        let mut st_no_s5 = SimulationState::new(10_000.0);
+        st_no_s5.next_pos_id = 10;
+        let cycle_sol = SignalCycleOutput {
+            signals: vec![s5_test_sig(&sol, 0.15, "OPEN_LONG", false)],
+            ..cycle_a
+        };
+        let ledger_no_s5 = risk_b.evaluate_ledger(10_000.0, &[]);
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle_sol,
+            &ledger_no_s5,
+            t0 + 25 * bar_ms,
+            bar_ms,
+            &cfg_b,
+            &risk_b,
+            &mut st_no_s5,
+        )
+        .unwrap();
+
+        let mut st_with_s5 = SimulationState::new(10_000.0);
+        st_with_s5.tradfi_position_pids.insert(50);
+        st_with_s5
+            .active_positions
+            .insert(1002, mk_open(50, 1002, 2_000.0));
+        st_with_s5.next_pos_id = 10;
+        let ledger_with_s5 =
+            risk_b.evaluate_ledger(10_000.0, &st_with_s5.active_positions_snapshot());
+        execute_rebalance_actions_with_duration(
+            &assets,
+            &point_bars,
+            &cycle_sol,
+            &ledger_with_s5,
+            t0 + 25 * bar_ms,
+            bar_ms,
+            &cfg_b,
+            &risk_b,
+            &mut st_with_s5,
+        )
+        .unwrap();
+
+        let sol_no_s5 = &st_no_s5.active_positions[&3];
+        let sol_with_s5 = &st_with_s5.active_positions[&3];
+        assert_eq!(st_with_s5.covariance_heat_blocks, 0);
+        assert_eq!(sol_no_s5.requested_quantity, sol_with_s5.requested_quantity);
+        assert_eq!(sol_no_s5.portfolio_weight, sol_with_s5.portfolio_weight);
     }
 }

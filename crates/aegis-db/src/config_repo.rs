@@ -61,7 +61,7 @@ impl DatabaseManager {
                  AND config_value <> :ver"#,
             params! {
                 "ver" => PLATFORM_VERSION,
-                "desc" => "Aegis Quant v3.0.0 Modular Five-Sleeve Engine",
+                "desc" => "Aegis Quant v3.1.0 Modular Five-Sleeve Engine",
                 "ts" => ts,
             },
         )

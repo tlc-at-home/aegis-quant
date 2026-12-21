@@ -6,7 +6,7 @@
 use crate::allocator::{
     allocate_multi_sleeve_weights_full_with_vol_corr_and_s5, compute_dynamic_sleeve_budgets,
     AllocatorConfig, HeldPositionContext, RiskTierLeverageExt, SleeveRollingPerformance,
-    SleeveSignalInput,
+    SleeveSignalInput, ACTION_CLOSE, ACTION_COOLDOWN_BLOCKED, ACTION_HOLD,
 };
 use crate::breadth::{compute_regime_gate_state_with_chop, MarketBreadthSnapshot, MarketRegime};
 use crate::carry_momentum::{evaluate_sleeve_s1_with_features, CarryMomentumMetrics};
@@ -19,7 +19,7 @@ use crate::event_reversion::{
     evaluate_sleeve_s3_with_features, EventReversionMetrics, TRIGGER_CAPITULATION_FLUSH,
 };
 use crate::features::{
-    compute_funding_expected_hourly, BarCloseCache, CarryLegState, CycleFeatureCache,
+    compute_funding_expected_hourly, fallback_beta, BarCloseCache, CarryLegState, CycleFeatureCache,
 };
 use crate::funding_forecast::{
     compute_premium_index, compute_premium_index_opt, forecast_hourly_funding,
@@ -219,8 +219,31 @@ impl SignalEngine {
         bar_cache: &mut BarCloseCache,
         portfolio_ctx: Option<&PortfolioCycleContext>,
     ) -> SignalCycleOutput {
+        let has_tradfi_assets = assets
+            .iter()
+            .any(|a| is_hip3_tradfi_coin(&a.coin) || is_hip3_tradfi_coin(&a.symbol));
+        let (crypto_assets_owned, tradfi_assets): (Vec<ExchangeAsset>, Vec<ExchangeAsset>) =
+            if has_tradfi_assets {
+                assets
+                    .iter()
+                    .cloned()
+                    .partition(|a| !is_hip3_tradfi_coin(&a.coin) && !is_hip3_tradfi_coin(&a.symbol))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let crypto_assets: &[ExchangeAsset] = if has_tradfi_assets {
+            &crypto_assets_owned
+        } else {
+            assets
+        };
+        let eval_assets: &[ExchangeAsset] = if self.config.tradfi_sleeve.enabled {
+            assets
+        } else {
+            crypto_assets
+        };
+
         let features = CycleFeatureCache::build_with_tradfi_options(
-            assets,
+            eval_assets,
             bars_by_asset,
             bar_cache,
             self.config.wall_clock_normalize_indicators,
@@ -231,35 +254,42 @@ impl SignalEngine {
             features.initial_regime_gate_with_chop(bar_cache.in_rotational_chop, &gate_cfg);
         let sleeve_top_k = self.config.max_open_positions.max(8);
 
-        let need_pairwise_corr = self.config.enable_correlation_cluster_diversification
+        let crypto_latest_ts = if has_tradfi_assets {
+            max_bar_ts_for_assets(crypto_assets, &features)
+        } else {
+            features.latest_bar_ts_ms()
+        };
+        let lookback_days = self.config.corr_cluster_lookback_days.clamp(5, 180);
+        let need_crypto_corr = self.config.enable_correlation_cluster_diversification
             || self.config.corr_cluster_max_corr_threshold > 1e-6
-            || self.config.carry_sleeve.min_pair_correlation > 1e-6
-            || self.config.tradfi_sleeve.enabled;
-        if need_pairwise_corr {
-            let latest_ts = features.latest_bar_ts_ms();
-            let mut cur_ids: Vec<i64> = assets
-                .iter()
-                .filter(|a| a.is_core_eligible || a.is_event_eligible)
-                .map(|a| a.id)
-                .collect();
-            cur_ids.sort_unstable();
-            cur_ids.dedup();
-            let lookback_days = self.config.corr_cluster_lookback_days.clamp(5, 180);
-            let stale_ts = latest_ts <= 0
-                || bar_cache.corr_cache_ts_ms <= 0
-                || latest_ts.saturating_sub(bar_cache.corr_cache_ts_ms) >= 86_400_000
-                || latest_ts < bar_cache.corr_cache_ts_ms;
-            if bar_cache.corr_map.is_empty()
-                || stale_ts
-                || bar_cache.corr_cache_lookback_days != lookback_days
-                || bar_cache.corr_cache_asset_ids != cur_ids
-            {
-                bar_cache.corr_map =
-                    compute_pairwise_correlations(bars_by_asset, &cur_ids, lookback_days);
-                bar_cache.corr_cache_ts_ms = latest_ts;
-                bar_cache.corr_cache_lookback_days = lookback_days;
-                bar_cache.corr_cache_asset_ids = cur_ids;
-            }
+            || self.config.carry_sleeve.min_pair_correlation > 1e-6;
+        if need_crypto_corr {
+            refresh_corr_cache(
+                crypto_assets,
+                bars_by_asset,
+                crypto_latest_ts,
+                lookback_days,
+                false,
+                &mut bar_cache.corr_map,
+                &mut bar_cache.corr_cache_ts_ms,
+                &mut bar_cache.corr_cache_lookback_days,
+                &mut bar_cache.corr_cache_asset_ids,
+            );
+        }
+        let need_tradfi_corr = self.config.tradfi_sleeve.enabled && !tradfi_assets.is_empty();
+        if need_tradfi_corr {
+            let tradfi_latest_ts = max_bar_ts_for_assets(&tradfi_assets, &features);
+            refresh_corr_cache(
+                &tradfi_assets,
+                bars_by_asset,
+                tradfi_latest_ts,
+                lookback_days,
+                true,
+                &mut bar_cache.tradfi_corr_map,
+                &mut bar_cache.tradfi_corr_cache_ts_ms,
+                &mut bar_cache.tradfi_corr_cache_lookback_days,
+                &mut bar_cache.tradfi_corr_cache_asset_ids,
+            );
         }
 
         let [eff_s1_budget, eff_s2_budget, eff_s3_budget, eff_s4_budget] =
@@ -277,10 +307,10 @@ impl SignalEngine {
                 self.config.sleeve_budget_priors()
             };
 
-        let mut s1_expected_funding_by_asset = HashMap::with_capacity(assets.len());
-        let mut s4_expected_funding_by_asset = HashMap::with_capacity(assets.len());
+        let mut s1_expected_funding_by_asset = HashMap::with_capacity(eval_assets.len());
+        let mut s4_expected_funding_by_asset = HashMap::with_capacity(eval_assets.len());
         let use_live_oracle = portfolio_ctx.is_some_and(|p| p.has_live_oracle_premium);
-        for asset in assets {
+        for asset in eval_assets {
             let feat = features.per_asset.get(&asset.id);
             let (s1_expected, s4_expected) = if self.config.enable_funding_forecast_model {
                 let oi_chg = feat.and_then(|f| f.oi_change_1h_pct).unwrap_or(0.0);
@@ -337,7 +367,7 @@ impl SignalEngine {
                     })
                     .max()
                     .unwrap_or(0);
-                let asset_now = assets
+                let asset_now = eval_assets
                     .iter()
                     .map(|a| a.updated_at_ms)
                     .filter(|&ts| ts > 0)
@@ -350,24 +380,6 @@ impl SignalEngine {
                     aegis_core::now_ms()
                 }
             });
-
-        let has_tradfi_assets = assets
-            .iter()
-            .any(|a| is_hip3_tradfi_coin(&a.coin) || is_hip3_tradfi_coin(&a.symbol));
-        let (crypto_assets_owned, tradfi_assets): (Vec<ExchangeAsset>, Vec<ExchangeAsset>) =
-            if has_tradfi_assets {
-                assets
-                    .iter()
-                    .cloned()
-                    .partition(|a| !is_hip3_tradfi_coin(&a.coin) && !is_hip3_tradfi_coin(&a.symbol))
-            } else {
-                (Vec::new(), Vec::new())
-            };
-        let crypto_assets: &[ExchangeAsset] = if has_tradfi_assets {
-            &crypto_assets_owned
-        } else {
-            assets
-        };
 
         let mut s3_map = evaluate_sleeve_s3_with_features(
             crypto_assets,
@@ -400,8 +412,7 @@ impl SignalEngine {
             | MarketRegime::DefensiveChop
             | MarketRegime::RotationalChop => 0_i8,
         };
-        let confirmed_regime_bars =
-            bar_cache.update_regime_confirm(macro_bias, features.latest_bar_ts_ms());
+        let confirmed_regime_bars = bar_cache.update_regime_confirm(macro_bias, crypto_latest_ts);
         let unconfirmed_regime_bias = if self.config.regime_entry_confirm_bars > 1
             && macro_bias != 0
             && confirmed_regime_bars < self.config.regime_entry_confirm_bars
@@ -550,7 +561,7 @@ impl SignalEngine {
             .map(|c| c.symbol.to_ascii_uppercase())
             .collect();
         let mut blocked_fresh_ids: HashSet<i64> = HashSet::new();
-        for asset in assets {
+        for asset in eval_assets {
             let in_cooldown = cooldown_ids.contains(&asset.id)
                 || (!asset.symbol.is_empty()
                     && cooldown_symbols.contains(&asset.symbol.to_ascii_uppercase()));
@@ -571,7 +582,7 @@ impl SignalEngine {
                 blocked_fresh_ids.insert(asset.id);
             }
         }
-        let corr_map_opt = need_pairwise_corr.then_some(&bar_cache.corr_map);
+        let corr_map_opt = need_crypto_corr.then_some(&bar_cache.corr_map);
         let carry_legs = evaluate_carry_sleeve_legs_with_corr(
             crypto_assets,
             &effective_held_contexts,
@@ -684,74 +695,58 @@ impl SignalEngine {
         // Weights are merged into the S3 channel with event_trigger = TRADFI_REV_CARRY (zero DB DDL changes),
         // while metadata-only S1 entries preserve accurate TradFi annualized_vol and uncapped BTC beta.
         let mut s5_composite_by_asset: HashMap<i64, f64> = HashMap::new();
-        if has_tradfi_assets {
-            if self.config.tradfi_sleeve.enabled {
-                let s5_map = evaluate_sleeve_s5_tradfi_with_features(
-                    &tradfi_assets,
-                    bars_by_asset,
-                    &features,
-                    &self.config.tradfi_sleeve,
-                    Some(&s4_expected_funding_by_asset),
-                    corr_map_opt,
-                    self.config.corr_cluster_max_corr_threshold,
-                    self.config.corr_cluster_max_same_side,
-                );
-                for (aid, m) in s5_map {
-                    s5_composite_by_asset.insert(aid, m.composite_score);
-                    s3_map.insert(
-                        aid,
-                        EventReversionMetrics {
-                            asset_id: aid,
-                            symbol: m.symbol.clone(),
-                            s3_funding_zscore: 0.0,
-                            s3_flush_atr_mult: m.flush_atr_mult,
-                            w_s3_event_reversion: m.w_s5_tradfi,
-                            event_trigger: m.event_trigger,
-                            passes_quality: m.passes_quality,
-                        },
-                    );
-                    s1_map.entry(aid).or_insert_with(|| CarryMomentumMetrics {
+        if has_tradfi_assets && self.config.tradfi_sleeve.enabled {
+            let tradfi_id_set: HashSet<i64> = tradfi_assets.iter().map(|a| a.id).collect();
+            let mut held_tradfi_ids: HashSet<i64> = HashSet::new();
+            let mut held_tradfi_weights: HashMap<i64, f64> = HashMap::new();
+            for (&aid, ctx) in &effective_held_contexts {
+                if tradfi_id_set.contains(&aid)
+                    && ctx.current_weight.is_finite()
+                    && ctx.current_weight.abs() >= 1e-4
+                {
+                    held_tradfi_ids.insert(aid);
+                    held_tradfi_weights.insert(aid, ctx.current_weight);
+                }
+            }
+            let tradfi_corr_map_opt = need_tradfi_corr.then_some(&bar_cache.tradfi_corr_map);
+            let s5_map = evaluate_sleeve_s5_tradfi_with_features(
+                &tradfi_assets,
+                bars_by_asset,
+                &features,
+                &self.config.tradfi_sleeve,
+                Some(&s4_expected_funding_by_asset),
+                tradfi_corr_map_opt,
+                self.config.corr_cluster_max_corr_threshold,
+                self.config.corr_cluster_max_same_side,
+                Some(&held_tradfi_ids),
+                Some(&held_tradfi_weights),
+                round_trip_cost_bps,
+                Some(cycle_now_ms),
+            );
+            for (aid, m) in s5_map {
+                s5_composite_by_asset.insert(aid, m.composite_score);
+                s3_map.insert(
+                    aid,
+                    EventReversionMetrics {
                         asset_id: aid,
-                        symbol: m.symbol,
-                        annualized_vol: m.annualized_vol,
-                        market_beta: m.market_beta,
-                        s1_mom_score: 0.0,
-                        s1_carry_score: 0.0,
-                        w_s1_carry_mom: 0.0,
+                        symbol: m.symbol.clone(),
+                        s3_funding_zscore: 0.0,
+                        s3_flush_atr_mult: m.flush_atr_mult,
+                        w_s3_event_reversion: m.w_s5_tradfi,
+                        event_trigger: m.event_trigger,
                         passes_quality: m.passes_quality,
-                    });
-                }
-            } else {
-                for asset in &tradfi_assets {
-                    let feat = features.per_asset.get(&asset.id);
-                    let passes_quality = feat.is_none_or(|f| f.quality.passes_quality);
-                    let annualized_vol = feat.map(|f| f.annualized_vol).unwrap_or(0.25);
-                    let market_beta = feat.map(|f| f.market_beta).unwrap_or(0.25);
-                    s3_map.insert(
-                        asset.id,
-                        EventReversionMetrics {
-                            asset_id: asset.id,
-                            symbol: asset.symbol.clone(),
-                            s3_funding_zscore: 0.0,
-                            s3_flush_atr_mult: 0.0,
-                            w_s3_event_reversion: 0.0,
-                            event_trigger: None,
-                            passes_quality,
-                        },
-                    );
-                    s1_map
-                        .entry(asset.id)
-                        .or_insert_with(|| CarryMomentumMetrics {
-                            asset_id: asset.id,
-                            symbol: asset.symbol.clone(),
-                            annualized_vol,
-                            market_beta,
-                            s1_mom_score: 0.0,
-                            s1_carry_score: 0.0,
-                            w_s1_carry_mom: 0.0,
-                            passes_quality,
-                        });
-                }
+                    },
+                );
+                s1_map.entry(aid).or_insert_with(|| CarryMomentumMetrics {
+                    asset_id: aid,
+                    symbol: m.symbol,
+                    annualized_vol: m.annualized_vol,
+                    market_beta: m.market_beta,
+                    s1_mom_score: 0.0,
+                    s1_carry_score: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    passes_quality: m.passes_quality,
+                });
             }
         }
 
@@ -783,8 +778,8 @@ impl SignalEngine {
             .map(|(&aid, feat)| (aid, (feat.min_low_72, feat.max_high_72, feat.range_pos)))
             .collect();
 
-        let signals = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
-            assets,
+        let mut signals = allocate_multi_sleeve_weights_full_with_vol_corr_and_s5(
+            eval_assets,
             &s1_map,
             &s2_map,
             &s3_map,
@@ -799,9 +794,56 @@ impl SignalEngine {
             unconfirmed_regime_bias,
             &mut bar_cache.exit_confirm_by_asset,
             portfolio_ctx.and_then(|p| p.realized_portfolio_vol),
-            need_pairwise_corr.then_some(&bar_cache.corr_map),
+            need_crypto_corr.then_some(&bar_cache.corr_map),
             (!s5_composite_by_asset.is_empty()).then_some(&s5_composite_by_asset),
         );
+        if !self.config.tradfi_sleeve.enabled && has_tradfi_assets {
+            for asset in &tradfi_assets {
+                let cur_w = round_dp(
+                    held_contexts
+                        .get(&asset.id)
+                        .map(|c| c.current_weight)
+                        .filter(|w| w.is_finite())
+                        .unwrap_or(0.0),
+                    4,
+                );
+                let in_cooldown = cooldown_ids.contains(&asset.id)
+                    || (!asset.symbol.is_empty()
+                        && cooldown_symbols.contains(&asset.symbol.to_ascii_uppercase()));
+                let rebalance_action = if cur_w.abs() >= 1e-4 {
+                    ACTION_CLOSE.to_string()
+                } else if in_cooldown {
+                    ACTION_COOLDOWN_BLOCKED.to_string()
+                } else {
+                    ACTION_HOLD.to_string()
+                };
+                signals.push(SleeveSignalInput {
+                    asset_id: asset.id,
+                    symbol: asset.symbol.clone(),
+                    coin: asset.coin.clone(),
+                    mark_price: asset.mark_price,
+                    day_volume_usdc: asset.day_volume_usdc,
+                    funding_rate_hourly: asset.funding_rate_hourly,
+                    annualized_vol: 0.25,
+                    market_beta: fallback_beta(asset),
+                    s1_mom_score: 0.0,
+                    s1_carry_score: 0.0,
+                    s2_trend_alignment: 0,
+                    s2_vol_surge_ratio: 1.0,
+                    s3_funding_zscore: 0.0,
+                    s3_flush_atr_mult: 0.0,
+                    w_s1_carry_mom: 0.0,
+                    w_s2_trend_breakout: 0.0,
+                    w_s3_event_reversion: 0.0,
+                    raw_combined_weight: 0.0,
+                    target_weight: 0.0,
+                    current_weight: cur_w,
+                    delta_weight: round_dp(-cur_w, 4),
+                    event_trigger: None,
+                    rebalance_action,
+                });
+            }
+        }
 
         let beta_by_asset: HashMap<i64, f64> = s1_map
             .iter()
@@ -994,6 +1036,51 @@ impl SignalEngine {
         }
 
         self.evaluate_universe_with_context(assets, bars_by_asset, &held_contexts, active_cooldowns)
+    }
+}
+
+fn max_bar_ts_for_assets(assets: &[ExchangeAsset], features: &CycleFeatureCache) -> i64 {
+    assets
+        .iter()
+        .filter_map(|a| features.per_asset.get(&a.id))
+        .map(|f| f.last_bar_ts_ms)
+        .filter(|&ts| ts > 0)
+        .max()
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_corr_cache<B: AsRef<[OhlcvBar]>>(
+    assets: &[ExchangeAsset],
+    bars_by_asset: &HashMap<i64, B>,
+    latest_ts: i64,
+    lookback_days: u32,
+    include_all_assets: bool,
+    corr_map: &mut HashMap<(i64, i64), f64>,
+    cache_ts_ms: &mut i64,
+    cache_lookback_days: &mut u32,
+    cache_asset_ids: &mut Vec<i64>,
+) {
+    let mut cur_ids: Vec<i64> = assets
+        .iter()
+        .filter(|a| include_all_assets || a.is_core_eligible || a.is_event_eligible)
+        .map(|a| a.id)
+        .collect();
+    cur_ids.sort_unstable();
+    cur_ids.dedup();
+    let stale_ts = latest_ts <= 0
+        || *cache_ts_ms <= 0
+        || latest_ts.saturating_sub(*cache_ts_ms) >= 86_400_000
+        || latest_ts < *cache_ts_ms;
+    if corr_map.is_empty()
+        || stale_ts
+        || *cache_lookback_days != lookback_days
+        || *cache_asset_ids != cur_ids
+    {
+        *corr_map = compute_pairwise_correlations(bars_by_asset, &cur_ids, lookback_days);
+        *cache_ts_ms = latest_ts;
+        *cache_lookback_days = lookback_days;
+        *cache_asset_ids = cur_ids;
     }
 }
 
@@ -3974,7 +4061,8 @@ mod tests {
     #[test]
     fn test_v3_signal_engine_isolates_s5_tradfi_from_crypto_s1_s4_and_tracks_s5_gross_weight() {
         let step_ms = 4 * 3_600_000_i64;
-        let t0 = 1_700_000_000_000_i64;
+        // Shift t0 back 2 days so bar 60 closes on Wednesday 22:13 UTC (not Friday 22:13 UTC weekend)
+        let t0 = 1_700_000_000_000_i64 - 2 * 86_400_000;
         let mk_bars = |asset_id: i64, closes: &[f64], half_range: f64, fr: f64| -> Vec<OhlcvBar> {
             closes
                 .iter()
@@ -4077,6 +4165,7 @@ mod tests {
         cfg.tradfi_sleeve.enabled = true;
         cfg.tradfi_sleeve.budget = 0.20;
         cfg.tradfi_sleeve.max_positions = 4;
+        cfg.tradfi_sleeve.signal_mode = crate::TradFiSignalMode::PullbackCarry;
 
         let engine = SignalEngine::new(cfg.clone());
         let out_combined = engine.evaluate_universe(&all_assets, &bars, &HashMap::new(), &[]);
@@ -4151,5 +4240,490 @@ mod tests {
         let close_nvda = out_off.signals.iter().find(|s| s.asset_id == 101).unwrap();
         assert_eq!(close_nvda.target_weight, 0.0);
         assert_eq!(close_nvda.rebalance_action, ACTION_CLOSE);
+    }
+
+    #[test]
+    fn test_v3_signal_engine_tradfi_held_weekend_and_deadband_hysteresis() {
+        let step_ms = 4 * 3_600_000_i64;
+        let wed_t0 = 1_699_401_600_000_i64; // Wed Nov 08 2023 00:00 UTC
+        let sat_noon_ms = 1_700_308_800_000_i64; // Sat Nov 18 2023 12:00 UTC
+        let wed_eval_ms = wed_t0 + 50 * step_ms;
+
+        let mk_bars = |asset_id: i64, closes: &[f64], fr: f64| -> Vec<OhlcvBar> {
+            closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    let open = if i == 0 { c } else { closes[i - 1] };
+                    OhlcvBar {
+                        id: (i + 1) as i64,
+                        asset_id,
+                        timeframe: "4h".to_string(),
+                        timestamp_ms: wed_t0 + (i as i64) * step_ms,
+                        open,
+                        high: open.max(c) * 1.005,
+                        low: open.min(c) * 0.995,
+                        close: c,
+                        volume: 200_000.0,
+                        funding_rate: fr,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    }
+                })
+                .collect()
+        };
+        let mk_a = |id: i64, coin: &str, px: f64, fr: f64| ExchangeAsset {
+            id,
+            symbol: format!("{coin}-USDC"),
+            coin: coin.to_string(),
+            asset_index: id as u32,
+            sz_decimals: 3,
+            tick_size: 0.01,
+            lot_step_size: 0.001,
+            max_leverage: 20.0,
+            mark_price: px,
+            mid_price: px,
+            oracle_price: px,
+            funding_rate_hourly: fr,
+            day_volume_usdc: 40_000_000.0,
+            open_interest_usdc: 20_000_000.0,
+            prev_day_price: px,
+            is_core_eligible: true,
+            is_event_eligible: true,
+            is_priority_watched: false,
+            created_at_ms: wed_t0,
+            updated_at_ms: wed_eval_ms,
+        };
+
+        let mut strong_c: Vec<f64> = (0..50).map(|i| 100.0 + (i as f64) * 0.25).collect();
+        let peak = strong_c[43];
+        for (i, px) in strong_c.iter_mut().enumerate().skip(44) {
+            *px = peak * (1.0 - 0.02 * ((i - 43) as f64 / 6.0));
+        }
+        let mut mild_c = Vec::with_capacity(50);
+        let mut mpx = 100.0;
+        for i in 0..50 {
+            let jitter = if i % 2 == 0 { 0.0040 } else { -0.00382 };
+            mpx *= 1.0 + jitter;
+            mild_c.push(mpx);
+        }
+
+        let btc = mk_a(1, "BTC", *strong_c.last().unwrap(), 0.00001);
+        let nvda_fresh = mk_a(101, "xyz:NVDA", *strong_c.last().unwrap(), -0.00012);
+        let gold_held = mk_a(102, "xyz:GOLD", *mild_c.last().unwrap(), 0.0000125);
+        let slv_fresh_weak = mk_a(103, "xyz:SLV", *mild_c.last().unwrap(), 0.0000125);
+
+        let mut bars = HashMap::new();
+        bars.insert(1, mk_bars(1, &strong_c, 0.00001));
+        bars.insert(101, mk_bars(101, &strong_c, -0.00012));
+        bars.insert(102, mk_bars(102, &mild_c, 0.0000125));
+        bars.insert(103, mk_bars(103, &mild_c, 0.0000125));
+
+        let mut cfg = AllocatorConfig {
+            enable_breadth_regime_gate: false,
+            enable_beta_neutralization: false,
+            ..AllocatorConfig::default()
+        };
+        cfg.tradfi_sleeve.enabled = true;
+        cfg.tradfi_sleeve.budget = 0.12;
+        cfg.tradfi_sleeve.max_positions = 3;
+
+        let engine = SignalEngine::new(cfg);
+        let held = HashMap::from([(
+            102,
+            HeldPositionContext {
+                current_weight: 0.04,
+                unrealized_pnl_pct: 0.002,
+                ..Default::default()
+            },
+        )]);
+
+        // Weekday cycle: held xyz:GOLD passes hold_min (0.06) while weak fresh xyz:SLV fails entry_min (0.20)
+        let out_wkday = engine.evaluate_cycle_with_portfolio_context(
+            &[
+                btc.clone(),
+                nvda_fresh.clone(),
+                gold_held.clone(),
+                slv_fresh_weak.clone(),
+            ],
+            &bars,
+            &held,
+            &[],
+            &PortfolioCycleContext {
+                now_ms: Some(wed_eval_ms),
+                ..Default::default()
+            },
+        );
+        let sig_gold_wkday = out_wkday
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 102)
+            .unwrap();
+        let sig_slv_wkday = out_wkday
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 103)
+            .unwrap();
+        let sig_nvda_wkday = out_wkday
+            .signals
+            .iter()
+            .find(|s| s.asset_id == 101)
+            .unwrap();
+        assert!(sig_gold_wkday.target_weight > 0.0);
+        assert_eq!(sig_slv_wkday.target_weight, 0.0);
+        assert!(sig_nvda_wkday.target_weight > 0.0);
+
+        // Weekend cycle (Sat 12:00 UTC): fresh xyz:NVDA blocked, held xyz:GOLD retained!
+        let out_wknd = engine.evaluate_cycle_with_portfolio_context(
+            &[btc, nvda_fresh, gold_held, slv_fresh_weak],
+            &bars,
+            &held,
+            &[],
+            &PortfolioCycleContext {
+                now_ms: Some(sat_noon_ms),
+                ..Default::default()
+            },
+        );
+        let sig_nvda_wknd = out_wknd.signals.iter().find(|s| s.asset_id == 101).unwrap();
+        let sig_gold_wknd = out_wknd.signals.iter().find(|s| s.asset_id == 102).unwrap();
+        assert_eq!(sig_nvda_wknd.target_weight, 0.0);
+        assert!(sig_gold_wknd.target_weight > 0.0);
+    }
+
+    #[test]
+    fn test_pure_crypto_bit_identical_with_mid_window_xyz_listing_when_s5_disabled() {
+        let mut cfg_map = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1Diversified.apply_to(&mut cfg_map);
+        let engine = SignalEngine::from_config_map(&cfg_map);
+        assert!(!engine.config.tradfi_sleeve.enabled);
+        assert!((engine.config.corr_cluster_max_corr_threshold - 0.75).abs() < 1e-9);
+
+        let step_ms = 4 * 3_600_000_i64;
+        let t0 = 1_766_260_800_000_i64;
+        let total_bars = 36_usize;
+
+        let mk_series = |id: i64, start_px: f64, drift: f64, amp: f64, fr: f64, offset: usize| {
+            let mut bars = Vec::with_capacity(total_bars - offset);
+            let mut px = start_px;
+            for i in offset..total_bars {
+                let wave = ((i as f64) * 0.45 + (id as f64)).sin() * amp;
+                let open = px;
+                px = (px * (1.0 + drift + wave)).max(0.1);
+                bars.push(OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: id,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: t0 + (i as i64) * step_ms,
+                    open,
+                    high: open.max(px) * 1.008,
+                    low: open.min(px) * 0.992,
+                    close: px,
+                    volume: 250_000.0,
+                    funding_rate: fr,
+                    created_at_ms: t0 + (i as i64) * step_ms,
+                    updated_at_ms: t0 + (i as i64) * step_ms,
+                });
+            }
+            bars
+        };
+
+        let crypto_specs = [
+            (1_i64, "BTC", 90_000.0, 0.002, 0.015, 0.00001),
+            (2_i64, "ETH", 3_200.0, 0.003, 0.018, 0.00002),
+            (3_i64, "SOL", 180.0, 0.004, 0.022, -0.00008),
+            (4_i64, "AVAX", 40.0, 0.0035, 0.021, -0.00005),
+            (5_i64, "LINK", 18.0, -0.001, 0.019, 0.00015),
+        ];
+        let mut all_crypto_bars = HashMap::new();
+        for &(id, _, px0, drift, amp, fr) in &crypto_specs {
+            all_crypto_bars.insert(id, mk_series(id, px0, drift, amp, fr, 0));
+        }
+        // xyz:EUR lists mid-window at bar 17 with non-zero funding and slightly newer timestamp
+        let xyz_bars = mk_series(101, 1.10, -0.002, 0.001, -0.00020, 17);
+
+        let mut cache_crypto = BarCloseCache::new();
+        let mut cache_mixed = BarCloseCache::new();
+
+        for bar_idx in 10..total_bars {
+            let mut crypto_assets = Vec::new();
+            let mut bars_crypto_slice = HashMap::new();
+            for &(id, coin, _, _, _, fr) in &crypto_specs {
+                let slice = &all_crypto_bars[&id][..=bar_idx];
+                let last_b = slice.last().unwrap();
+                crypto_assets.push(sample_asset(
+                    id,
+                    coin,
+                    last_b.close,
+                    slice[0].close,
+                    fr,
+                    40_000_000.0,
+                ));
+                bars_crypto_slice.insert(id, slice.to_vec());
+            }
+
+            let mut mixed_assets = crypto_assets.clone();
+            let mut bars_mixed_slice = bars_crypto_slice.clone();
+            if bar_idx >= 17 {
+                let xyz_slice = &xyz_bars[..=(bar_idx - 17)];
+                let last_xyz = xyz_slice.last().unwrap();
+                let mut eur = sample_asset(
+                    101,
+                    "xyz:EUR",
+                    last_xyz.close,
+                    xyz_slice[0].close,
+                    -0.00020,
+                    25_000_000.0,
+                );
+                // Intentionally set newer updated_at_ms on xyz:EUR to ensure cycle_now_ms doesn't drift
+                eur.updated_at_ms = last_xyz.timestamp_ms + 7_200_000;
+                mixed_assets.push(eur);
+                bars_mixed_slice.insert(101, xyz_slice.to_vec());
+            }
+
+            let out_crypto = engine.evaluate_universe_with_cache(
+                &crypto_assets,
+                &bars_crypto_slice,
+                &HashMap::new(),
+                &[],
+                &mut cache_crypto,
+            );
+            let out_mixed = engine.evaluate_universe_with_cache(
+                &mixed_assets,
+                &bars_mixed_slice,
+                &HashMap::new(),
+                &[],
+                &mut cache_mixed,
+            );
+
+            assert_eq!(
+                out_mixed.s1_gross_weight, out_crypto.s1_gross_weight,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                out_mixed.s2_gross_weight, out_crypto.s2_gross_weight,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                out_mixed.s3_gross_weight, out_crypto.s3_gross_weight,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                out_mixed.s4_gross_weight, out_crypto.s4_gross_weight,
+                "bar {bar_idx}"
+            );
+            assert_eq!(out_mixed.s5_gross_weight, 0.0, "bar {bar_idx}");
+            assert_eq!(
+                out_mixed.total_gross_weight, out_crypto.total_gross_weight,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                out_mixed.total_net_weight, out_crypto.total_net_weight,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                out_mixed.breadth.market_breadth_bull, out_crypto.breadth.market_breadth_bull,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                out_mixed.breadth.eligible_coin_count, out_crypto.breadth.eligible_coin_count,
+                "bar {bar_idx}"
+            );
+            for sig_c in &out_crypto.signals {
+                let sig_m = out_mixed
+                    .signals
+                    .iter()
+                    .find(|s| s.asset_id == sig_c.asset_id)
+                    .unwrap();
+                assert_eq!(
+                    sig_m.target_weight, sig_c.target_weight,
+                    "bar {bar_idx} id={}",
+                    sig_c.asset_id
+                );
+                assert_eq!(
+                    sig_m.w_s1_carry_mom, sig_c.w_s1_carry_mom,
+                    "bar {bar_idx} id={}",
+                    sig_c.asset_id
+                );
+                assert_eq!(
+                    sig_m.rebalance_action, sig_c.rebalance_action,
+                    "bar {bar_idx} id={}",
+                    sig_c.asset_id
+                );
+            }
+            if bar_idx >= 17 {
+                let sig_eur = out_mixed
+                    .signals
+                    .iter()
+                    .find(|s| s.asset_id == 101)
+                    .unwrap();
+                assert_eq!(sig_eur.target_weight, 0.0);
+                assert_eq!(sig_eur.rebalance_action, ACTION_HOLD);
+            }
+        }
+    }
+
+    #[test]
+    fn test_tradfi_corr_map_isolated_from_crypto_when_s5_enabled() {
+        let mut cfg_crypto_map = ConfigMap::from_defaults();
+        aegis_core::StrategyProfile::V3MedS1Diversified.apply_to(&mut cfg_crypto_map);
+        let engine_crypto = SignalEngine::from_config_map(&cfg_crypto_map);
+
+        let mut cfg_mixed = engine_crypto.config.clone();
+        cfg_mixed.tradfi_sleeve.enabled = true;
+        cfg_mixed.tradfi_sleeve.budget = 0.12;
+        cfg_mixed.tradfi_sleeve.max_positions = 3;
+        let engine_mixed = SignalEngine::new(cfg_mixed);
+
+        let step_ms = 4 * 3_600_000_i64;
+        let t0 = 1_766_260_800_000_i64;
+        let total_bars = 36_usize;
+
+        let mk_series = |id: i64,
+                         start_px: f64,
+                         drift: f64,
+                         amp: f64,
+                         fr: f64,
+                         offset: usize,
+                         ts_shift: i64| {
+            let mut bars = Vec::with_capacity(total_bars - offset);
+            let mut px = start_px;
+            for i in offset..total_bars {
+                let wave = ((i as f64) * 0.45 + (id as f64)).sin() * amp;
+                let open = px;
+                px = (px * (1.0 + drift + wave)).max(0.1);
+                let ts = t0 + (i as i64) * step_ms + ts_shift;
+                bars.push(OhlcvBar {
+                    id: (i + 1) as i64,
+                    asset_id: id,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: ts,
+                    open,
+                    high: open.max(px) * 1.008,
+                    low: open.min(px) * 0.992,
+                    close: px,
+                    volume: 250_000.0,
+                    funding_rate: fr,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                });
+            }
+            bars
+        };
+
+        let crypto_specs = [
+            (1_i64, "BTC", 90_000.0, 0.002, 0.015, 0.00001),
+            (2_i64, "ETH", 3_200.0, 0.003, 0.018, 0.00002),
+            (3_i64, "SOL", 180.0, 0.004, 0.022, -0.00008),
+            (4_i64, "AVAX", 40.0, 0.0035, 0.021, -0.00005),
+        ];
+        let mut all_crypto_bars = HashMap::new();
+        for &(id, _, px0, drift, amp, fr) in &crypto_specs {
+            all_crypto_bars.insert(id, mk_series(id, px0, drift, amp, fr, 0, 0));
+        }
+        let eur_bars = mk_series(101, 1.10, 0.002, 0.004, -0.0001, 17, 3_600_000);
+        // Slightly newer bar timestamp on TradFi pair to prove crypto corr_cache_ts_ms ignores it
+        let gold_bars = mk_series(102, 2_300.0, 0.0025, 0.006, -0.0001, 17, 3_600_000);
+
+        let mut cache_crypto = BarCloseCache::new();
+        let mut cache_mixed = BarCloseCache::new();
+
+        for bar_idx in 16..total_bars {
+            let mut crypto_assets = Vec::new();
+            let mut bars_crypto_slice = HashMap::new();
+            for &(id, coin, _, _, _, fr) in &crypto_specs {
+                let slice = &all_crypto_bars[&id][..=bar_idx];
+                let last_b = slice.last().unwrap();
+                crypto_assets.push(sample_asset(
+                    id,
+                    coin,
+                    last_b.close,
+                    slice[0].close,
+                    fr,
+                    40_000_000.0,
+                ));
+                bars_crypto_slice.insert(id, slice.to_vec());
+            }
+
+            let mut mixed_assets = crypto_assets.clone();
+            let mut bars_mixed_slice = bars_crypto_slice.clone();
+            if bar_idx >= 17 {
+                let eur_slice = &eur_bars[..=(bar_idx - 17)];
+                let gold_slice = &gold_bars[..=(bar_idx - 17)];
+                mixed_assets.push(sample_asset(
+                    101,
+                    "xyz:EUR",
+                    eur_slice.last().unwrap().close,
+                    eur_slice[0].close,
+                    -0.0001,
+                    25_000_000.0,
+                ));
+                mixed_assets.push(sample_asset(
+                    102,
+                    "xyz:GOLD",
+                    gold_slice.last().unwrap().close,
+                    gold_slice[0].close,
+                    -0.0001,
+                    25_000_000.0,
+                ));
+                bars_mixed_slice.insert(101, eur_slice.to_vec());
+                bars_mixed_slice.insert(102, gold_slice.to_vec());
+            }
+
+            let _ = engine_crypto.evaluate_universe_with_cache(
+                &crypto_assets,
+                &bars_crypto_slice,
+                &HashMap::new(),
+                &[],
+                &mut cache_crypto,
+            );
+            let _ = engine_mixed.evaluate_universe_with_cache(
+                &mixed_assets,
+                &bars_mixed_slice,
+                &HashMap::new(),
+                &[],
+                &mut cache_mixed,
+            );
+
+            assert_eq!(
+                cache_mixed.corr_cache_ts_ms, cache_crypto.corr_cache_ts_ms,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                cache_mixed.corr_cache_asset_ids, cache_crypto.corr_cache_asset_ids,
+                "bar {bar_idx}"
+            );
+            assert_eq!(
+                cache_mixed.corr_map.len(),
+                cache_crypto.corr_map.len(),
+                "bar {bar_idx}"
+            );
+            for (&pair, &v_c) in &cache_crypto.corr_map {
+                let v_m = cache_mixed.corr_map[&pair];
+                assert!(
+                    (v_m - v_c).abs() < 1e-12,
+                    "bar {bar_idx} pair {pair:?}: mixed={v_m} vs crypto={v_c}"
+                );
+            }
+            assert!(cache_mixed
+                .corr_map
+                .keys()
+                .all(|&(a, b)| a < 100 && b < 100));
+
+            if bar_idx >= 29 {
+                assert!(
+                    !cache_mixed.tradfi_corr_map.is_empty(),
+                    "TradFi corr map should populate once overlapping bars >= 12"
+                );
+                assert!(cache_mixed
+                    .tradfi_corr_map
+                    .keys()
+                    .all(|&(a, b)| a >= 101 && b >= 101));
+                assert_eq!(
+                    (cache_mixed.tradfi_corr_cache_ts_ms - t0) % step_ms,
+                    3_600_000
+                );
+                assert_eq!((cache_mixed.corr_cache_ts_ms - t0) % step_ms, 0);
+            }
+        }
     }
 }
