@@ -1634,6 +1634,7 @@ pub fn format_s5_dd_brake_alert_html(alert: &S5DrawdownBrakeAlert) -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DailyDrawdownHaltAlert {
+    pub recovered: bool,
     pub drawdown_pct: f64,
     pub max_daily_drawdown_pct: f64,
     pub peak_24h_equity_usdc: f64,
@@ -1643,7 +1644,7 @@ pub struct DailyDrawdownHaltAlert {
     pub ctx: Option<AlertContext>,
 }
 
-/// Formats the `DAILY DRAWDOWN HALT` HTML Telegram card (`🔴` critical header).
+/// Formats the `DAILY DRAWDOWN HALT` HTML Telegram card (`🔴` halt or `🟢` recovered).
 pub fn format_daily_drawdown_halt_alert_html(alert: &DailyDrawdownHaltAlert) -> String {
     let ctx = resolve_ctx(alert.ctx.as_ref());
     let safe_badge = escape_html(&ctx.instance_badge);
@@ -1665,13 +1666,22 @@ pub fn format_daily_drawdown_halt_alert_html(alert: &DailyDrawdownHaltAlert) -> 
         pre_kv("24h Peak", &format_usdc(alert.peak_24h_equity_usdc)),
     ];
     let ts_str = resolve_ts_local(alert.timestamp_ms, &ctx);
+    let (icon, title, action) = if alert.recovered {
+        ("🟢", "DAILY DRAWDOWN HALT RECOVERED", "New entries resumed")
+    } else {
+        (
+            "🔴",
+            "DAILY DRAWDOWN BREAKER HALT",
+            "New entries halted; CLOSE/REDUCE active",
+        )
+    };
 
     format!(
-        "🔴 <b>AEGIS v{PLATFORM_VERSION} · {safe_badge}</b>\n\
-<b>DAILY DRAWDOWN BREAKER HALT</b>\n\
+        "{icon} <b>AEGIS v{PLATFORM_VERSION} · {safe_badge}</b>\n\
+<b>{title}</b>\n\
 {CARD_DIVIDER}\n\
 <b>Basis:</b> <code>{safe_basis}</code>\n\
-<b>Action:</b> <code>New entries halted; CLOSE/REDUCE active</code>\n\
+<b>Action:</b> <code>{action}</code>\n\
 {}\n\
 ⏱ <i>{ts_str} · 24h Drawdown Breaker</i>",
         render_pre_block(&pre_lines)
@@ -2606,6 +2616,7 @@ mod tests {
         assert!(s5_html.starts_with("🟠 "));
 
         let daily_dd = DailyDrawdownHaltAlert {
+            recovered: false,
             drawdown_pct: 15.2,
             max_daily_drawdown_pct: 15.0,
             peak_24h_equity_usdc: 10_000.0,
@@ -2617,6 +2628,23 @@ mod tests {
         let daily_dd_html = format_daily_drawdown_halt_alert_html(&daily_dd);
         assert_card_invariants(&daily_dd_html, "DailyDrawdownHaltAlert");
         assert!(daily_dd_html.starts_with("🔴 "));
+        assert!(daily_dd_html.contains("DAILY DRAWDOWN BREAKER HALT"));
+
+        let daily_dd_recovered = DailyDrawdownHaltAlert {
+            recovered: true,
+            drawdown_pct: 4.1,
+            max_daily_drawdown_pct: 15.0,
+            peak_24h_equity_usdc: 10_000.0,
+            latest_equity_usdc: 9_590.0,
+            basis: "UNCAPPED_WALLET_EQUITY".to_string(),
+            timestamp_ms: 1_700_000_000_000,
+            ctx: Some(ctx.clone()),
+        };
+        let daily_dd_rec_html = format_daily_drawdown_halt_alert_html(&daily_dd_recovered);
+        assert_card_invariants(&daily_dd_rec_html, "DailyDrawdownHaltAlert_recovered");
+        assert!(daily_dd_rec_html.starts_with("🟢 "));
+        assert!(daily_dd_rec_html.contains("DAILY DRAWDOWN HALT RECOVERED"));
+        assert!(daily_dd_rec_html.contains("New entries resumed"));
 
         let ruin = RuinHaltAlert {
             uncapped_equity_usdc: 42.10,

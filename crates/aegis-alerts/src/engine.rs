@@ -68,6 +68,20 @@ pub fn normalize_alert_event_type(event_type: &str) -> String {
     }
 }
 
+fn is_toggleable_risk_alert_event(ev: &str) -> bool {
+    ev.starts_with("DRAWDOWN_")
+        || ev.starts_with("DAILY_DRAWDOWN")
+        || ev.starts_with("S5_DD_")
+        || ev.starts_with("S5_DRAWDOWN")
+        || ev.starts_with("S5_TRADFI_DD")
+        || ev.starts_with("AUTO_DELEVERAGE")
+        || ev.starts_with("PRIORITY_MONITOR")
+        || matches!(
+            ev,
+            "RUN_MODE_CHANGED" | "CAP_EPOCH_WARNING" | "RISK_LIMIT_BREACH"
+        )
+}
+
 /// Returns `true` when `event_type` is enabled under the configured alert routing toggles.
 ///
 /// Critical halts (`RUIN_HALT`, `EMERGENCY_HALT`) and operator-triggered cards
@@ -95,17 +109,7 @@ pub fn is_alert_event_enabled(cfg: &ConfigMap, event_type: &str) -> bool {
     if ev == "PORTFOLIO_DIGEST" {
         return cfg.get_bool("alert_digest_enabled", true);
     }
-    if ev.starts_with("DRAWDOWN_")
-        || ev.starts_with("DAILY_DRAWDOWN")
-        || ev.starts_with("S5_DD_")
-        || ev.starts_with("S5_TRADFI_DD")
-        || ev.starts_with("AUTO_DELEVERAGE")
-        || ev.starts_with("PRIORITY_MONITOR")
-        || matches!(
-            ev.as_str(),
-            "RUN_MODE_CHANGED" | "CAP_EPOCH_WARNING" | "RISK_LIMIT_BREACH"
-        )
-    {
+    if is_toggleable_risk_alert_event(&ev) {
         return cfg.get_bool("alert_on_risk_events", true);
     }
     true
@@ -151,17 +155,8 @@ pub fn resolve_telegram_thread_id(cfg: &ConfigMap, event_type: &str) -> Option<i
         || ev.starts_with("POSITION_CLOSED")
     {
         Some("telegram_thread_trades")
-    } else if ev == "RUIN_HALT"
-        || ev == "EMERGENCY_HALT"
-        || ev == "RUN_MODE_CHANGED"
-        || ev == "CAP_EPOCH_WARNING"
-        || ev == "RISK_LIMIT_BREACH"
-        || ev.starts_with("DRAWDOWN_")
-        || ev.starts_with("DAILY_DRAWDOWN")
-        || ev.starts_with("S5_DD_")
-        || ev.starts_with("S5_TRADFI_DD")
-        || ev.starts_with("AUTO_DELEVERAGE")
-        || ev.starts_with("PRIORITY_MONITOR")
+    } else if matches!(ev.as_str(), "RUIN_HALT" | "EMERGENCY_HALT")
+        || is_toggleable_risk_alert_event(&ev)
     {
         Some("telegram_thread_risk")
     } else if matches!(
@@ -1296,7 +1291,9 @@ mod tests {
         assert!(is_alert_event_enabled(&def_cfg, "RUIN_HALT"));
         assert!(is_alert_event_enabled(&def_cfg, "EMERGENCY_HALT"));
         assert!(is_alert_event_enabled(&def_cfg, "DRAWDOWN_TIER_CHANGED"));
+        assert!(is_alert_event_enabled(&def_cfg, "DAILY_DRAWDOWN_HALT"));
         assert!(is_alert_event_enabled(&def_cfg, "S5_DD_BRAKE"));
+        assert!(is_alert_event_enabled(&def_cfg, "S5_DRAWDOWN_BRAKE"));
         assert!(is_alert_event_enabled(
             &def_cfg,
             "PRIORITY_MONITOR_UNMONITORED"
@@ -1321,7 +1318,9 @@ mod tests {
         ));
         assert!(!is_alert_event_enabled(&muted_cfg, "PORTFOLIO_DIGEST"));
         assert!(!is_alert_event_enabled(&muted_cfg, "DRAWDOWN_TIER_CHANGED"));
+        assert!(!is_alert_event_enabled(&muted_cfg, "DAILY_DRAWDOWN_HALT"));
         assert!(!is_alert_event_enabled(&muted_cfg, "S5_DD_BRAKE"));
+        assert!(!is_alert_event_enabled(&muted_cfg, "S5_DRAWDOWN_BRAKE"));
         assert!(!is_alert_event_enabled(
             &muted_cfg,
             "PRIORITY_MONITOR_UNMONITORED"
@@ -1463,7 +1462,15 @@ mod tests {
             Some(301)
         );
         assert_eq!(
+            resolve_telegram_thread_id(&routed, "DAILY_DRAWDOWN_HALT"),
+            Some(301)
+        );
+        assert_eq!(
             resolve_telegram_thread_id(&routed, "S5_DD_BRAKE"),
+            Some(301)
+        );
+        assert_eq!(
+            resolve_telegram_thread_id(&routed, "S5_DRAWDOWN_BRAKE"),
             Some(301)
         );
         assert_eq!(
