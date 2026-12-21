@@ -16,8 +16,9 @@ use crate::signing::{
 use crate::tpsl_sync::{ensure_exchange_tpsl_orders_detailed, TpslSyncRequest};
 use crate::ws_client::WsStateCache;
 use aegis_alerts::{
-    format_order_filled_open_html, format_working_order_placed_html, AlertEngine,
-    OrderFilledOpenAlert, WorkingOrderPlacedAlert,
+    format_order_filled_open_html, format_working_order_placed_html, is_alert_event_enabled,
+    resolve_five_sleeve_weights, AlertContext, AlertEngine, OrderFilledOpenAlert,
+    WorkingOrderPlacedAlert,
 };
 use aegis_core::hl_parse::{
     is_entry_fill_complete as core_is_entry_fill_complete,
@@ -559,6 +560,28 @@ pub enum ChaseStepOutcome {
         symbol: String,
         reason: String,
     },
+}
+
+fn resolve_position_five_sleeve_weights(
+    symbol: &str,
+    is_carry: bool,
+    s1_weight_contrib: f64,
+    s2_weight_contrib: f64,
+    s3_weight_contrib: f64,
+) -> (f64, f64, f64, f64, f64) {
+    let (raw_s3, raw_s4) = if is_carry {
+        (0.0, s3_weight_contrib)
+    } else {
+        (s3_weight_contrib, 0.0)
+    };
+    resolve_five_sleeve_weights(
+        symbol,
+        s1_weight_contrib,
+        s2_weight_contrib,
+        raw_s3,
+        raw_s4,
+        0.0,
+    )
 }
 
 pub(crate) fn resolve_order_sleeve_limits(
@@ -1536,39 +1559,6 @@ impl OrderChaser {
             }
             let _ = self.db.record_position_entry_timestamp_ms(now_ms());
             let _ = self.db.set_asset_priority_watch(req.asset.id, true);
-
-            if let Ok(snap) = self.db.get_latest_portfolio_snapshot() {
-                let dist_bps = if ref_mid > 0.0 {
-                    round_dp(((ref_mid - limit_price) / ref_mid) * 10_000.0, 2)
-                } else {
-                    0.0
-                };
-                let alert = WorkingOrderPlacedAlert {
-                    symbol: req.asset.symbol.clone(),
-                    side: req.side,
-                    risk_tier: cfg.risk_tier(),
-                    leverage_multiplier: Some(cfg.target_leverage_multiplier()),
-                    fsm_state: OrderFsmState::WorkingAlo.as_str().to_string(),
-                    limit_price,
-                    requested_qty: qty,
-                    reserved_margin_usdc: reserved_usdc,
-                    available_cash_usdc: (snap.available_cash_usdc - reserved_usdc).max(0.0),
-                    distance_from_mid_bps: dist_bps,
-                    s1_weight: req.s1_weight_contrib,
-                    s2_weight: req.s2_weight_contrib,
-                    s3_weight: req.s3_weight_contrib,
-                    timestamp_ms: now_ms(),
-                };
-                let html = format_working_order_placed_html(&alert);
-                let payload = serde_json::to_value(&alert).ok();
-                let _ = self.alerts.enqueue_html_alert(
-                    "WORKING_ORDER_RESERVED",
-                    "INFO",
-                    &html,
-                    payload.as_ref(),
-                );
-                self.wake_alert_worker();
-            }
             pos_id
         };
 
@@ -1584,6 +1574,51 @@ impl OrderChaser {
                 "HL_IMMEDIATE_FILL_ON_SUBMIT",
                 &cfg,
             )?;
+        } else if is_alert_event_enabled(&cfg, "WORKING_ORDER_RESERVED") {
+            if let Ok(snap) = self.db.get_latest_portfolio_snapshot() {
+                let dist_bps = if ref_mid > 0.0 {
+                    round_dp(((ref_mid - limit_price) / ref_mid) * 10_000.0, 2)
+                } else {
+                    0.0
+                };
+                let (s1_weight, s2_weight, s3_weight, s4_weight, s5_weight) =
+                    resolve_position_five_sleeve_weights(
+                        &req.asset.symbol,
+                        is_carry_entry,
+                        req.s1_weight_contrib,
+                        req.s2_weight_contrib,
+                        req.s3_weight_contrib,
+                    );
+                let alert = WorkingOrderPlacedAlert {
+                    symbol: req.asset.symbol.clone(),
+                    side: req.side,
+                    risk_tier: cfg.risk_tier(),
+                    leverage_multiplier: Some(cfg.target_leverage_multiplier()),
+                    fsm_state: OrderFsmState::WorkingAlo.as_str().to_string(),
+                    limit_price,
+                    requested_qty: qty,
+                    reserved_margin_usdc: reserved_usdc,
+                    available_cash_usdc: (snap.available_cash_usdc - reserved_usdc).max(0.0),
+                    distance_from_mid_bps: dist_bps,
+                    s1_weight,
+                    s2_weight,
+                    s3_weight,
+                    timestamp_ms: now_ms(),
+                    position_id: Some(pos_id),
+                    s4_weight,
+                    s5_weight,
+                    ctx: Some(AlertContext::from_config(&cfg)),
+                };
+                let html = format_working_order_placed_html(&alert);
+                let payload = serde_json::to_value(&alert).ok();
+                let _ = self.alerts.enqueue_html_alert(
+                    "WORKING_ORDER_RESERVED",
+                    "INFO",
+                    &html,
+                    payload.as_ref(),
+                );
+                self.wake_alert_worker();
+            }
         }
 
         Ok(pos_id)
@@ -3943,38 +3978,53 @@ impl OrderChaser {
             }
         }
 
-        if let (Ok(Some(pos)), Ok(snap)) = (
-            self.db.get_position_by_id(target_pos_id),
-            self.db.get_latest_portfolio_snapshot(),
-        ) {
-            let avail_after = (snap.available_cash_usdc - committed_usdc).max(0.0);
-            let alert = OrderFilledOpenAlert {
-                symbol: asset.symbol.clone(),
-                side,
-                risk_tier: cfg.risk_tier(),
-                leverage_multiplier: Some(cfg.target_leverage_multiplier()),
-                trigger: reason.to_string(),
-                fill_price,
-                filled_qty: target_qty,
-                committed_notional_usdc: committed_usdc,
-                total_equity_usdc: snap.total_equity_usdc,
-                available_cash_usdc: avail_after,
-                protective_stop_px: final_stop_px,
-                take_profit_px: final_tp_px,
-                s1_weight: pos.s1_weight_contrib,
-                s2_weight: pos.s2_weight_contrib,
-                s3_weight: pos.s3_weight_contrib,
-                timestamp_ms: now_ms(),
-            };
-            let html = format_order_filled_open_html(&alert);
-            let payload = serde_json::to_value(&alert).ok();
-            let _ = self.alerts.enqueue_html_alert(
-                "ORDER_FILLED_OPEN",
-                "INFO",
-                &html,
-                payload.as_ref(),
-            );
-            self.wake_alert_worker();
+        if is_alert_event_enabled(cfg, "ORDER_FILLED_OPEN") {
+            if let (Ok(Some(pos)), Ok(snap)) = (
+                self.db.get_position_by_id(target_pos_id),
+                self.db.get_latest_portfolio_snapshot(),
+            ) {
+                let is_carry_pos = is_carry_entry || self.is_carry_position(target_pos_id, None);
+                let (s1_weight, s2_weight, s3_weight, s4_weight, s5_weight) =
+                    resolve_position_five_sleeve_weights(
+                        &asset.symbol,
+                        is_carry_pos,
+                        pos.s1_weight_contrib,
+                        pos.s2_weight_contrib,
+                        pos.s3_weight_contrib,
+                    );
+                let avail_after = (snap.available_cash_usdc - committed_usdc).max(0.0);
+                let alert = OrderFilledOpenAlert {
+                    symbol: asset.symbol.clone(),
+                    side,
+                    risk_tier: cfg.risk_tier(),
+                    leverage_multiplier: Some(cfg.target_leverage_multiplier()),
+                    trigger: reason.to_string(),
+                    fill_price,
+                    filled_qty: target_qty,
+                    committed_notional_usdc: committed_usdc,
+                    total_equity_usdc: snap.total_equity_usdc,
+                    available_cash_usdc: avail_after,
+                    protective_stop_px: final_stop_px,
+                    take_profit_px: final_tp_px,
+                    s1_weight,
+                    s2_weight,
+                    s3_weight,
+                    timestamp_ms: now_ms(),
+                    position_id: Some(target_pos_id),
+                    s4_weight,
+                    s5_weight,
+                    ctx: Some(AlertContext::from_config(cfg)),
+                };
+                let html = format_order_filled_open_html(&alert);
+                let payload = serde_json::to_value(&alert).ok();
+                let _ = self.alerts.enqueue_html_alert(
+                    "ORDER_FILLED_OPEN",
+                    "INFO",
+                    &html,
+                    payload.as_ref(),
+                );
+                self.wake_alert_worker();
+            }
         }
 
         Ok((committed_usdc, final_stop_px))
@@ -6640,5 +6690,79 @@ mod tests {
         assert!((tight_tradfi.max_take_profit_pct - 0.060).abs() < 1e-12);
         assert!((tight_tradfi.breakeven_trigger_r - 0.85).abs() < 1e-12);
         assert!((tight_tradfi.stagnation_time_stop_hours - 36.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_order_chaser_five_sleeve_alert_mapping_and_working_gate() {
+        let def_cfg = ConfigMap::from_defaults();
+        assert!(!is_alert_event_enabled(&def_cfg, "WORKING_ORDER_RESERVED"));
+
+        let mut cfg = def_cfg;
+        cfg.insert("execution_mode", "PAPER");
+        cfg.insert("alert_instance_label", "CHASER");
+        cfg.insert("alert_on_working_order", "true");
+        assert!(is_alert_event_enabled(&cfg, "WORKING_ORDER_RESERVED"));
+
+        // HIP-3 xyz:* maps legacy s3 weight onto s5_weight
+        let tradfi_w = resolve_position_five_sleeve_weights("xyz:NVDA-USDC", false, 0.0, 0.0, 0.06);
+        assert_eq!(tradfi_w, (0.0, 0.0, 0.0, 0.0, 0.06));
+
+        // Carry pair maps s3_weight_contrib onto s4_weight
+        let carry_w = resolve_position_five_sleeve_weights("ETH-USDC", true, 0.0, 0.0, 0.12);
+        assert_eq!(carry_w, (0.0, 0.0, 0.0, 0.12, 0.0));
+
+        let ctx = Some(AlertContext::from_config(&cfg));
+        let working_html = format_working_order_placed_html(&WorkingOrderPlacedAlert {
+            symbol: "xyz:NVDA-USDC".to_string(),
+            side: OrderSide::Long,
+            risk_tier: cfg.risk_tier(),
+            leverage_multiplier: Some(1.0),
+            fsm_state: "WORKING_ALO".to_string(),
+            limit_price: 140.0,
+            requested_qty: 5.0,
+            reserved_margin_usdc: 700.0,
+            available_cash_usdc: 9_300.0,
+            distance_from_mid_bps: 1.5,
+            s1_weight: tradfi_w.0,
+            s2_weight: tradfi_w.1,
+            s3_weight: tradfi_w.2,
+            timestamp_ms: 1_700_000_000_000,
+            position_id: Some(77),
+            s4_weight: tradfi_w.3,
+            s5_weight: tradfi_w.4,
+            ctx: ctx.clone(),
+        });
+        let br_tag = concat!("<", "br");
+        assert!(!working_html.to_ascii_lowercase().contains(br_tag));
+        assert!(working_html.contains("#77"));
+        assert!(working_html.contains("S5 TradFi +6.0%"));
+        assert!(working_html.contains("PAPER·CHASER"));
+
+        let filled_html = format_order_filled_open_html(&OrderFilledOpenAlert {
+            symbol: "ETH-USDC".to_string(),
+            side: OrderSide::Short,
+            risk_tier: cfg.risk_tier(),
+            leverage_multiplier: Some(1.0),
+            trigger: "CARRY_PAIR".to_string(),
+            fill_price: 3_000.0,
+            filled_qty: 1.0,
+            committed_notional_usdc: 3_000.0,
+            total_equity_usdc: 10_000.0,
+            available_cash_usdc: 7_000.0,
+            protective_stop_px: 3_150.0,
+            take_profit_px: 0.0,
+            s1_weight: carry_w.0,
+            s2_weight: carry_w.1,
+            s3_weight: carry_w.2,
+            timestamp_ms: 1_700_000_000_000,
+            position_id: Some(88),
+            s4_weight: carry_w.3,
+            s5_weight: carry_w.4,
+            ctx,
+        });
+        assert!(!filled_html.to_ascii_lowercase().contains(br_tag));
+        assert!(filled_html.contains("#88"));
+        assert!(filled_html.contains("S4 Carry Pairs +12.0%"));
+        assert!(filled_html.contains("PAPER·CHASER"));
     }
 }
