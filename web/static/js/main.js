@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v3.1.2 — ENTRYPOINT, KPI/HEADER RENDERERS & EVENT ORCHESTRATION
+   AEGIS QUANT v3.2.0 — ENTRYPOINT, KPI/HEADER RENDERERS & EVENT ORCHESTRATION
    ============================================================================ */
 
 import {
@@ -97,7 +97,7 @@ function renderHealthAndTopBar(health, dash) {
   const platformVer =
     (health && health.platform_version) ||
     (activeDash && activeDash.platform_version) ||
-    '3.1.2';
+    '3.2.0';
   const verPill = getEl('platform-version-pill');
   if (verPill) verPill.textContent = `v${platformVer}`;
   const expectedTitle = `AEGIS QUANT v${platformVer} // Hyperliquid L1 Multi-Sleeve Real-Time Quantitative Terminal`;

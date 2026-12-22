@@ -32,9 +32,9 @@ use aegis_core::{
 use aegis_db::DatabaseManager;
 use aegis_risk::{
     evaluate_1s_position_lifecycle_with_partial, evaluate_carry_pair_stops,
-    find_linked_carry_peer_position_id, is_earning_chop_carry, CarryPairLegSnapshot, RiskEngine,
-    RiskLimitsConfig, StopEvaluationInput, EXIT_REASON_CARRY_PAIR_STOP,
-    EXIT_REASON_CARRY_PEER_STOPPED,
+    find_linked_carry_peer_position_id, is_chop_profit_lock_regime, is_earning_chop_carry,
+    CarryPairLegSnapshot, RiskEngine, RiskLimitsConfig, StopEvaluationInput,
+    EXIT_REASON_CARRY_PAIR_STOP, EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR, TRIGGER_TRADFI_REV_CARRY};
 use parking_lot::Mutex;
@@ -969,6 +969,11 @@ impl PriorityMonitor {
             if held.iter().any(|h| is_hip3_tradfi_coin(&h.symbol)) {
                 tradfi_risk = Some(RiskEngine::new(risk.limits.for_tradfi_sleeve()));
             }
+            let is_chop_regime = self
+                .db
+                .get_latest_portfolio_snapshot()
+                .map(|s| is_chop_profit_lock_regime(&s.market_regime_label))
+                .unwrap_or(false);
             for h in &held {
                 active_open_ids.insert(h.position_id);
                 if let Some(pending) = self.passive_closes.get(h.position_id) {
@@ -1113,6 +1118,7 @@ impl PriorityMonitor {
                         check_tp: !is_carry,
                         held_duration_ms,
                         entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
+                        is_chop_regime,
                     },
                     &eff_risk.limits,
                     already_taken_partial,
@@ -1159,6 +1165,7 @@ impl PriorityMonitor {
                                     check_tp: false,
                                     held_duration_ms,
                                     entry_r0: (h.entry_r0 > 0.0).then_some(h.entry_r0),
+                                    is_chop_regime,
                                 });
                             if stag_eval.triggered
                                 && stag_eval
@@ -4927,6 +4934,7 @@ mod tests {
             check_tp: true,
             held_duration_ms: Some(60_000),
             entry_r0: Some(4.0),
+            is_chop_regime: false,
         };
         let first_eval = evaluate_1s_position_lifecycle_with_partial(input, &limits, false);
         assert!(!first_eval.triggered);
@@ -5554,6 +5562,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(40 * 3_600_000),
                 entry_r0: Some(r0_wide),
+                is_chop_regime: false,
             },
             &tradfi_limits,
             false,
@@ -5577,6 +5586,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_000_000),
                 entry_r0: Some(r0_wide),
+                is_chop_regime: false,
             },
             &tradfi_limits,
             false,
@@ -5610,6 +5620,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_000_000),
                 entry_r0: Some(r0_tight),
+                is_chop_regime: false,
             },
             &tight_tradfi,
             false,

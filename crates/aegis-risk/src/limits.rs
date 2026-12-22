@@ -118,6 +118,18 @@ pub struct RiskLimitsConfig {
     pub tradfi_stop_out_cooldown_sec: i64,
     #[serde(default)]
     pub is_tradfi_sleeve_mode: bool,
+    #[serde(default)]
+    pub chop_profit_lock_enabled: bool,
+    #[serde(default = "default_chop_profit_lock_mfe_pct")]
+    pub chop_profit_lock_mfe_pct: f64,
+    #[serde(default = "default_chop_profit_lock_pullback_ratio")]
+    pub chop_profit_lock_pullback_ratio: f64,
+    #[serde(default = "default_chop_profit_lock_min_floor_pct")]
+    pub chop_profit_lock_min_floor_pct: f64,
+    #[serde(default)]
+    pub signal_first_catastrophe_stop_enabled: bool,
+    #[serde(default = "default_catastrophe_stop_pct")]
+    pub catastrophe_stop_pct: f64,
 }
 
 fn default_breakeven_trigger_r() -> f64 {
@@ -256,6 +268,22 @@ fn default_tradfi_stop_out_cooldown_sec() -> i64 {
     14_400
 }
 
+fn default_chop_profit_lock_mfe_pct() -> f64 {
+    0.10
+}
+
+fn default_chop_profit_lock_pullback_ratio() -> f64 {
+    0.40
+}
+
+fn default_chop_profit_lock_min_floor_pct() -> f64 {
+    0.02
+}
+
+fn default_catastrophe_stop_pct() -> f64 {
+    0.30
+}
+
 #[inline]
 fn sanitize_f64(value: f64, min: f64, max: f64, default: f64) -> f64 {
     if value.is_finite() {
@@ -327,6 +355,12 @@ impl Default for RiskLimitsConfig {
             tradfi_stagnation_time_stop_hours: 0.0,
             tradfi_stop_out_cooldown_sec: 14_400,
             is_tradfi_sleeve_mode: false,
+            chop_profit_lock_enabled: false,
+            chop_profit_lock_mfe_pct: 0.10,
+            chop_profit_lock_pullback_ratio: 0.40,
+            chop_profit_lock_min_floor_pct: 0.02,
+            signal_first_catastrophe_stop_enabled: false,
+            catastrophe_stop_pct: 0.30,
         }
     }
 }
@@ -403,7 +437,7 @@ impl RiskLimitsConfig {
             max_take_profit_pct: cfg.get_f64("max_take_profit_pct", 0.0).clamp(0.0, 0.50),
             breakeven_trigger_max_pct: cfg
                 .get_f64("breakeven_trigger_max_pct", 0.0)
-                .clamp(0.0, 0.15),
+                .clamp(0.0, 0.25),
             breakeven_min_lock_pct: cfg.get_f64("breakeven_min_lock_pct", 0.0).clamp(0.0, 0.05),
             profit_lock_tier2_trigger_pct: cfg
                 .get_f64("profit_lock_tier2_trigger_pct", 0.0)
@@ -468,6 +502,19 @@ impl RiskLimitsConfig {
                 .get_i64("tradfi_stop_out_cooldown_sec", 14_400)
                 .clamp(0, 86_400),
             is_tradfi_sleeve_mode: false,
+            chop_profit_lock_enabled: cfg.get_bool("chop_profit_lock_enabled", false),
+            chop_profit_lock_mfe_pct: cfg
+                .get_f64("chop_profit_lock_mfe_pct", 0.10)
+                .clamp(0.03, 0.50),
+            chop_profit_lock_pullback_ratio: cfg
+                .get_f64("chop_profit_lock_pullback_ratio", 0.40)
+                .clamp(0.15, 0.80),
+            chop_profit_lock_min_floor_pct: cfg
+                .get_f64("chop_profit_lock_min_floor_pct", 0.02)
+                .clamp(0.005, 0.20),
+            signal_first_catastrophe_stop_enabled: cfg
+                .get_bool("signal_first_catastrophe_stop_enabled", false),
+            catastrophe_stop_pct: cfg.get_f64("catastrophe_stop_pct", 0.30).clamp(0.15, 0.50),
         }
     }
 
@@ -480,6 +527,8 @@ impl RiskLimitsConfig {
         Self {
             is_tradfi_sleeve_mode: false,
             allow_sub_1r_tp: true,
+            chop_profit_lock_enabled: false,
+            signal_first_catastrophe_stop_enabled: false,
             protective_stop_default_pct: sl_pct,
             max_protective_stop_pct: sl_pct,
             take_profit_default_pct: tp_pct,
@@ -502,6 +551,8 @@ impl RiskLimitsConfig {
         Self {
             is_tradfi_sleeve_mode: false,
             is_carry_pair_mode: true,
+            chop_profit_lock_enabled: false,
+            signal_first_catastrophe_stop_enabled: false,
             protective_stop_default_pct: emergency_sl_pct,
             max_protective_stop_pct: emergency_sl_pct,
             take_profit_default_pct: 0.0,
@@ -526,6 +577,8 @@ impl RiskLimitsConfig {
             is_tradfi_sleeve_mode: true,
             allow_sub_1r_tp: false,
             is_carry_pair_mode: false,
+            chop_profit_lock_enabled: false,
+            signal_first_catastrophe_stop_enabled: false,
             protective_stop_atr_mult: sanitize_f64(self.tradfi_stop_atr_mult, 0.5, 6.0, 5.0),
             protective_stop_default_pct: sanitize_f64(
                 self.tradfi_stop_default_pct,
@@ -988,7 +1041,7 @@ mod tests {
         assert!((clamped_stagnation.stagnation_time_stop_hours - 168.0).abs() < 1e-9);
         assert!((clamped_stagnation.max_protective_stop_pct - 0.25).abs() < 1e-9);
         assert!((clamped_stagnation.max_take_profit_pct - 0.50).abs() < 1e-9);
-        assert!((clamped_stagnation.breakeven_trigger_max_pct - 0.15).abs() < 1e-9);
+        assert!((clamped_stagnation.breakeven_trigger_max_pct - 0.25).abs() < 1e-9);
         assert!((clamped_stagnation.breakeven_min_lock_pct - 0.05).abs() < 1e-9);
 
         let mut v21_prod = ConfigMap::new();
@@ -1649,5 +1702,137 @@ mod tests {
         assert!((nan_scoped.breakeven_trigger_r - 1.50).abs() < 1e-12);
         assert_eq!(nan_scoped.stagnation_time_stop_hours, 0.0);
         assert_eq!(nan_scoped.stop_out_cooldown_sec, 0);
+    }
+
+    #[test]
+    fn test_v320_chop_profit_lock_catastrophe_stop_hydration_clamping_serde_and_sleeve_isolation() {
+        // 1. Struct defaults
+        let defaults = RiskLimitsConfig::default();
+        assert!(!defaults.chop_profit_lock_enabled);
+        assert!((defaults.chop_profit_lock_mfe_pct - 0.10).abs() < 1e-12);
+        assert!((defaults.chop_profit_lock_pullback_ratio - 0.40).abs() < 1e-12);
+        assert!((defaults.chop_profit_lock_min_floor_pct - 0.02).abs() < 1e-12);
+        assert!(!defaults.signal_first_catastrophe_stop_enabled);
+        assert!((defaults.catastrophe_stop_pct - 0.30).abs() < 1e-12);
+
+        // 2. Hydration from ConfigMap::new() vs ConfigMap::from_defaults()
+        let from_empty = RiskLimitsConfig::from_config_map(&ConfigMap::new());
+        assert_eq!(from_empty.breakeven_trigger_max_pct, 0.0);
+        assert!(!from_empty.chop_profit_lock_enabled);
+        assert!((from_empty.chop_profit_lock_mfe_pct - 0.10).abs() < 1e-12);
+        assert!((from_empty.chop_profit_lock_pullback_ratio - 0.40).abs() < 1e-12);
+        assert!((from_empty.chop_profit_lock_min_floor_pct - 0.02).abs() < 1e-12);
+        assert!(!from_empty.signal_first_catastrophe_stop_enabled);
+        assert!((from_empty.catastrophe_stop_pct - 0.30).abs() < 1e-12);
+
+        let from_seeds = RiskLimitsConfig::from_config_map(&ConfigMap::from_defaults());
+        assert!((from_seeds.breakeven_trigger_max_pct - 0.15).abs() < 1e-12);
+        assert!(!from_seeds.chop_profit_lock_enabled);
+        assert!((from_seeds.chop_profit_lock_mfe_pct - 0.10).abs() < 1e-12);
+        assert!((from_seeds.chop_profit_lock_pullback_ratio - 0.40).abs() < 1e-12);
+        assert!((from_seeds.chop_profit_lock_min_floor_pct - 0.02).abs() < 1e-12);
+        assert!(!from_seeds.signal_first_catastrophe_stop_enabled);
+        assert!((from_seeds.catastrophe_stop_pct - 0.30).abs() < 1e-12);
+
+        // 3. In-range overrides
+        let mut custom = ConfigMap::new();
+        custom.insert("breakeven_trigger_max_pct", "0.22");
+        custom.insert("chop_profit_lock_enabled", "true");
+        custom.insert("chop_profit_lock_mfe_pct", "0.14");
+        custom.insert("chop_profit_lock_pullback_ratio", "0.35");
+        custom.insert("chop_profit_lock_min_floor_pct", "0.03");
+        custom.insert("signal_first_catastrophe_stop_enabled", "true");
+        custom.insert("catastrophe_stop_pct", "0.35");
+        let hydrated = RiskLimitsConfig::from_config_map(&custom);
+        assert!((hydrated.breakeven_trigger_max_pct - 0.22).abs() < 1e-12);
+        assert!(hydrated.chop_profit_lock_enabled);
+        assert!((hydrated.chop_profit_lock_mfe_pct - 0.14).abs() < 1e-12);
+        assert!((hydrated.chop_profit_lock_pullback_ratio - 0.35).abs() < 1e-12);
+        assert!((hydrated.chop_profit_lock_min_floor_pct - 0.03).abs() < 1e-12);
+        assert!(hydrated.signal_first_catastrophe_stop_enabled);
+        assert!((hydrated.catastrophe_stop_pct - 0.35).abs() < 1e-12);
+
+        // 4. Lower and upper clamps + non-finite fallback
+        let mut low_cfg = ConfigMap::new();
+        low_cfg.insert("breakeven_trigger_max_pct", "-0.5");
+        low_cfg.insert("chop_profit_lock_mfe_pct", "0.001");
+        low_cfg.insert("chop_profit_lock_pullback_ratio", "0.01");
+        low_cfg.insert("chop_profit_lock_min_floor_pct", "0.0001");
+        low_cfg.insert("catastrophe_stop_pct", "0.05");
+        let low = RiskLimitsConfig::from_config_map(&low_cfg);
+        assert_eq!(low.breakeven_trigger_max_pct, 0.0);
+        assert!((low.chop_profit_lock_mfe_pct - 0.03).abs() < 1e-12);
+        assert!((low.chop_profit_lock_pullback_ratio - 0.15).abs() < 1e-12);
+        assert!((low.chop_profit_lock_min_floor_pct - 0.005).abs() < 1e-12);
+        assert!((low.catastrophe_stop_pct - 0.15).abs() < 1e-12);
+
+        let mut high_cfg = ConfigMap::new();
+        high_cfg.insert("breakeven_trigger_max_pct", "0.90");
+        high_cfg.insert("chop_profit_lock_mfe_pct", "0.99");
+        high_cfg.insert("chop_profit_lock_pullback_ratio", "0.99");
+        high_cfg.insert("chop_profit_lock_min_floor_pct", "0.99");
+        high_cfg.insert("catastrophe_stop_pct", "0.99");
+        let high = RiskLimitsConfig::from_config_map(&high_cfg);
+        assert!((high.breakeven_trigger_max_pct - 0.25).abs() < 1e-12);
+        assert!((high.chop_profit_lock_mfe_pct - 0.50).abs() < 1e-12);
+        assert!((high.chop_profit_lock_pullback_ratio - 0.80).abs() < 1e-12);
+        assert!((high.chop_profit_lock_min_floor_pct - 0.20).abs() < 1e-12);
+        assert!((high.catastrophe_stop_pct - 0.50).abs() < 1e-12);
+
+        let mut bad_cfg = ConfigMap::new();
+        bad_cfg.insert("chop_profit_lock_enabled", "not-a-bool");
+        bad_cfg.insert("chop_profit_lock_mfe_pct", "NaN");
+        bad_cfg.insert("chop_profit_lock_pullback_ratio", "inf");
+        bad_cfg.insert("chop_profit_lock_min_floor_pct", "bad");
+        bad_cfg.insert("signal_first_catastrophe_stop_enabled", "maybe");
+        bad_cfg.insert("catastrophe_stop_pct", "NaN");
+        let bad = RiskLimitsConfig::from_config_map(&bad_cfg);
+        assert!(!bad.chop_profit_lock_enabled);
+        assert!((bad.chop_profit_lock_mfe_pct - 0.10).abs() < 1e-12);
+        assert!((bad.chop_profit_lock_pullback_ratio - 0.40).abs() < 1e-12);
+        assert!((bad.chop_profit_lock_min_floor_pct - 0.02).abs() < 1e-12);
+        assert!(!bad.signal_first_catastrophe_stop_enabled);
+        assert!((bad.catastrophe_stop_pct - 0.30).abs() < 1e-12);
+
+        // 5. Serde backward JSON compatibility when all 6 v3.2.0 fields are absent
+        let mut value = serde_json::to_value(RiskLimitsConfig::default()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        for key in [
+            "chop_profit_lock_enabled",
+            "chop_profit_lock_mfe_pct",
+            "chop_profit_lock_pullback_ratio",
+            "chop_profit_lock_min_floor_pct",
+            "signal_first_catastrophe_stop_enabled",
+            "catastrophe_stop_pct",
+        ] {
+            assert!(obj.remove(key).is_some(), "missing serialized key {key}");
+        }
+        let deser: RiskLimitsConfig = serde_json::from_value(value).unwrap();
+        assert!(!deser.chop_profit_lock_enabled);
+        assert!((deser.chop_profit_lock_mfe_pct - 0.10).abs() < 1e-12);
+        assert!((deser.chop_profit_lock_pullback_ratio - 0.40).abs() < 1e-12);
+        assert!((deser.chop_profit_lock_min_floor_pct - 0.02).abs() < 1e-12);
+        assert!(!deser.signal_first_catastrophe_stop_enabled);
+        assert!((deser.catastrophe_stop_pct - 0.30).abs() < 1e-12);
+
+        // 6. Round 4 sleeve isolation: S4 (carry), S5 (TradFi), and chop-carry-RV disable both flags
+        let carry = hydrated.for_carry_pair();
+        assert!(carry.is_carry_pair_mode);
+        assert!(!carry.chop_profit_lock_enabled);
+        assert!(!carry.signal_first_catastrophe_stop_enabled);
+
+        let tradfi = hydrated.for_tradfi_sleeve();
+        assert!(tradfi.is_tradfi_sleeve_mode);
+        assert!(!tradfi.chop_profit_lock_enabled);
+        assert!(!tradfi.signal_first_catastrophe_stop_enabled);
+
+        let chop_rv = hydrated.for_chop_carry_rv();
+        assert!(chop_rv.allow_sub_1r_tp);
+        assert!(!chop_rv.chop_profit_lock_enabled);
+        assert!(!chop_rv.signal_first_catastrophe_stop_enabled);
+
+        // Base hydrated config remains unmutated
+        assert!(hydrated.chop_profit_lock_enabled);
+        assert!(hydrated.signal_first_catastrophe_stop_enabled);
     }
 }

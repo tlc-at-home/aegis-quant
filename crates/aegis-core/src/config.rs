@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PLATFORM_NAME: &str = "Aegis Quant";
-pub const PLATFORM_VERSION: &str = "3.1.2";
+pub const PLATFORM_VERSION: &str = "3.2.0";
 
 /// Selectable portfolio leverage / risk appetite tier (`Conservative`, `Standard`, `Aggressive`, `Extreme`, `Custom`).
 /// Seeded by default at `Standard (1.00x)` per Rev 3.1 architecture spec.
@@ -923,7 +923,7 @@ pub fn is_unified_account_mode(mode: &str) -> bool {
 pub fn default_v2_system_config_seeds(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("platform_version", "3.1.2", "string", "Aegis Quant v3.1.2 Modular Five-Sleeve Engine"),
+        ("platform_version", "3.2.0", "string", "Aegis Quant v3.2.0 Modular Five-Sleeve Engine"),
         ("execution_mode", "TESTNET", "string", "Execution routing mode: PAPER, TESTNET, or LIVE"),
         ("paper_market_data_source", "offline", "string", "Market-data feed for PAPER mode: offline (local DB only), testnet, or mainnet (read-only public feeds; /exchange and User WS stay blocked)"),
         ("trading_run_mode", "ACTIVE", "string", "Operator runtime control mode: ACTIVE, DRAIN (close-only), PAUSED (hold, SL/TP active), HALTED (flattened kill-switch), or STANDBY (flat + background loops suspended)"),
@@ -987,7 +987,7 @@ pub fn default_v2_system_config_seeds(
         ("priority_monitor_interval_ms", "1000", "int", "High-frequency priority watchlist & active order monitor cadence in milliseconds (1s)"),
         ("core_min_day_volume_usdc", "2000000.0", "float", "Minimum 24h USDC volume on Mainnet ($2M) for Core S1/S2 eligibility"),
         ("event_min_day_volume_usdc", "500000.0", "float", "Minimum 24h USDC volume on Mainnet ($500k) for Event S3 eligibility"),
-        ("core_min_open_interest_usdc", "250000.0", "float", "Minimum open interest on Mainnet ($250k) for Core S1/S2 eligibility"),
+        ("core_min_open_interest_usdc", "5000000.0", "float", "Minimum open interest on Mainnet ($5M) for Core S1/S2 eligibility"),
         ("event_min_open_interest_usdc", "100000.0", "float", "Minimum open interest on Mainnet ($100k) for Event S3 eligibility"),
         ("testnet_core_min_day_volume_usdc", "50000.0", "float", "Minimum 24h USDC volume on Testnet ($50k) for Core S1/S2 eligibility"),
         ("testnet_event_min_day_volume_usdc", "50000.0", "float", "Minimum 24h USDC volume on Testnet ($50k) for Event S3 eligibility"),
@@ -1115,13 +1115,19 @@ pub fn default_v2_system_config_seeds(
         ("protective_stop_default_pct", "0.04", "float", "Default protective stop distance fraction of entry price (4.0%)"),
         ("max_protective_stop_pct", "0.055", "float", "Maximum protective 1R stop distance fraction of reference price (0.0 disables cap; 0.055 recommended)"),
         ("breakeven_trigger_r", "0.80", "float", "MFE excursion multiple in R-units activating the breakeven stop lock (0.80 recommended)"),
-        ("breakeven_trigger_max_pct", "0.0", "float", "Maximum excursion fraction of entry price required to arm Tier-1 profit-lock (0.0 disables cap; 0.018 recommended)"),
+        ("breakeven_trigger_max_pct", "0.15", "float", "Maximum excursion fraction of entry price required to arm Tier-1 profit-lock (0.0 disables cap; 0.15 recommended)"),
         ("breakeven_lock_r", "0.05", "float", "Profit lock multiple in R-units applied when breakeven tier activates"),
         ("breakeven_min_lock_pct", "0.0", "float", "Minimum fee-safe profit-lock distance fraction from entry price once excursion >= 2x floor (0.0-0.05)"),
         ("profit_lock_tier2_trigger_pct", "0.025", "float", "Mid-runner MFE excursion fraction arming Tier-2 percentage profit-lock (0.0 disables; 0.025 recommended)"),
         ("profit_lock_tier2_floor_pct", "0.010", "float", "Minimum profit-lock distance fraction locked when Tier-2 triggers (0.0 disables; 0.010 recommended)"),
         ("profit_lock_tier3_trigger_pct", "0.036", "float", "Strong-runner MFE excursion fraction arming Tier-3 percentage profit-lock (0.0 disables; 0.036 recommended)"),
         ("profit_lock_tier3_floor_pct", "0.020", "float", "Minimum profit-lock distance fraction locked when Tier-3 triggers (0.0 disables; 0.020 recommended)"),
+        ("chop_profit_lock_enabled", "false", "bool", "Enable deterministic chop-regime profit-lock ratchet on crypto positions in DEFENSIVE_CHOP/NEUTRAL_ROTATION"),
+        ("chop_profit_lock_mfe_pct", "0.10", "float", "Minimum MFE fraction of entry price arming chop-regime profit lock (0.03-0.50)"),
+        ("chop_profit_lock_pullback_ratio", "0.40", "float", "Peak MFE pullback fraction triggering chop-regime stop lock; 0.40 locks 60% of MFE (0.15-0.80)"),
+        ("chop_profit_lock_min_floor_pct", "0.02", "float", "Minimum locked profit fraction of entry price when chop-regime profit lock arms (0.005-0.20)"),
+        ("signal_first_catastrophe_stop_enabled", "false", "bool", "Decouple initial crypto protective stop to a hard catastrophe floor while keeping canonical ATR entry_r0 for Chandelier trailing and heat"),
+        ("catastrophe_stop_pct", "0.30", "float", "Hard exchange-native catastrophe stop fraction of entry price when signal_first_catastrophe_stop_enabled=true (0.15-0.50)"),
         ("stagnation_time_stop_hours", "12.0", "float", "Hours open below stagnation_min_mfe_r before closing stagnant position (0 disables)"),
         ("stagnation_min_mfe_r", "0.35", "float", "Minimum MFE in R-units required to keep a trade exempt from stagnation time-stop"),
         ("take_profit_atr_mult", "3.8", "float", "Take-profit target distance multiplier in ATR units (~1.73x reward-to-risk vs 2.2x ATR stop; 3.8 recommended)"),
@@ -1573,7 +1579,9 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         | "enable_correlation_cluster_diversification"
         | "enable_hip3_xyz_tradfi"
         | "tradfi_early_loser_invalidation_enabled"
-        | "tradfi_block_weekend_entries" => {
+        | "tradfi_block_weekend_entries"
+        | "chop_profit_lock_enabled"
+        | "signal_first_catastrophe_stop_enabled" => {
             parse_bool_strict(clean_key, clean_val)?;
         }
         "hip3_tradfi_dex_name" => {
@@ -2029,7 +2037,7 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
             parse_f64_bounded(clean_key, clean_val, 0.15, 1.50)?;
         }
         "breakeven_trigger_max_pct" => {
-            parse_f64_bounded(clean_key, clean_val, 0.0, 0.15)?;
+            parse_f64_bounded(clean_key, clean_val, 0.0, 0.25)?;
         }
         "breakeven_lock_r" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 0.50)?;
@@ -2045,6 +2053,18 @@ pub fn validate_core_config_key_value(key: &str, value_str: &str) -> Result<()> 
         }
         "profit_lock_tier3_trigger_pct" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 0.35)?;
+        }
+        "chop_profit_lock_mfe_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.03, 0.50)?;
+        }
+        "chop_profit_lock_pullback_ratio" => {
+            parse_f64_bounded(clean_key, clean_val, 0.15, 0.80)?;
+        }
+        "chop_profit_lock_min_floor_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.005, 0.20)?;
+        }
+        "catastrophe_stop_pct" => {
+            parse_f64_bounded(clean_key, clean_val, 0.15, 0.50)?;
         }
         "stagnation_time_stop_hours" => {
             parse_f64_bounded(clean_key, clean_val, 0.0, 168.0)?;
@@ -2366,7 +2386,7 @@ mod tests {
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
         // Tier-1 & R14-H1 updated seed defaults
-        assert_eq!(find("platform_version"), Some("3.1.2"));
+        assert_eq!(find("platform_version"), Some("3.2.0"));
         assert_eq!(find("risk_capital_cap_usdc"), Some("1000.0"));
         assert_eq!(find("risk_capital_cap_updated_at_ms"), Some("0"));
         assert_eq!(find("max_single_asset_weight"), Some("0.15"));
@@ -2490,7 +2510,7 @@ mod tests {
             find("testnet_event_min_open_interest_usdc"),
             Some("50000.0")
         );
-        assert_eq!(find("core_min_open_interest_usdc"), Some("250000.0"));
+        assert_eq!(find("core_min_open_interest_usdc"), Some("5000000.0"));
         assert_eq!(find("event_min_open_interest_usdc"), Some("100000.0"));
         assert_eq!(find("eligibility_exit_hysteresis_mult"), Some("0.75"));
         assert_eq!(find("enforce_cross_margin_before_entry"), Some("true"));
@@ -2504,7 +2524,7 @@ mod tests {
         assert_eq!(find("breadth_bull_block_shorts_threshold"), Some("0.68"));
         assert_eq!(find("breadth_bear_block_longs_threshold"), Some("0.32"));
         assert_eq!(find("breakeven_trigger_r"), Some("0.80"));
-        assert_eq!(find("breakeven_trigger_max_pct"), Some("0.0"));
+        assert_eq!(find("breakeven_trigger_max_pct"), Some("0.15"));
         assert_eq!(find("breakeven_lock_r"), Some("0.05"));
         assert_eq!(find("breakeven_min_lock_pct"), Some("0.0"));
         assert_eq!(find("stagnation_time_stop_hours"), Some("12.0"));
@@ -2699,8 +2719,9 @@ mod tests {
         assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.0").is_ok());
         assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.018").is_ok());
         assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.15").is_ok());
+        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.25").is_ok());
         assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "-0.001").is_err());
-        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.151").is_err());
+        assert!(validate_core_config_key_value("breakeven_trigger_max_pct", "0.251").is_err());
 
         assert!(validate_core_config_key_value("breakeven_min_lock_pct", "0.0").is_ok());
         assert!(validate_core_config_key_value("breakeven_min_lock_pct", "0.0035").is_ok());
@@ -3188,7 +3209,7 @@ mod tests {
         let cfg = ConfigMap::from_defaults();
         assert_eq!(cfg.risk_tier(), RiskTier::Standard);
         assert_eq!(cfg.trading_run_mode(), TradingRunMode::Active);
-        assert_eq!(cfg.get_str("platform_version", ""), "3.1.2");
+        assert_eq!(cfg.get_str("platform_version", ""), "3.2.0");
         assert!((cfg.get_f64("core_min_day_volume_usdc", 0.0) - 2_000_000.0).abs() < 1e-6);
     }
 
@@ -3198,7 +3219,6 @@ mod tests {
             "chop_testnet_max_abs_funding_hourly",
             "chop_unhedged_max_hold_hours",
             "max_entry_72h_extension_pct",
-            "breakeven_trigger_max_pct",
         ];
 
         let seeds = default_v2_system_config_seeds();
@@ -3662,7 +3682,7 @@ mod tests {
 
     #[test]
     fn test_strategy_profiles_parse_overrides_and_validate() {
-        assert_eq!(PLATFORM_VERSION, "3.1.2");
+        assert_eq!(PLATFORM_VERSION, "3.2.0");
 
         let profiles = [
             StrategyProfile::V2Legacy,
@@ -3973,7 +3993,7 @@ mod tests {
         let seeds = default_v2_system_config_seeds();
         let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
 
-        assert_eq!(find("platform_version"), Some("3.1.2"));
+        assert_eq!(find("platform_version"), Some("3.2.0"));
         assert_eq!(find("alert_instance_label"), Some(""));
         assert_eq!(find("alert_timezone_offset"), Some("+10:00"));
         assert_eq!(find("alert_silent_info"), Some("true"));
@@ -4108,5 +4128,110 @@ mod tests {
             &format!("https://cdn.example.com/{}", "a".repeat(500))
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_v320_chop_profit_lock_and_catastrophe_stop_seeds_and_validation() {
+        assert_eq!(PLATFORM_VERSION, "3.2.0");
+        let seeds = default_v2_system_config_seeds();
+        let find = |k: &str| seeds.iter().find(|(key, ..)| *key == k).map(|s| s.1);
+
+        assert_eq!(find("platform_version"), Some("3.2.0"));
+        assert_eq!(find("core_min_open_interest_usdc"), Some("5000000.0"));
+        assert_eq!(find("breakeven_trigger_max_pct"), Some("0.15"));
+        assert_eq!(find("chop_profit_lock_enabled"), Some("false"));
+        assert_eq!(find("chop_profit_lock_mfe_pct"), Some("0.10"));
+        assert_eq!(find("chop_profit_lock_pullback_ratio"), Some("0.40"));
+        assert_eq!(find("chop_profit_lock_min_floor_pct"), Some("0.02"));
+        assert_eq!(find("signal_first_catastrophe_stop_enabled"), Some("false"));
+        assert_eq!(find("catastrophe_stop_pct"), Some("0.30"));
+
+        let cfg = ConfigMap::from_defaults();
+        assert!((cfg.get_f64("core_min_open_interest_usdc", 0.0) - 5_000_000.0).abs() < 1e-6);
+        assert!((cfg.get_f64("breakeven_trigger_max_pct", 0.0) - 0.15).abs() < 1e-12);
+        assert!(!cfg.get_bool("chop_profit_lock_enabled", true));
+        assert!((cfg.get_f64("chop_profit_lock_mfe_pct", 0.0) - 0.10).abs() < 1e-12);
+        assert!((cfg.get_f64("chop_profit_lock_pullback_ratio", 0.0) - 0.40).abs() < 1e-12);
+        assert!((cfg.get_f64("chop_profit_lock_min_floor_pct", 0.0) - 0.02).abs() < 1e-12);
+        assert!(!cfg.get_bool("signal_first_catastrophe_stop_enabled", true));
+        assert!((cfg.get_f64("catastrophe_stop_pct", 0.0) - 0.30).abs() < 1e-12);
+
+        for bool_key in [
+            "chop_profit_lock_enabled",
+            "signal_first_catastrophe_stop_enabled",
+        ] {
+            assert!(validate_core_config_key_value(bool_key, "true").is_ok());
+            assert!(validate_core_config_key_value(bool_key, "false").is_ok());
+            assert!(validate_core_config_key_value(bool_key, "1").is_err());
+            assert!(validate_core_config_key_value(bool_key, "yes").is_err());
+        }
+
+        for (k, ok_lo, ok_mid, ok_hi, err_lo, err_hi) in [
+            (
+                "breakeven_trigger_max_pct",
+                "0.0",
+                "0.15",
+                "0.25",
+                "-0.001",
+                "0.251",
+            ),
+            (
+                "chop_profit_lock_mfe_pct",
+                "0.03",
+                "0.10",
+                "0.50",
+                "0.029",
+                "0.501",
+            ),
+            (
+                "chop_profit_lock_pullback_ratio",
+                "0.15",
+                "0.40",
+                "0.80",
+                "0.149",
+                "0.801",
+            ),
+            (
+                "chop_profit_lock_min_floor_pct",
+                "0.005",
+                "0.02",
+                "0.20",
+                "0.0049",
+                "0.201",
+            ),
+            (
+                "catastrophe_stop_pct",
+                "0.15",
+                "0.30",
+                "0.50",
+                "0.149",
+                "0.501",
+            ),
+        ] {
+            assert!(
+                validate_core_config_key_value(k, ok_lo).is_ok(),
+                "{k}={ok_lo} should be ok"
+            );
+            assert!(
+                validate_core_config_key_value(k, ok_mid).is_ok(),
+                "{k}={ok_mid} should be ok"
+            );
+            assert!(
+                validate_core_config_key_value(k, ok_hi).is_ok(),
+                "{k}={ok_hi} should be ok"
+            );
+            assert!(
+                validate_core_config_key_value(k, err_lo).is_err(),
+                "{k}={err_lo} should fail"
+            );
+            assert!(
+                validate_core_config_key_value(k, err_hi).is_err(),
+                "{k}={err_hi} should fail"
+            );
+            assert!(
+                validate_core_config_key_value(k, "NaN").is_err(),
+                "{k}=NaN should fail"
+            );
+        }
     }
 }

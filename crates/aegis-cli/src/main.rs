@@ -92,7 +92,7 @@ impl BacktestBetaMode {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ConfigCommand {
-    /// Compare or sync non-secret strategy keys in `system_config` against v3.1.2 defaults (defaults to --dry-run)
+    /// Compare or sync non-secret strategy keys in `system_config` against v3.2.0 defaults (defaults to --dry-run)
     SyncRoadmap {
         /// Show diff of changed strategy keys without writing to MariaDB (default when neither flag is passed)
         #[arg(long)]
@@ -103,7 +103,7 @@ enum ConfigCommand {
         apply: bool,
     },
 
-    /// Apply a canonical v3.1.2 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
+    /// Apply a canonical v3.2.0 strategy preset profile (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`) to `system_config` (defaults to --dry-run)
     ApplyProfile {
         /// Strategy profile name (e.g. `v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         profile: String,
@@ -221,7 +221,7 @@ enum Commands {
         digest: bool,
     },
 
-    /// Inspect, sync, or apply non-secret v3.1.2 strategy presets in MariaDB `system_config`
+    /// Inspect, sync, or apply non-secret v3.2.0 strategy presets in MariaDB `system_config`
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
@@ -409,7 +409,7 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         enable_corr_cluster_div: Option<bool>,
 
-        /// Optional v3.1.2 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
+        /// Optional v3.2.0 strategy preset profile applied before explicit CLI flags (`v3-meds1-diversified`, `v3-meds1-multi-sleeve`, `v3-meds1-with-xyz`, `v2-legacy`)
         #[arg(long)]
         profile: Option<String>,
 
@@ -440,6 +440,34 @@ enum Commands {
         /// Optional maximum concurrent Sleeve 5 HIP-3 TradFi positions (`1..=20`)
         #[arg(long)]
         tradfi_max_positions: Option<usize>,
+
+        /// Optional minimum open interest in USDC for Mainnet Core crypto eligibility (`1000.0..=100000000.0`)
+        #[arg(long)]
+        core_min_oi: Option<f64>,
+
+        /// Optional breakeven trigger max percentage cap of entry price (`0.0..=0.25`; 0 disables cap)
+        #[arg(long)]
+        breakeven_max_pct: Option<f64>,
+
+        /// Optional deterministic chop-regime profit-lock ratchet toggle (`true` or `false`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        chop_profit_lock: Option<bool>,
+
+        /// Optional minimum MFE fraction of entry price arming chop-regime profit lock (`0.03..=0.50`)
+        #[arg(long)]
+        chop_lock_mfe_pct: Option<f64>,
+
+        /// Optional peak MFE pullback fraction triggering chop-regime stop lock (`0.15..=0.80`)
+        #[arg(long)]
+        chop_lock_pullback: Option<f64>,
+
+        /// Optional signal-first catastrophe stop floor decoupling toggle (`true` or `false`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        signal_first_catastrophe_stop: Option<bool>,
+
+        /// Optional hard catastrophe stop fraction of entry price when `--signal-first-catastrophe-stop` is enabled (`0.15..=0.50`)
+        #[arg(long)]
+        catastrophe_stop_pct: Option<f64>,
     },
 
     /// Print live MariaDB 13.0 health, 7 SQL Views summary, risk tier, and portfolio snapshot status
@@ -1252,6 +1280,13 @@ struct BacktestRunOptions {
     max_gross_leverage: Option<f64>,
     tradfi_min_oi: Option<f64>,
     tradfi_max_positions: Option<usize>,
+    core_min_oi: Option<f64>,
+    breakeven_max_pct: Option<f64>,
+    chop_profit_lock: Option<bool>,
+    chop_lock_mfe_pct: Option<f64>,
+    chop_lock_pullback: Option<f64>,
+    signal_first_catastrophe_stop: Option<bool>,
+    catastrophe_stop_pct: Option<f64>,
 }
 
 enum BacktestCommandOutcome {
@@ -1606,6 +1641,55 @@ fn apply_backtest_config_overrides(cfg: &mut ConfigMap, opts: &BacktestRunOption
         }
         cfg.insert("tradfi_max_positions", v.to_string());
     }
+    if let Some(v) = opts.core_min_oi {
+        if !v.is_finite() || !(1_000.0..=100_000_000.0).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --core-min-oi '{v}': must be finite and within 1000.0..=100000000.0"
+            )));
+        }
+        cfg.insert("core_min_open_interest_usdc", format!("{v}"));
+    }
+    if let Some(v) = opts.breakeven_max_pct {
+        if !v.is_finite() || !(0.0..=0.25).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --breakeven-max-pct '{v}': must be finite and within 0.0..=0.25"
+            )));
+        }
+        cfg.insert("breakeven_trigger_max_pct", format!("{v}"));
+    }
+    if let Some(v) = opts.chop_profit_lock {
+        cfg.insert("chop_profit_lock_enabled", if v { "true" } else { "false" });
+    }
+    if let Some(v) = opts.chop_lock_mfe_pct {
+        if !v.is_finite() || !(0.03..=0.50).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --chop-lock-mfe-pct '{v}': must be finite and within 0.03..=0.50"
+            )));
+        }
+        cfg.insert("chop_profit_lock_mfe_pct", format!("{v}"));
+    }
+    if let Some(v) = opts.chop_lock_pullback {
+        if !v.is_finite() || !(0.15..=0.80).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --chop-lock-pullback '{v}': must be finite and within 0.15..=0.80"
+            )));
+        }
+        cfg.insert("chop_profit_lock_pullback_ratio", format!("{v}"));
+    }
+    if let Some(v) = opts.signal_first_catastrophe_stop {
+        cfg.insert(
+            "signal_first_catastrophe_stop_enabled",
+            if v { "true" } else { "false" },
+        );
+    }
+    if let Some(v) = opts.catastrophe_stop_pct {
+        if !v.is_finite() || !(0.15..=0.50).contains(&v) {
+            return Err(AegisError::Validation(format!(
+                "Invalid --catastrophe-stop-pct '{v}': must be finite and within 0.15..=0.50"
+            )));
+        }
+        cfg.insert("catastrophe_stop_pct", format!("{v}"));
+    }
     Ok(())
 }
 
@@ -1843,6 +1927,13 @@ fn run_backtest_blocking(
             max_gross_leverage: None,
             tradfi_min_oi: None,
             tradfi_max_positions: None,
+            core_min_oi: None,
+            breakeven_max_pct: None,
+            chop_profit_lock: None,
+            chop_lock_mfe_pct: None,
+            chop_lock_pullback: None,
+            signal_first_catastrophe_stop: None,
+            catastrophe_stop_pct: None,
         },
     )
 }
@@ -2671,6 +2762,13 @@ async fn main() -> anyhow::Result<()> {
         max_gross_leverage,
         tradfi_min_oi,
         tradfi_max_positions,
+        core_min_oi,
+        breakeven_max_pct,
+        chop_profit_lock,
+        chop_lock_mfe_pct,
+        chop_lock_pullback,
+        signal_first_catastrophe_stop,
+        catastrophe_stop_pct,
     }) = cli.command.clone()
     {
         let anchor_clone = cli.db.clone();
@@ -2741,6 +2839,13 @@ async fn main() -> anyhow::Result<()> {
                         max_gross_leverage,
                         tradfi_min_oi,
                         tradfi_max_positions,
+                        core_min_oi,
+                        breakeven_max_pct,
+                        chop_profit_lock,
+                        chop_lock_mfe_pct,
+                        chop_lock_pullback,
+                        signal_first_catastrophe_stop,
+                        catastrophe_stop_pct,
                     },
                 )?;
                 Ok(outcome)
@@ -3358,6 +3463,13 @@ mod tests {
                 max_gross_leverage: None,
                 tradfi_min_oi: None,
                 tradfi_max_positions: None,
+                core_min_oi: None,
+                breakeven_max_pct: None,
+                chop_profit_lock: None,
+                chop_lock_mfe_pct: None,
+                chop_lock_pullback: None,
+                signal_first_catastrophe_stop: None,
+                catastrophe_stop_pct: None,
             })
         ));
 
@@ -3466,6 +3578,19 @@ mod tests {
             "250000",
             "--tradfi-max-positions",
             "5",
+            "--core-min-oi",
+            "5000000",
+            "--breakeven-max-pct",
+            "0.15",
+            "--chop-profit-lock",
+            "--chop-lock-mfe-pct",
+            "0.12",
+            "--chop-lock-pullback",
+            "0.35",
+            "--signal-first-catastrophe-stop",
+            "true",
+            "--catastrophe-stop-pct",
+            "0.30",
         ])
         .unwrap();
         match cli_bt_mainnet.command {
@@ -3523,6 +3648,13 @@ mod tests {
                 max_gross_leverage,
                 tradfi_min_oi,
                 tradfi_max_positions,
+                core_min_oi,
+                breakeven_max_pct,
+                chop_profit_lock,
+                chop_lock_mfe_pct,
+                chop_lock_pullback,
+                signal_first_catastrophe_stop,
+                catastrophe_stop_pct,
             }) => {
                 assert_eq!(s1_horizon_mode.as_deref(), Some("medium"));
                 assert_eq!(corr_cluster_threshold, Some(0.75));
@@ -3537,6 +3669,13 @@ mod tests {
                 assert_eq!(max_gross_leverage, Some(1.15));
                 assert_eq!(tradfi_min_oi, Some(250_000.0));
                 assert_eq!(tradfi_max_positions, Some(5));
+                assert_eq!(core_min_oi, Some(5_000_000.0));
+                assert_eq!(breakeven_max_pct, Some(0.15));
+                assert_eq!(chop_profit_lock, Some(true));
+                assert_eq!(chop_lock_mfe_pct, Some(0.12));
+                assert_eq!(chop_lock_pullback, Some(0.35));
+                assert_eq!(signal_first_catastrophe_stop, Some(true));
+                assert_eq!(catastrophe_stop_pct, Some(0.30));
                 assert_eq!(days, 7);
                 assert_eq!(source, BacktestSource::Mainnet);
                 assert_eq!(timeframe, BacktestTimeframe::H4);
@@ -3662,6 +3801,13 @@ mod tests {
             max_gross_leverage: None,
             tradfi_min_oi: None,
             tradfi_max_positions: None,
+            core_min_oi: None,
+            breakeven_max_pct: None,
+            chop_profit_lock: None,
+            chop_lock_mfe_pct: None,
+            chop_lock_pullback: None,
+            signal_first_catastrophe_stop: None,
+            catastrophe_stop_pct: None,
         };
 
         let mut cfg = ConfigMap::from_defaults();
@@ -4545,6 +4691,13 @@ mod tests {
             max_gross_leverage: None,
             tradfi_min_oi: None,
             tradfi_max_positions: None,
+            core_min_oi: None,
+            breakeven_max_pct: None,
+            chop_profit_lock: None,
+            chop_lock_mfe_pct: None,
+            chop_lock_pullback: None,
+            signal_first_catastrophe_stop: None,
+            catastrophe_stop_pct: None,
         };
 
         let mut cfg_ok = ConfigMap::from_defaults();
@@ -4981,6 +5134,13 @@ mod tests {
             max_gross_leverage: None,
             tradfi_min_oi: None,
             tradfi_max_positions: None,
+            core_min_oi: None,
+            breakeven_max_pct: None,
+            chop_profit_lock: None,
+            chop_lock_mfe_pct: None,
+            chop_lock_pullback: None,
+            signal_first_catastrophe_stop: None,
+            catastrophe_stop_pct: None,
         };
 
         // 1. Profile alone applies canonical MedS1_pos6_cap75_k2 settings
@@ -5102,6 +5262,13 @@ mod tests {
             max_gross_leverage: None,
             tradfi_min_oi: None,
             tradfi_max_positions: None,
+            core_min_oi: None,
+            breakeven_max_pct: None,
+            chop_profit_lock: None,
+            chop_lock_mfe_pct: None,
+            chop_lock_pullback: None,
+            signal_first_catastrophe_stop: None,
+            catastrophe_stop_pct: None,
         };
 
         // 1. CLI parsing for all 6 flags
@@ -5456,5 +5623,214 @@ mod tests {
         assert!(!serialized.contains("0123456789abcdef0123456789abcdef"));
         assert!(serialized.contains("[REDACTED_FERNET_TOKEN]"));
         assert!(serialized.contains("[REDACTED_HEX_KEY]"));
+    }
+
+    #[test]
+    fn test_v320_backtest_cli_flags_parsing_validation_and_propagation() {
+        let base = || BacktestRunOptions {
+            days: 14,
+            source: BacktestSource::Synthetic,
+            timeframe: BacktestTimeframe::H4,
+            max_assets: 30,
+            warmup_bars: 72,
+            risk_tier: None,
+            equity: None,
+            profit_gate: None,
+            max_open_positions: None,
+            min_entry_interval_sec: None,
+            stagnation_hours: None,
+            risk_per_trade_pct: None,
+            save_dataset: None,
+            load_dataset: None,
+            eval_start_ms: None,
+            eval_end_ms: None,
+            walk_forward_folds: None,
+            train_days: 14,
+            test_days: 7,
+            sensitivity_grid: false,
+            regime_budget_mult: None,
+            exit_confirm_bars: None,
+            suppress_flips: None,
+            net_exposure_cap: None,
+            maker_first_entries: None,
+            funding_timing: None,
+            max_entries_per_bar: None,
+            chop_exit_counter_breadth: None,
+            chop_short_exit_breadth: None,
+            regime_confirm_bars: None,
+            max_entry_72h_ext: None,
+            cost_stress_suite: false,
+            capacity_curve: false,
+            compare_carry: false,
+            beta_mode: None,
+            compare_beta_modes: false,
+            trials: 1,
+            fee_tier: None,
+            maker_rebate_bps: None,
+            maker_volume_share_pct: None,
+            s1_horizon_mode: None,
+            corr_cluster_threshold: None,
+            corr_cluster_max_same_side: None,
+            carry_min_pair_corr: None,
+            enable_corr_cluster_div: None,
+            profile: None,
+            enable_hip3_xyz: None,
+            tradfi_signal_mode: None,
+            s5_tradfi_budget: None,
+            s1_budget: None,
+            max_gross_leverage: None,
+            tradfi_min_oi: None,
+            tradfi_max_positions: None,
+            core_min_oi: None,
+            breakeven_max_pct: None,
+            chop_profit_lock: None,
+            chop_lock_mfe_pct: None,
+            chop_lock_pullback: None,
+            signal_first_catastrophe_stop: None,
+            catastrophe_stop_pct: None,
+        };
+
+        // 1. CLI parsing supports bare boolean flags (`--chop-profit-lock`, `--signal-first-catastrophe-stop`)
+        //    as well as explicit `false` values.
+        let parsed_bare = Cli::try_parse_from([
+            "aegis-quant",
+            "backtest",
+            "--core-min-oi",
+            "250000",
+            "--breakeven-max-pct",
+            "0.0",
+            "--chop-profit-lock",
+            "--chop-lock-mfe-pct",
+            "0.08",
+            "--chop-lock-pullback",
+            "0.45",
+            "--signal-first-catastrophe-stop",
+            "--catastrophe-stop-pct",
+            "0.35",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_bare.command,
+            Some(Commands::Backtest {
+                core_min_oi: Some(oi),
+                breakeven_max_pct: Some(be),
+                chop_profit_lock: Some(true),
+                chop_lock_mfe_pct: Some(mfe),
+                chop_lock_pullback: Some(pb),
+                signal_first_catastrophe_stop: Some(true),
+                catastrophe_stop_pct: Some(cat),
+                ..
+            }) if (oi - 250_000.0).abs() < 1e-9
+                && be.abs() < 1e-9
+                && (mfe - 0.08).abs() < 1e-9
+                && (pb - 0.45).abs() < 1e-9
+                && (cat - 0.35).abs() < 1e-9
+        ));
+
+        let parsed_false = Cli::try_parse_from([
+            "aegis-quant",
+            "backtest",
+            "--chop-profit-lock",
+            "false",
+            "--signal-first-catastrophe-stop",
+            "false",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_false.command,
+            Some(Commands::Backtest {
+                chop_profit_lock: Some(false),
+                signal_first_catastrophe_stop: Some(false),
+                ..
+            })
+        ));
+
+        // 2. Config propagation into ConfigMap and RiskLimitsConfig
+        let mut cfg = ConfigMap::from_defaults();
+        let opts = BacktestRunOptions {
+            profile: Some("v3-meds1-with-xyz".to_string()),
+            core_min_oi: Some(250_000.0),
+            breakeven_max_pct: Some(0.20),
+            chop_profit_lock: Some(true),
+            chop_lock_mfe_pct: Some(0.12),
+            chop_lock_pullback: Some(0.35),
+            signal_first_catastrophe_stop: Some(true),
+            catastrophe_stop_pct: Some(0.32),
+            ..base()
+        };
+        apply_backtest_config_overrides(&mut cfg, &opts).unwrap();
+        assert!((cfg.get_f64("core_min_open_interest_usdc", -1.0) - 250_000.0).abs() < 1e-9);
+        assert!((cfg.get_f64("breakeven_trigger_max_pct", -1.0) - 0.20).abs() < 1e-9);
+        assert!(cfg.get_bool("chop_profit_lock_enabled", false));
+        assert!((cfg.get_f64("chop_profit_lock_mfe_pct", -1.0) - 0.12).abs() < 1e-9);
+        assert!((cfg.get_f64("chop_profit_lock_pullback_ratio", -1.0) - 0.35).abs() < 1e-9);
+        assert!(cfg.get_bool("signal_first_catastrophe_stop_enabled", false));
+        assert!((cfg.get_f64("catastrophe_stop_pct", -1.0) - 0.32).abs() < 1e-9);
+
+        let limits = aegis_risk::RiskLimitsConfig::from_config_map(&cfg);
+        assert!((limits.breakeven_trigger_max_pct - 0.20).abs() < 1e-9);
+        assert!(limits.chop_profit_lock_enabled);
+        assert!((limits.chop_profit_lock_mfe_pct - 0.12).abs() < 1e-9);
+        assert!((limits.chop_profit_lock_pullback_ratio - 0.35).abs() < 1e-9);
+        assert!(limits.signal_first_catastrophe_stop_enabled);
+        assert!((limits.catastrophe_stop_pct - 0.32).abs() < 1e-9);
+
+        // 3. Out-of-bounds & non-finite validation errors
+        for bad in [
+            BacktestRunOptions {
+                core_min_oi: Some(999.0),
+                ..base()
+            },
+            BacktestRunOptions {
+                core_min_oi: Some(100_000_000.1),
+                ..base()
+            },
+            BacktestRunOptions {
+                core_min_oi: Some(f64::NAN),
+                ..base()
+            },
+            BacktestRunOptions {
+                breakeven_max_pct: Some(-0.01),
+                ..base()
+            },
+            BacktestRunOptions {
+                breakeven_max_pct: Some(0.26),
+                ..base()
+            },
+            BacktestRunOptions {
+                chop_lock_mfe_pct: Some(0.02),
+                ..base()
+            },
+            BacktestRunOptions {
+                chop_lock_mfe_pct: Some(0.51),
+                ..base()
+            },
+            BacktestRunOptions {
+                chop_lock_pullback: Some(0.14),
+                ..base()
+            },
+            BacktestRunOptions {
+                chop_lock_pullback: Some(0.81),
+                ..base()
+            },
+            BacktestRunOptions {
+                catastrophe_stop_pct: Some(0.14),
+                ..base()
+            },
+            BacktestRunOptions {
+                catastrophe_stop_pct: Some(0.51),
+                ..base()
+            },
+            BacktestRunOptions {
+                catastrophe_stop_pct: Some(f64::INFINITY),
+                ..base()
+            },
+        ] {
+            let mut c = ConfigMap::from_defaults();
+            assert!(matches!(
+                apply_backtest_config_overrides(&mut c, &bad),
+                Err(AegisError::Validation(_))
+            ));
+        }
     }
 }

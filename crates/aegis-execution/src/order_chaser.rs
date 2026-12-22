@@ -32,7 +32,8 @@ use aegis_core::{
 };
 use aegis_db::{DatabaseManager, WorkingOrderInput};
 use aegis_risk::{
-    compute_initial_protective_stop, compute_initial_take_profit, RiskEngine, RiskLimitsConfig,
+    compute_initial_protective_stop_and_r0, compute_initial_take_profit, resolve_stop_distance,
+    RiskEngine, RiskLimitsConfig,
 };
 use aegis_signals::{TRIGGER_CARRY_PAIR, TRIGGER_CHOP_CARRY_RV_PAIR, TRIGGER_TRADFI_REV_CARRY};
 use parking_lot::Mutex;
@@ -801,10 +802,12 @@ impl OrderChaser {
                 .db
                 .get_working_order_initial_reason(ordered.position_id)
             {
-                if !matches!(
-                    reason.as_str(),
-                    "LIVE_BREAKOUT_SURGE" | "CAPITULATION_FLUSH" | "FLIP"
-                ) {
+                let is_high_urgency_reason = match reason.as_str() {
+                    "LIVE_BREAKOUT_SURGE" | "FLIP" => true,
+                    "CAPITULATION_FLUSH" => ordered.s3_weight_contrib.abs() > 1e-6,
+                    _ => false,
+                };
+                if !is_high_urgency_reason {
                     return EntryUrgency::MakerOnly;
                 }
             }
@@ -903,13 +906,14 @@ impl OrderChaser {
                 .unwrap_or(0.0);
             (h, o, s)
         };
-        let exp = crate::engine::compute_active_exposure_and_heat_with_db(
+        let exp = crate::engine::compute_active_exposure_and_heat_with_catastrophe(
             Some(&self.db),
             &held,
             &ordered_all,
             cfg.target_leverage_multiplier(),
             risk.limits.protective_stop_default_pct,
             Some(ordered.position_id),
+            risk.limits.signal_first_catastrophe_stop_enabled,
         );
         let est_fill_px = if live_mid.is_finite() && live_mid > 0.0 {
             live_mid
@@ -923,16 +927,18 @@ impl OrderChaser {
         let is_tradfi = !is_chop
             && !is_carry
             && self.is_tradfi_position(ordered.position_id, Some(&asset.coin), None);
-        let prosp_stop_px = if stored_stop.is_finite()
+        let eff_limits = resolve_order_sleeve_limits(&risk.limits, is_chop, is_carry, is_tradfi);
+        let use_canonical_r0_heat =
+            eff_limits.signal_first_catastrophe_stop_enabled && !is_chop && !is_carry && !is_tradfi;
+        let prosp_stop_risk = if !use_canonical_r0_heat
+            && stored_stop.is_finite()
             && stored_stop > 0.0
             && match side {
                 OrderSide::Long => stored_stop < est_fill_px,
                 OrderSide::Short => stored_stop > est_fill_px,
             } {
-            stored_stop
+            (est_fill_px - stored_stop).abs() * prosp_qty
         } else {
-            let eff_limits =
-                resolve_order_sleeve_limits(&risk.limits, is_chop, is_carry, is_tradfi);
             let atr_opt = if is_chop || is_carry {
                 None
             } else {
@@ -945,9 +951,9 @@ impl OrderChaser {
                     is_tradfi,
                 )
             };
-            compute_initial_protective_stop(side, est_fill_px, atr_opt, eff_tick, &eff_limits)
+            let canonical_r0 = resolve_stop_distance(est_fill_px, atr_opt, eff_tick, &eff_limits);
+            canonical_r0 * prosp_qty
         };
-        let prosp_stop_risk = (est_fill_px - prosp_stop_px).abs() * prosp_qty;
         let heat_risks = exp.partitioned_heat_risks(is_tradfi, prosp_stop_risk);
         risk.check_portfolio_heat_and_gross_at_fill_with_risks(
             eff_equity,
@@ -1263,7 +1269,7 @@ impl OrderChaser {
         let stop_px = if req.protective_stop_px.is_finite() && req.protective_stop_px > 0.0 {
             snap_to_tick(req.protective_stop_px, tick)
         } else {
-            compute_initial_protective_stop(req.side, ref_mid, atr_opt, tick, &limits)
+            compute_initial_protective_stop_and_r0(req.side, ref_mid, atr_opt, tick, &limits).0
         };
         let tp_px = compute_initial_take_profit(req.side, ref_mid, atr_opt, tick, &limits);
 
@@ -3857,13 +3863,14 @@ impl OrderChaser {
                 let stop_px = if merged.protective_stop_px > 0.0 {
                     merged.protective_stop_px
                 } else {
-                    compute_initial_protective_stop(
+                    compute_initial_protective_stop_and_r0(
                         side,
                         merged.entry_price,
                         atr_opt,
                         eff_tick,
                         &limits,
                     )
+                    .0
                 };
                 let tp_px = if merged.take_profit_px > 0.0 {
                     merged.take_profit_px
@@ -3886,21 +3893,41 @@ impl OrderChaser {
                     merged.take_profit_oid,
                 )
             } else {
-                let eff_stop_px =
-                    compute_initial_protective_stop(side, fill_price, atr_opt, eff_tick, &limits);
+                let (eff_stop_px, canonical_r0) = compute_initial_protective_stop_and_r0(
+                    side, fill_price, atr_opt, eff_tick, &limits,
+                );
                 let eff_tp_px =
                     compute_initial_take_profit(side, fill_price, atr_opt, eff_tick, &limits);
+                let is_catastrophe_widened = eff_stop_px > 0.0
+                    && canonical_r0.is_finite()
+                    && canonical_r0 > 0.0
+                    && (fill_price - eff_stop_px).abs() > canonical_r0 + eff_tick * 2.0;
+                let promote_stop_px = if is_catastrophe_widened {
+                    match side {
+                        OrderSide::Long => (fill_price - canonical_r0).max(eff_tick),
+                        OrderSide::Short => fill_price + canonical_r0,
+                    }
+                } else {
+                    eff_stop_px
+                };
                 self.db.promote_working_to_open_with_options(
                     position_id,
                     fill_price,
                     filled_qty,
                     fees_paid_usdc,
-                    eff_stop_px,
+                    promote_stop_px,
                     Some(eff_tp_px),
                     exchange_order_id,
                     reason,
                     is_carry_entry,
                 )?;
+                if is_catastrophe_widened {
+                    self.db.force_reset_open_position_stop(
+                        position_id,
+                        eff_stop_px,
+                        "SIGNAL_FIRST_CATASTROPHE_STOP_FLOOR",
+                    )?;
+                }
                 self.clear_working_tracking_state(position_id);
                 (
                     position_id,
@@ -3935,13 +3962,14 @@ impl OrderChaser {
         let _guard = acquire_execution_lock();
         if let Ok(held_after) = self.db.get_assets_held() {
             let ordered_after = self.db.get_assets_ordered().unwrap_or_default();
-            let exp = crate::engine::compute_active_exposure_and_heat_with_db(
+            let exp = crate::engine::compute_active_exposure_and_heat_with_catastrophe(
                 Some(&self.db),
                 &held_after,
                 &ordered_after,
                 cfg.target_leverage_multiplier(),
                 limits.protective_stop_default_pct,
                 None,
+                limits.signal_first_catastrophe_stop_enabled,
             );
             let open_notional = exp.total_gross_notional_usdc;
             let open_stop_risk = exp.total_stop_risk_usdc;

@@ -677,6 +677,14 @@ mod tests {
         assert!((prod.risk_limits.take_profit_atr_mult - 3.8).abs() < 1e-9);
         assert!((prod.risk_limits.take_profit_default_pct - 0.070).abs() < 1e-9);
         assert!((prod.risk_limits.breakeven_trigger_r - 0.80).abs() < 1e-9);
+        // v3.2.0 breakeven max cap, chop profit lock, and catastrophe stop seed defaults
+        assert!((prod.risk_limits.breakeven_trigger_max_pct - 0.15).abs() < 1e-9);
+        assert!(!prod.risk_limits.chop_profit_lock_enabled);
+        assert!((prod.risk_limits.chop_profit_lock_mfe_pct - 0.10).abs() < 1e-9);
+        assert!((prod.risk_limits.chop_profit_lock_pullback_ratio - 0.40).abs() < 1e-9);
+        assert!((prod.risk_limits.chop_profit_lock_min_floor_pct - 0.02).abs() < 1e-9);
+        assert!(!prod.risk_limits.signal_first_catastrophe_stop_enabled);
+        assert!((prod.risk_limits.catastrophe_stop_pct - 0.30).abs() < 1e-9);
         // v2.2 production seed defaults hydrated
         assert!((prod.half_spread_bps - 1.5).abs() < 1e-9);
         assert!((prod.impact_coeff_bps - 8.0).abs() < 1e-9);

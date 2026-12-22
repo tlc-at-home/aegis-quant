@@ -652,12 +652,12 @@ mod tests {
                             {
                                 "markPx": "150.0", "midPx": "150.0", "oraclePx": "150.0",
                                 "prevDayPx": "148.0", "funding": "0.00001",
-                                "dayNtlVlm": "60000000.0", "openInterest": "30000.0"
+                                "dayNtlVlm": "60000000.0", "openInterest": "40000.0"
                             },
                             {
                                 "markPx": "0.2", "midPx": "0.2", "oraclePx": "0.2",
                                 "prevDayPx": "0.19", "funding": "0.00001",
-                                "dayNtlVlm": "30000000.0", "openInterest": "10000000.0"
+                                "dayNtlVlm": "30000000.0", "openInterest": "30000000.0"
                             },
                             {
                                 "markPx": "60000.0", "midPx": "60000.0", "oraclePx": "60000.0",

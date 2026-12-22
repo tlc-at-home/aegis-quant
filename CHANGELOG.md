@@ -6,6 +6,58 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [3.2.0] - 2026-12-22
+
+Minor release tightening Mainnet crypto liquidity and breakeven defaults (`$5M` OI floor, `15%` breakeven trigger cap), introducing 6 opt-in zero-DDL chop-regime profit-lock and signal-first catastrophe-stop controls with 1:1 live/paper/backtest parity, gating S3 `CAPITULATION_FLUSH` execution escalation on active S3 weight, and adding `v3.2.0` backtest CLI flags (zero MariaDB DDL changes; 45-key `StrategyProfile` schema preserved).
+
+### Core Config, Risk & Exit Engine (Zero DDL Changes)
+- **Raised Mainnet Crypto OI Floor (`$5M`)**:
+  - Updated Mainnet seed and `MarketWatcher` fallback default for `core_min_open_interest_usdc` from `250000.0` (`$250k`) to **`5000000.0`** (`$5M`), keeping Testnet at `50000.0`.
+  - Updated `aegis-backtest` so cached Mainnet datasets (`--load-dataset`) re-evaluate crypto eligibility against the configured `core_min_open_interest_usdc`.
+- **Capped Breakeven Trigger (`15%` Max)**:
+  - Raised default `breakeven_trigger_max_pct` from `0.0` (uncapped) to **`0.15`** (`15%` of entry price) and widened validation/clamp bounds from `0.0..=0.15` to **`0.0..=0.25`** across `aegis-core` and `aegis-risk`.
+- **6 New Zero-DDL `system_config` Keys (Chop Profit-Lock Ratchet & Signal-First Catastrophe Stop)**:
+  - `chop_profit_lock_enabled` (`false` default, `bool`): Enable deterministic chop-regime profit-lock ratchet on crypto positions in `DEFENSIVE_CHOP` / `NEUTRAL_ROTATION`.
+  - `chop_profit_lock_mfe_pct` (`0.10`, `0.03..=0.50`): Minimum MFE fraction of entry price arming the chop-regime profit lock.
+  - `chop_profit_lock_pullback_ratio` (`0.40`, `0.15..=0.80`): Peak MFE pullback fraction triggering stop lock (`0.40` locks `60%` of MFE).
+  - `chop_profit_lock_min_floor_pct` (`0.02`, `0.005..=0.20`): Minimum locked profit fraction of entry price when chop-regime profit lock arms.
+  - `signal_first_catastrophe_stop_enabled` (`false` default, `bool`): Decouple initial crypto protective stop to a hard catastrophe floor while preserving canonical ATR `entry_r0` for take-profit, Chandelier trailing, breakeven ratchets, and portfolio heat.
+  - `catastrophe_stop_pct` (`0.30`, `0.15..=0.50`): Hard exchange-native catastrophe stop fraction of entry price when `signal_first_catastrophe_stop_enabled = true`.
+  - Enforced strict Sleeve 4 (`for_carry_pair()`) and Sleeve 5 (`for_tradfi_sleeve()`) isolation (`chop_profit_lock_enabled = false`, `signal_first_catastrophe_stop_enabled = false`).
+- **Live / Paper / Backtest Stop Engine Parity (`aegis-risk`, `aegis-execution`, `aegis-backtest`)**:
+  - Added `is_chop_profit_lock_regime(label)` (`DEFENSIVE_CHOP` / `NEUTRAL_ROTATION`) and `StopEvaluationInput.is_chop_regime`, resolved once per 1s tick in `PriorityMonitor` from `portfolio_snapshots` and strictly causally from the prior closed bar in `aegis-backtest` (zero lookahead).
+  - Added `resolve_catastrophe_stop_distance` and `compute_initial_protective_stop_and_r0`, wired across `order_chaser.rs` and `aegis-backtest` so initial `protective_stop_px` uses the catastrophe floor while `entry_r0`, take-profit distance, and prospective portfolio-heat checks preserve canonical `5 * ATR`.
+
+### Execution, Backtest CLI & WebUI
+- **S3 `CAPITULATION_FLUSH` Execution Gate**:
+  - Gated `CAPITULATION_FLUSH` entry queue priority boost and `ChaseToIoc` taker escalation on `sig.w_s3_event_reversion.abs() > 1e-6` in both live/paper execution (`aegis-execution/src/engine.rs`) and backtest parity (`aegis-backtest/src/engine.rs`), keeping S1 entries `MakerOnly` with zero priority reordering when Sleeve 3 is disabled (`budget = 0.00`).
+- **Backtest CLI Flags (`aegis-cli`)**:
+  - Added `--core-min-oi`, `--breakeven-max-pct`, `--chop-profit-lock`, `--chop-lock-mfe-pct`, `--chop-lock-pullback`, `--signal-first-catastrophe-stop`, and `--catastrophe-stop-pct` to `aegis-quant backtest`.
+- **WebUI System Config Vault & Version Bump**:
+  - Added `core_min_open_interest_usdc`, `breakeven_trigger_max_pct`, `chop_profit_lock_*`, `signal_first_catastrophe_stop_enabled`, and `catastrophe_stop_pct` to `PRIORITY_CONFIG_KEYS` and category routing in `web/static/js/config.js` (`Risk & Leverage` for exit/stop keys, avoiding `sleeves` misclassification for `chop_profit_lock_*`; dual `Execution & Chaser` / `Risk & Leverage` visibility for `core_min_open_interest_usdc`).
+  - Bumped workspace version, `PLATFORM_VERSION`, WebUI cache-busting query strings and fallback, integration assertions, `deploy/upgrade_vm.sh`, and documentation to `3.2.0`.
+
+### Verified Post-Code Mainnet Benchmarks (`365d` `4h` through `2026-12-22`, `$10,000` Equity, `--trials 25`, Wood Fees)
+
+| Candidate (`v3-meds1-with-xyz` unless noted) | 1x Return / SR / MaxDD | 2x / 3x Return | 6-Fold WF OOS / MeanSR / WorstDD (Wins) | Recent Chop Slice (`--eval-start-ms 1797177600000`) |
+| --- | --- | --- | --- | --- |
+| **Baseline Invariance** (`--core-min-oi 250000 --breakeven-max-pct 0.0`) | `+15.93%` / `0.84` / `10.87%` (PF `1.17`, DSR `0.123`) | `+40.32%` / `+15.91%` | `+24.34%` / `1.25` / `9.02%` (`4/6`) | `-2.09%` (DD `4.87%`, PF `1.54`, `15t`) |
+| **Candidate A (`v3.2.0` default: `$5M` OI + `be_max = 0.15`) — WINNER** | **`+51.62%` / `1.80` / `9.45%` (PF `1.35`, DSR `0.423`)** | **`+42.12%` / `+43.08%`** | **`+43.54%` / `1.90` / `7.77%` (`5/6`)** | `-2.56%` (DD `3.57%`, PF `0.43`, `16t`) |
+| **Candidate B** (`A` + `--chop-profit-lock true`) | `+14.40%` / `0.93` / `11.73%` (PF `1.15`, DSR `0.143`) | `+19.35%` / `+30.08%` | `+25.85%` / `1.34` / `8.07%` (`5/6`) | `-1.94%` (DD `3.13%`, PF `1.11`, `18t`) |
+| **Candidate C** (`A` + `--signal-first-catastrophe-stop true --catastrophe-stop-pct 0.30`) | `+46.43%` / `1.70` / `8.17%` (PF `1.33`, DSR `0.382`) | `+60.25%` / `+52.45%` | `+24.45%` / `1.26` / `9.72%` (`4/6`) | `-2.56%` (DD `3.57%`, PF `0.43`, `16t`) |
+| **Candidate D** (`A` + chop profit-lock + catastrophe stop `0.30`) | `+29.79%` / `1.49` / `12.40%` (PF `1.30`, DSR `0.305`) | `+25.81%` / `+19.58%` | `+23.38%` / `1.22` / `8.24%` (`5/6`) | `-1.94%` (DD `3.13%`, PF `1.11`, `18t`) |
+| **Pure Crypto** (`v3-meds1-diversified`, `$5M` OI + `be_max = 0.15`) | `+57.63%` / `1.85` / `9.88%` (PF `1.39`, DSR `0.442`) | `+53.16%` / `+49.61%` | `+29.67%` / `1.42` / `9.33%` (`6/6`) | `-0.75%` (DD `2.77%`, PF `0.30`, `7t`) |
+
+- **Winning `aegis_paper` Configuration — Candidate A (`v3.2.0` defaults)**: `core_min_open_interest_usdc = 5000000.0`, `breakeven_trigger_max_pct = 0.15`, `chop_profit_lock_enabled = false`, `signal_first_catastrophe_stop_enabled = false`. Candidate A dominated 6-fold OOS walk-forward (`+43.54%`, `MeanSR 1.90`, `WorstDD 7.77%`, `5/6` wins) with a balanced Long (`+$1,895`) / Short (`+$1,737`) book and resilient `3x` cost stress (`+43.08%`). Keep `chop_profit_lock_enabled = false` and `signal_first_catastrophe_stop_enabled = false` as opt-in tools.
+
+### Upgrade Guide (`v3.1.2` -> `v3.2.0`)
+1. Build or deploy the `v3.2.0` `aegis-quant` release binary.
+2. Run `aegis-quant db --init` to seed the 6 new chop-profit-lock and catastrophe-stop keys and update `platform_version` to `3.2.0` (zero DDL changes; existing custom values and open positions remain intact).
+3. On existing databases previously seeded with `core_min_open_interest_usdc = 250000.0` or `breakeven_trigger_max_pct = 0.0`, preview `aegis-quant config sync-roadmap --dry-run` or update those keys explicitly in MariaDB / WebUI to adopt the `v3.2.0` `$5M` OI floor and `15%` breakeven cap.
+4. Restart `aegis-quant` / `aegis-paper` and hard-refresh the WebUI.
+
+---
+
 ## [3.1.2] - 2026-12-22
 
 Patch release delivering the Telegram & Discord alert engine revision, scheduled/manual Portfolio Digest cards, and official AQ Shield brand icons across the WebUI and PWA manifest (zero DDL changes, zero trading logic changes).

@@ -1091,6 +1091,69 @@ impl ActiveExposureAndHeat {
     }
 }
 
+/// Returns `true` when `sig` carries a `CAPITULATION_FLUSH` trigger AND Sleeve 3 has non-zero weight
+/// (`|w_s3_event_reversion| > 1e-6`), preventing disabled S3 (budget `0.0`) from boosting S1 entries
+/// or forcing IOC escalation (`v3.2.0`).
+#[inline]
+pub(crate) fn is_active_s3_capitulation_flush(sig: &SleeveSignalInput) -> bool {
+    sig.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
+        && sig.w_s3_event_reversion.abs() > 1e-6
+}
+
+/// Computes deterministic entry-ordering priority for rebalance candidates (`v3.2.0`).
+#[inline]
+pub(crate) fn compute_rebalance_candidate_priority(
+    sig: &SleeveSignalInput,
+    is_confirmed_flip: bool,
+    is_chop_hedge: bool,
+    is_carry_hedge: bool,
+) -> i32 {
+    ((is_confirmed_flip as i32) * 2)
+        + ((is_chop_hedge as i32) * 2)
+        + ((is_carry_hedge as i32) * 2)
+        + ((is_active_s3_capitulation_flush(sig) && sig.s1_mom_score > 0.0) as i32)
+}
+
+/// Returns `true` when a rebalance candidate requires high-urgency entry execution
+/// (`ChaseToIoc`, bypassing passive TWAP / scale-order routing).
+#[inline]
+pub(crate) fn is_high_urgency_rebalance_entry(
+    sig: &SleeveSignalInput,
+    is_confirmed_flip: bool,
+    is_chop_hedge_leg: bool,
+    is_carry_hedge_leg: bool,
+) -> bool {
+    is_confirmed_flip
+        || is_chop_hedge_leg
+        || is_carry_hedge_leg
+        || sig.rebalance_action == ACTION_FLIP
+        || sig.event_trigger.as_deref() == Some("LIVE_BREAKOUT_SURGE")
+        || is_active_s3_capitulation_flush(sig)
+}
+
+/// Resolves `EntryUrgency` for a rebalance candidate, keeping disabled-S3 `CAPITULATION_FLUSH`
+/// entries in `EntryUrgency::MakerOnly` when `maker_first_low_urgency` is enabled (`v3.2.0`).
+#[inline]
+pub(crate) fn resolve_rebalance_entry_urgency(
+    sig: &SleeveSignalInput,
+    maker_first_low_urgency: bool,
+    is_confirmed_flip: bool,
+    is_chop_hedge_leg: bool,
+    is_carry_hedge_leg: bool,
+) -> EntryUrgency {
+    let is_high_urgency_entry = is_high_urgency_rebalance_entry(
+        sig,
+        is_confirmed_flip,
+        is_chop_hedge_leg,
+        is_carry_hedge_leg,
+    );
+    if maker_first_low_urgency && !is_high_urgency_entry {
+        EntryUrgency::MakerOnly
+    } else {
+        EntryUrgency::ChaseToIoc
+    }
+}
+
 /// Computes active gross exposure, per-asset exposure, and portfolio stop-risk heat counting both
 /// `OPEN` positions and live resting `WORKING` orders (`R14-W2`).
 pub fn compute_active_exposure_and_heat(
@@ -1119,6 +1182,30 @@ pub fn compute_active_exposure_and_heat_with_db(
     target_leverage_mult: f64,
     default_stop_pct: f64,
     exclude_working_position_id: Option<i64>,
+) -> ActiveExposureAndHeat {
+    compute_active_exposure_and_heat_with_catastrophe(
+        db_opt,
+        held,
+        ordered,
+        target_leverage_mult,
+        default_stop_pct,
+        exclude_working_position_id,
+        false,
+    )
+}
+
+/// Catastrophe-stop-aware variant of [`compute_active_exposure_and_heat_with_db`]:
+/// when `use_canonical_entry_r0` is `true` (`signal_first_catastrophe_stop_enabled`), caps per-unit
+/// stop risk at the position's canonical `entry_r0` so the 30% catastrophe floor does not inflate
+/// portfolio heat calculations while preserving tighter ratcheted stops.
+pub fn compute_active_exposure_and_heat_with_catastrophe(
+    db_opt: Option<&DatabaseManager>,
+    held: &[HeldAssetView],
+    ordered: &[OrderedAssetView],
+    target_leverage_mult: f64,
+    default_stop_pct: f64,
+    exclude_working_position_id: Option<i64>,
+    use_canonical_entry_r0: bool,
 ) -> ActiveExposureAndHeat {
     let eff_default_stop = if default_stop_pct.is_finite() {
         default_stop_pct.max(0.005)
@@ -1155,7 +1242,12 @@ pub fn compute_active_exposure_and_heat_with_db(
             && h.entry_price.is_finite()
             && h.entry_price > 0.0
         {
-            let dist = (h.entry_price - h.protective_stop_px).abs();
+            let raw_dist = (h.entry_price - h.protective_stop_px).abs();
+            let dist = if use_canonical_entry_r0 && h.entry_r0.is_finite() && h.entry_r0 > 0.0 {
+                raw_dist.min(h.entry_r0)
+            } else {
+                raw_dist
+            };
             open_stop_pct_by_asset.insert(h.asset_id, (dist / h.entry_price).max(0.005));
             dist
         } else {
@@ -1190,7 +1282,24 @@ pub fn compute_active_exposure_and_heat_with_db(
                 } else {
                     p.entry_price
                 };
-                (ref_px > 0.0).then(|| ((ref_px - p.protective_stop_px).abs() / ref_px).max(0.005))
+                (ref_px > 0.0).then(|| {
+                    let raw_dist = (ref_px - p.protective_stop_px).abs();
+                    let dist =
+                        if use_canonical_entry_r0 && p.entry_r0.is_finite() && p.entry_r0 > 0.0 {
+                            raw_dist.min(p.entry_r0)
+                        } else {
+                            raw_dist
+                        };
+                    let pct = (dist / ref_px).max(0.005);
+                    if use_canonical_entry_r0
+                        && !is_hip3_tradfi_coin(&o.symbol)
+                        && !is_hip3_tradfi_coin(&o.coin)
+                    {
+                        pct.min(eff_default_stop.max(0.05))
+                    } else {
+                        pct
+                    }
+                })
             });
         let stop_pct = stored_stop_pct
             .or_else(|| open_stop_pct_by_asset.get(&o.asset_id).copied())
@@ -5051,13 +5160,14 @@ impl ExecutionEngine {
         let eff_lev_cap = unscaled_lev_cap * dd_gross_mult;
         let max_allowed_gross_notional = eff_equity * eff_lev_cap;
         let unscaled_max_gross_notional = eff_equity * unscaled_lev_cap;
-        let active_exp = compute_active_exposure_and_heat_with_db(
+        let active_exp = compute_active_exposure_and_heat_with_catastrophe(
             Some(&self.db),
             &all_held,
             &all_ordered,
             target_mult,
             risk.limits.protective_stop_default_pct,
             None,
+            risk.limits.signal_first_catastrophe_stop_enabled,
         );
         if active_exp.total_gross_notional_usdc >= max_allowed_gross_notional
             && (!tradfi_has_slots
@@ -5082,20 +5192,18 @@ impl ExecutionEngine {
 
         let mut candidate_signals = signal_out.signals.clone();
         candidate_signals.sort_by(|a, b| {
-            let a_prio = (((a.rebalance_action == ACTION_FLIP
-                && flipped_symbols.contains(&a.asset_id)) as i32)
-                * 2)
-                + ((is_chop_hedge_signal(a) as i32) * 2)
-                + ((is_carry_hedge_signal(a) as i32) * 2)
-                + ((a.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
-                    && a.s1_mom_score > 0.0) as i32);
-            let b_prio = (((b.rebalance_action == ACTION_FLIP
-                && flipped_symbols.contains(&b.asset_id)) as i32)
-                * 2)
-                + ((is_chop_hedge_signal(b) as i32) * 2)
-                + ((is_carry_hedge_signal(b) as i32) * 2)
-                + ((b.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
-                    && b.s1_mom_score > 0.0) as i32);
+            let a_prio = compute_rebalance_candidate_priority(
+                a,
+                a.rebalance_action == ACTION_FLIP && flipped_symbols.contains(&a.asset_id),
+                is_chop_hedge_signal(a),
+                is_carry_hedge_signal(a),
+            );
+            let b_prio = compute_rebalance_candidate_priority(
+                b,
+                b.rebalance_action == ACTION_FLIP && flipped_symbols.contains(&b.asset_id),
+                is_chop_hedge_signal(b),
+                is_carry_hedge_signal(b),
+            );
             b_prio
                 .cmp(&a_prio)
                 .then_with(|| b.target_weight.abs().total_cmp(&a.target_weight.abs()))
@@ -5512,7 +5620,19 @@ impl ExecutionEngine {
             } else {
                 asset.mark_price
             };
-            let prosp_stop_risk = if plan.protective_stop_px > 0.0 && ref_entry_px > 0.0 {
+            let prosp_stop_risk = if eff_risk.limits.signal_first_catastrophe_stop_enabled
+                && !is_chop_sig
+                && !is_carry_sig
+                && !is_tradfi_sig
+                && ref_entry_px > 0.0
+            {
+                aegis_risk::resolve_stop_distance(
+                    ref_entry_px,
+                    atr_opt,
+                    asset.tick_size,
+                    &eff_risk.limits,
+                ) * plan.requested_quantity
+            } else if plan.protective_stop_px > 0.0 && ref_entry_px > 0.0 {
                 (ref_entry_px - plan.protective_stop_px).abs() * plan.requested_quantity
             } else {
                 plan.target_notional_usdc * eff_risk.limits.protective_stop_default_pct
@@ -5597,7 +5717,19 @@ impl ExecutionEngine {
             } else {
                 plan.tp_distance_pct / 100.0
             };
-            let stop_dist_frac = if plan.protective_stop_px > 0.0 && plan.limit_price > 0.0 {
+            let stop_dist_frac = if eff_risk.limits.signal_first_catastrophe_stop_enabled
+                && !is_chop_sig
+                && !is_carry_sig
+                && !is_tradfi_sig
+                && plan.limit_price > 0.0
+            {
+                aegis_risk::resolve_stop_distance(
+                    plan.limit_price,
+                    atr_opt,
+                    asset.tick_size,
+                    &eff_risk.limits,
+                ) / plan.limit_price
+            } else if plan.protective_stop_px > 0.0 && plan.limit_price > 0.0 {
                 (plan.limit_price - plan.protective_stop_px).abs() / plan.limit_price
             } else {
                 plan.stop_distance_pct / 100.0
@@ -5680,19 +5812,19 @@ impl ExecutionEngine {
                 .event_trigger
                 .clone()
                 .unwrap_or_else(|| sig.rebalance_action.clone());
-            let is_high_urgency_entry = is_confirmed_flip
-                || is_chop_hedge_leg
-                || is_carry_hedge_leg
-                || sig.rebalance_action == ACTION_FLIP
-                || matches!(
-                    sig.event_trigger.as_deref(),
-                    Some("LIVE_BREAKOUT_SURGE") | Some("CAPITULATION_FLUSH")
-                );
-            let entry_urgency = if maker_first_low_urgency && !is_high_urgency_entry {
-                EntryUrgency::MakerOnly
-            } else {
-                EntryUrgency::ChaseToIoc
-            };
+            let is_high_urgency_entry = is_high_urgency_rebalance_entry(
+                sig,
+                is_confirmed_flip,
+                is_chop_hedge_leg,
+                is_carry_hedge_leg,
+            );
+            let entry_urgency = resolve_rebalance_entry_urgency(
+                sig,
+                maker_first_low_urgency,
+                is_confirmed_flip,
+                is_chop_hedge_leg,
+                is_carry_hedge_leg,
+            );
 
             let mut live_book_opt: Option<L2BookDepthSnapshot> = None;
             if is_live_market_data {
@@ -10316,5 +10448,65 @@ mod tests {
             assert!(!card.to_ascii_lowercase().contains(br_tag));
             assert!(card.contains("LIVE·PROD-ALPHA"));
         }
+    }
+
+    #[test]
+    fn test_v320_capitulation_flush_gated_on_active_s3_weight() {
+        let mut s1_only_flush = SleeveSignalInput {
+            asset_id: 1,
+            symbol: "SOL-USDC".to_string(),
+            coin: "SOL".to_string(),
+            mark_price: 150.0,
+            day_volume_usdc: 50_000_000.0,
+            funding_rate_hourly: 0.0,
+            annualized_vol: 0.60,
+            market_beta: 1.2,
+            s1_mom_score: 0.45,
+            s1_carry_score: 0.05,
+            s2_trend_alignment: 1,
+            s2_vol_surge_ratio: 1.0,
+            s3_funding_zscore: -2.5,
+            s3_flush_atr_mult: 3.0,
+            w_s1_carry_mom: 0.15,
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: 0.0,
+            raw_combined_weight: 0.15,
+            target_weight: 0.15,
+            current_weight: 0.0,
+            delta_weight: 0.15,
+            event_trigger: Some("CAPITULATION_FLUSH".to_string()),
+            rebalance_action: ACTION_OPEN_LONG.to_string(),
+        };
+
+        // Disabled S3 (w_s3_event_reversion == 0.0): zero priority boost and stays MakerOnly
+        assert!(!is_active_s3_capitulation_flush(&s1_only_flush));
+        assert_eq!(
+            compute_rebalance_candidate_priority(&s1_only_flush, false, false, false),
+            0
+        );
+        assert_eq!(
+            resolve_rebalance_entry_urgency(&s1_only_flush, true, false, false, false),
+            EntryUrgency::MakerOnly
+        );
+
+        // Active S3 (w_s3_event_reversion > 1e-6): receives +1 priority boost and escalates to ChaseToIoc
+        s1_only_flush.w_s3_event_reversion = 0.08;
+        assert!(is_active_s3_capitulation_flush(&s1_only_flush));
+        assert_eq!(
+            compute_rebalance_candidate_priority(&s1_only_flush, false, false, false),
+            1
+        );
+        assert_eq!(
+            resolve_rebalance_entry_urgency(&s1_only_flush, true, false, false, false),
+            EntryUrgency::ChaseToIoc
+        );
+
+        // LIVE_BREAKOUT_SURGE continues to escalate to ChaseToIoc independently of S3 weight
+        s1_only_flush.w_s3_event_reversion = 0.0;
+        s1_only_flush.event_trigger = Some("LIVE_BREAKOUT_SURGE".to_string());
+        assert_eq!(
+            resolve_rebalance_entry_urgency(&s1_only_flush, true, false, false, false),
+            EntryUrgency::ChaseToIoc
+        );
     }
 }
