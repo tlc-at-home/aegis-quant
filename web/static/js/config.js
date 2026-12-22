@@ -1,5 +1,5 @@
 /* ============================================================================
-   AEGIS QUANT v3.1.2 — SYSTEM CONFIGURATION VAULT & FORENSIC CATEGORY MAPPING
+   AEGIS QUANT v3.2.0 — SYSTEM CONFIGURATION VAULT & FORENSIC CATEGORY MAPPING
    ============================================================================ */
 
 import {
@@ -40,6 +40,7 @@ function isReadOnlyConfigKey(key) {
 const PRIORITY_CONFIG_KEYS = [
   'profit_gate_signal_exits',
   'signal_exit_min_net_profit_pct',
+  'core_min_open_interest_usdc',
   'max_entry_spread_bps',
   'max_single_asset_weight',
   'min_position_hold_sec',
@@ -95,6 +96,13 @@ const PRIORITY_CONFIG_KEYS = [
   'partial_tp_1r_enabled',
   'partial_tp_1r_trigger_r',
   'partial_tp_1r_fraction',
+  'breakeven_trigger_max_pct',
+  'chop_profit_lock_enabled',
+  'chop_profit_lock_mfe_pct',
+  'chop_profit_lock_pullback_ratio',
+  'chop_profit_lock_min_floor_pct',
+  'signal_first_catastrophe_stop_enabled',
+  'catastrophe_stop_pct',
   'risk_capital_cap_usdc',
   'max_daily_drawdown_pct',
   'drawdown_tier1_pct',
@@ -157,7 +165,7 @@ export function classifyConfigKeyCategory(key) {
     k === 'enable_dynamic_sleeve_allocation' ||
     k.startsWith('dynamic_sleeve_') ||
     k === 'enable_chop_carry_rv' ||
-    k.startsWith('chop_') ||
+    (k.startsWith('chop_') && !k.startsWith('chop_profit_lock_')) ||
     k === 'enable_breadth_regime_gate' ||
     k.startsWith('breadth_') ||
     k === 'short_bottom_guard_mode' ||
@@ -189,6 +197,10 @@ export function classifyConfigKeyCategory(key) {
     k === 'risk_per_trade_equity_pct' ||
     k.startsWith('take_profit_') ||
     k.startsWith('breakeven_') ||
+    k.startsWith('profit_lock_') ||
+    k.startsWith('chop_profit_lock_') ||
+    k === 'signal_first_catastrophe_stop_enabled' ||
+    k === 'catastrophe_stop_pct' ||
     k.startsWith('stagnation_') ||
     k.startsWith('hysteresis_') ||
     k.includes('risk_tier') ||
@@ -476,7 +488,9 @@ export function renderSystemConfigTables(force = false) {
       .filter((c) => {
         const k = String(c.config_key || '').toLowerCase();
         const isDualRiskExec =
-          k === 'max_open_positions' || k === 'min_entry_interval_sec';
+          k === 'max_open_positions' ||
+          k === 'min_entry_interval_sec' ||
+          k === 'core_min_open_interest_usdc';
         if (
           cat !== 'all' &&
           classifyConfigKeyCategory(c.config_key) !== cat &&

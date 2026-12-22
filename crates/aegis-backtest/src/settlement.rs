@@ -8,10 +8,11 @@ use aegis_core::{
 };
 use aegis_risk::{
     compute_atr_from_bars, compute_atr_from_bars_with_floor, compute_covariance_matrix_30d,
-    evaluate_carry_pair_stops, evaluate_graduated_drawdown, extract_carry_pair_group_id,
-    find_linked_carry_peer_position_id, round_to_lot, round_to_tick, CapitalLedgerState,
-    CarryPairLegSnapshot, DrawdownTier, RiskEngine, StopEvaluationInput,
-    EXIT_REASON_CARRY_PAIR_STOP, EXIT_REASON_CARRY_PEER_STOPPED,
+    compute_initial_protective_stop_and_r0, evaluate_carry_pair_stops, evaluate_graduated_drawdown,
+    extract_carry_pair_group_id, find_linked_carry_peer_position_id, is_chop_profit_lock_regime,
+    resolve_stop_distance, round_to_lot, round_to_tick, CapitalLedgerState, CarryPairLegSnapshot,
+    DrawdownTier, RiskEngine, StopEvaluationInput, EXIT_REASON_CARRY_PAIR_STOP,
+    EXIT_REASON_CARRY_PEER_STOPPED,
 };
 use aegis_signals::{
     effective_early_loser_threshold, SignalCycleOutput, SleeveSignalInput, ACTION_CLOSE,
@@ -991,33 +992,19 @@ pub fn fill_working_orders_with_config(
                     }
                 }
 
-                let commit = if is_chop {
-                    let eff_chop_risk = chop_risk
-                        .as_ref()
-                        .expect("chop_risk built when chop_position_pids is non-empty");
-                    eff_chop_risk.confirm_order_fill_to_open(
-                        side,
-                        pos.entry_price,
-                        eff_qty,
-                        pos.reserved_margin_usdc,
-                        true,
-                        asset.tick_size,
+                let (eff_risk_ref, atr_opt) = if is_chop {
+                    (
+                        chop_risk
+                            .as_ref()
+                            .expect("chop_risk built when chop_position_pids is non-empty"),
                         None,
-                        &pre_ledger,
                     )
                 } else if is_carry {
-                    let eff_carry_risk = carry_risk
-                        .as_ref()
-                        .expect("carry_risk built when carry_position_pids is non-empty");
-                    eff_carry_risk.confirm_order_fill_to_open(
-                        side,
-                        pos.entry_price,
-                        eff_qty,
-                        pos.reserved_margin_usdc,
-                        true,
-                        asset.tick_size,
+                    (
+                        carry_risk
+                            .as_ref()
+                            .expect("carry_risk built when carry_position_pids is non-empty"),
                         None,
-                        &pre_ledger,
                     )
                 } else if is_tradfi {
                     let eff_tradfi_risk = tradfi_risk
@@ -1032,16 +1019,7 @@ pub fn fill_working_orders_with_config(
                         bar_duration_ms,
                         true,
                     );
-                    eff_tradfi_risk.confirm_order_fill_to_open(
-                        side,
-                        pos.entry_price,
-                        eff_qty,
-                        pos.reserved_margin_usdc,
-                        true,
-                        asset.tick_size,
-                        Some(atr),
-                        &pre_ledger,
-                    )
+                    (eff_tradfi_risk, Some(atr))
                 } else {
                     let bars = point_bars.get(&asset.id).copied().unwrap_or(&[]);
                     let atr = resolve_bar_atr(
@@ -1051,17 +1029,25 @@ pub fn fill_working_orders_with_config(
                         config,
                         bar_duration_ms,
                     );
-                    risk_engine.confirm_order_fill_to_open(
-                        side,
-                        pos.entry_price,
-                        eff_qty,
-                        pos.reserved_margin_usdc,
-                        true,
-                        asset.tick_size,
-                        Some(atr),
-                        &pre_ledger,
-                    )
+                    (risk_engine, Some(atr))
                 };
+                let commit = eff_risk_ref.confirm_order_fill_to_open(
+                    side,
+                    pos.entry_price,
+                    eff_qty,
+                    pos.reserved_margin_usdc,
+                    true,
+                    asset.tick_size,
+                    atr_opt,
+                    &pre_ledger,
+                );
+                let (init_stop_px, canonical_r0) = compute_initial_protective_stop_and_r0(
+                    side,
+                    pos.entry_price,
+                    atr_opt,
+                    asset.tick_size,
+                    &eff_risk_ref.limits,
+                );
                 let fill_ts = bar_open_ts_ms.max(pos.created_at_ms);
                 let filled_notional = commit.committed_notional_usdc;
                 let filled_pid = pos.id;
@@ -1070,12 +1056,13 @@ pub fn fill_working_orders_with_config(
                 pos.filled_quantity = commit.filled_quantity;
                 pos.reserved_margin_usdc = 0.0;
                 pos.committed_notional_usdc = commit.committed_notional_usdc;
-                pos.protective_stop_px = commit.protective_stop_px;
-                pos.entry_r0 = if commit.protective_stop_px > 0.0 {
-                    (pos.entry_price - commit.protective_stop_px).abs()
-                } else {
-                    0.0
-                };
+                pos.protective_stop_px = init_stop_px;
+                pos.entry_r0 = resolve_frozen_entry_r0(
+                    pos.entry_price,
+                    init_stop_px,
+                    canonical_r0,
+                    &eff_risk_ref.limits,
+                );
                 pos.take_profit_px = commit.take_profit_px;
                 pos.fees_paid_usdc += commit.fees_paid_usdc;
                 pos.opened_at_ms = Some(fill_ts);
@@ -1250,6 +1237,12 @@ pub fn process_intrabar_stops_and_funding(
         .then(|| RiskEngine::new(risk_engine.limits.for_carry_pair()));
     let tradfi_risk = (!state.tradfi_position_pids.is_empty())
         .then(|| RiskEngine::new(risk_engine.limits.for_tradfi_sleeve()));
+    // Strictly causal chop-regime lookup from the PRIOR closed bar (zero lookahead).
+    let is_chop_regime = state
+        .equity_curve
+        .last()
+        .map(|s| is_chop_profit_lock_regime(&s.market_regime_label))
+        .unwrap_or(false);
     let asset_by_id: HashMap<i64, &ExchangeAsset> =
         point_assets.iter().map(|a| (a.id, a)).collect();
     struct StoppedAssetClose {
@@ -1507,6 +1500,7 @@ pub fn process_intrabar_stops_and_funding(
             check_tp: false,
             held_duration_ms: None,
             entry_r0,
+            is_chop_regime,
         });
 
         // ME-2 Step 2: Check whether bar close breached the newly ratcheted stop (or stagnation/close TP/1R partial TP).
@@ -1531,6 +1525,7 @@ pub fn process_intrabar_stops_and_funding(
                 check_tp: !is_carry,
                 held_duration_ms,
                 entry_r0,
+                is_chop_regime,
             },
             already_partial,
         );
@@ -2761,12 +2756,20 @@ pub fn execute_rebalance_actions_with_duration(
                     pos.filled_quantity = commit.filled_quantity;
                     pos.reserved_margin_usdc = 0.0;
                     pos.committed_notional_usdc = commit.committed_notional_usdc;
-                    pos.protective_stop_px = commit.protective_stop_px;
-                    pos.entry_r0 = if commit.protective_stop_px > 0.0 {
-                        (ioc_fill_px - commit.protective_stop_px).abs()
-                    } else {
-                        0.0
-                    };
+                    let (init_stop_px, canonical_r0) = compute_initial_protective_stop_and_r0(
+                        w_side,
+                        ioc_fill_px,
+                        atr_opt,
+                        asset.tick_size,
+                        &eff_risk.limits,
+                    );
+                    pos.protective_stop_px = init_stop_px;
+                    pos.entry_r0 = resolve_frozen_entry_r0(
+                        ioc_fill_px,
+                        init_stop_px,
+                        canonical_r0,
+                        &eff_risk.limits,
+                    );
                     pos.take_profit_px = commit.take_profit_px;
                     pos.highest_price_seen = ioc_fill_px.max(asset.mark_price);
                     pos.lowest_price_seen = ioc_fill_px.min(asset.mark_price);
@@ -2833,7 +2836,8 @@ pub fn execute_rebalance_actions_with_duration(
             ((s.rebalance_action == ACTION_FLIP && flipped_assets.contains(&s.asset_id)) as i32) * 2
                 + ((is_chop_hedge_for_net(s, active_chop_net_notional) as i32) * 2)
                 + ((is_carry_hedge_for_net(s, active_carry_net_notional) as i32) * 2)
-                + ((s.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")) as i32)
+                + ((s.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
+                    && s.w_s3_event_reversion.abs() > 1e-6) as i32)
         };
         candidates.sort_by(|a, b| {
             cand_prio(b)
@@ -3184,17 +3188,35 @@ pub fn execute_rebalance_actions_with_duration(
             }
 
             // Hold-cost vs gross-edge gate (`v2.2`) on fresh directional S1/S2 entries
+            let is_active_s3_flush = sig.event_trigger.as_deref() == Some("CAPITULATION_FLUSH")
+                && sig.w_s3_event_reversion.abs() > 1e-6;
+            let eff_hold_stop_pct = if eff_risk.limits.signal_first_catastrophe_stop_enabled
+                && !is_chop_sig
+                && !is_carry_sig
+                && !is_tradfi_sig
+                && plan.limit_price > 0.0
+            {
+                (resolve_stop_distance(
+                    plan.limit_price,
+                    atr_opt,
+                    asset.tick_size,
+                    &eff_risk.limits,
+                ) / plan.limit_price)
+                    * 100.0
+            } else {
+                plan.stop_distance_pct
+            };
             if config.enable_funding_hold_cost_gate
                 && !is_chop_sig
                 && !is_carry_sig
                 && !is_tradfi_sig
                 && !is_flipped_entry
                 && !is_increase
-                && sig.event_trigger.as_deref() != Some("CAPITULATION_FLUSH")
+                && !is_active_s3_flush
                 && !passes_funding_hold_cost_gate(
                     plan.side,
                     asset.funding_rate_hourly,
-                    plan.stop_distance_pct,
+                    eff_hold_stop_pct,
                     plan.tp_distance_pct,
                     config.expected_directional_hold_hours,
                 )
@@ -3342,16 +3364,27 @@ pub fn execute_rebalance_actions_with_duration(
             let is_high_urgency = is_flipped_entry
                 || is_chop_hedge_leg
                 || is_carry_hedge_leg
-                || matches!(
-                    sig.event_trigger.as_deref(),
-                    Some("CAPITULATION_FLUSH" | "LIVE_BREAKOUT_SURGE")
-                );
+                || sig.event_trigger.as_deref() == Some("LIVE_BREAKOUT_SURGE")
+                || is_active_s3_flush;
             if config.maker_first_low_urgency_entries && !is_high_urgency {
                 state.maker_only_pids.insert(pid);
             }
             state.last_entry_ts_ms = Some(sim_entry_ts);
             entries_this_bar += 1;
             phase2_entry_ts_by_pid.push((pid, sim_entry_ts));
+            let (init_stop_px, canonical_r0) = compute_initial_protective_stop_and_r0(
+                plan.side,
+                plan.limit_price,
+                atr_opt,
+                asset.tick_size,
+                &eff_risk.limits,
+            );
+            let working_entry_r0 = resolve_frozen_entry_r0(
+                plan.limit_price,
+                init_stop_px,
+                canonical_r0,
+                &eff_risk.limits,
+            );
 
             if is_increase {
                 state.pending_increases.insert(
@@ -3361,6 +3394,8 @@ pub fn execute_rebalance_actions_with_duration(
                         asset.id,
                         format!("bt-inc-{pid}"),
                         &plan,
+                        init_stop_px,
+                        working_entry_r0,
                         bar_close_ts_ms,
                     ),
                 );
@@ -3401,7 +3436,15 @@ pub fn execute_rebalance_actions_with_duration(
                 };
                 state.active_positions.insert(
                     asset.id,
-                    build_working_position(pid, asset.id, client_order_id, &plan, bar_close_ts_ms),
+                    build_working_position(
+                        pid,
+                        asset.id,
+                        client_order_id,
+                        &plan,
+                        init_stop_px,
+                        working_entry_r0,
+                        bar_close_ts_ms,
+                    ),
                 );
                 if is_carry_sig {
                     newly_opened_carry_assets.push((asset.id, pid));
@@ -3475,15 +3518,48 @@ pub fn execute_rebalance_actions_with_duration(
     Ok(())
 }
 
+/// Resolves frozen `entry_r0` preserving exact tick-rounded stop distance in standard mode
+/// while keeping canonical ATR `r0` when `signal_first_catastrophe_stop_enabled` widens the stop.
+#[inline]
+fn resolve_frozen_entry_r0(
+    entry_price: f64,
+    protective_stop_px: f64,
+    canonical_r0: f64,
+    limits: &aegis_risk::RiskLimitsConfig,
+) -> f64 {
+    let use_canonical = limits.signal_first_catastrophe_stop_enabled
+        && !limits.is_carry_pair_mode
+        && !limits.is_tradfi_sleeve_mode
+        && !limits.allow_sub_1r_tp;
+    if use_canonical && canonical_r0.is_finite() && canonical_r0 > 0.0 {
+        canonical_r0
+    } else if protective_stop_px > 0.0 {
+        (entry_price - protective_stop_px).abs()
+    } else if canonical_r0.is_finite() && canonical_r0 > 0.0 {
+        canonical_r0
+    } else {
+        0.0
+    }
+}
+
 fn build_working_position(
     pid: i64,
     asset_id: i64,
     client_order_id: String,
     plan: &aegis_risk::WorkingOrderSizingPlan,
+    protective_stop_px: f64,
+    canonical_r0: f64,
     ts_ms: i64,
 ) -> PositionRecord {
-    let entry_r0 = if plan.protective_stop_px > 0.0 {
-        (plan.limit_price - plan.protective_stop_px).abs()
+    let eff_stop_px = if protective_stop_px.is_finite() && protective_stop_px > 0.0 {
+        protective_stop_px
+    } else {
+        plan.protective_stop_px
+    };
+    let entry_r0 = if canonical_r0.is_finite() && canonical_r0 > 0.0 {
+        canonical_r0
+    } else if eff_stop_px > 0.0 {
+        (plan.limit_price - eff_stop_px).abs()
     } else {
         0.0
     };
@@ -3505,7 +3581,7 @@ fn build_working_position(
         s1_weight_contrib: plan.s1_weight_contrib,
         s2_weight_contrib: plan.s2_weight_contrib,
         s3_weight_contrib: plan.s3_weight_contrib,
-        protective_stop_px: plan.protective_stop_px,
+        protective_stop_px: eff_stop_px,
         entry_r0,
         protective_stop_oid: None,
         take_profit_px: plan.take_profit_px,

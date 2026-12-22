@@ -88,13 +88,28 @@ impl BacktestEngine {
             }
             cloned.config.raw_config.insert("execution_mode", "LIVE");
         }
+        let reeval_assets_owned = if eff_dataset.source.eq_ignore_ascii_case("mainnet") {
+            let eff_cfg = cloned_opt
+                .as_ref()
+                .map(|c| &c.config.raw_config)
+                .unwrap_or(&self.config.raw_config);
+            Some(reevaluate_mainnet_crypto_core_eligibility(
+                &eff_dataset.assets,
+                eff_cfg,
+            ))
+        } else {
+            None
+        };
+        let eff_assets = reeval_assets_owned
+            .as_deref()
+            .unwrap_or(&eff_dataset.assets);
         if let Some(cutoff_ms) = eff_dataset.eval_start_ms {
             let eval_warmup = count_timeline_bars_before(&eff_dataset.bars_by_asset, cutoff_ms);
             if eval_warmup > 0 {
                 let cloned = cloned_opt.get_or_insert_with(|| self.clone());
                 cloned.config.warmup_bars = eval_warmup;
                 return cloned.run_walk_forward_internal(
-                    &eff_dataset.assets,
+                    eff_assets,
                     &eff_dataset.bars_by_asset,
                     true,
                 );
@@ -103,7 +118,7 @@ impl BacktestEngine {
         cloned_opt
             .as_ref()
             .unwrap_or(self)
-            .run_walk_forward_internal(&eff_dataset.assets, &eff_dataset.bars_by_asset, false)
+            .run_walk_forward_internal(eff_assets, &eff_dataset.bars_by_asset, false)
     }
 
     /// Runs `folds` rolling out-of-sample walk-forward windows (`train_days` warmup/IS + `test_days` OOS)
@@ -731,6 +746,48 @@ impl BacktestEngine {
             avg_order_depth_ratio,
         ))
     }
+}
+
+/// Re-evaluates crypto `is_core_eligible` / `is_event_eligible` flags against `cfg`'s Mainnet
+/// liquidity thresholds (`core_min_open_interest_usdc`, `core_min_day_volume_usdc`,
+/// `event_min_open_interest_usdc`, `event_min_day_volume_usdc`) so cached `--load-dataset` runs
+/// honor CLI overrides like `--core-min-oi` accurately without perturbing HIP-3 TradFi assets.
+pub(crate) fn reevaluate_mainnet_crypto_core_eligibility(
+    assets: &[ExchangeAsset],
+    cfg: &ConfigMap,
+) -> Vec<ExchangeAsset> {
+    let core_min_oi = cfg
+        .get_f64("core_min_open_interest_usdc", 5_000_000.0)
+        .max(0.0);
+    let core_min_vol = cfg
+        .get_f64("core_min_day_volume_usdc", 2_000_000.0)
+        .max(0.0);
+    let event_min_oi = cfg
+        .get_f64("event_min_open_interest_usdc", 100_000.0)
+        .max(0.0);
+    let event_min_vol = cfg.get_f64("event_min_day_volume_usdc", 500_000.0).max(0.0);
+    let mut adjusted = assets.to_vec();
+    for asset in &mut adjusted {
+        if aegis_core::is_hip3_tradfi_coin(&asset.coin)
+            || aegis_core::is_hip3_tradfi_coin(&asset.symbol)
+        {
+            continue;
+        }
+        if asset.open_interest_usdc.is_finite()
+            && asset.open_interest_usdc > 0.0
+            && asset.day_volume_usdc.is_finite()
+            && asset.day_volume_usdc > 0.0
+        {
+            let is_core =
+                asset.day_volume_usdc >= core_min_vol && asset.open_interest_usdc >= core_min_oi;
+            let is_event = is_core
+                || (asset.day_volume_usdc >= event_min_vol
+                    && asset.open_interest_usdc >= event_min_oi);
+            asset.is_core_eligible = is_core;
+            asset.is_event_eligible = is_event;
+        }
+    }
+    adjusted
 }
 
 /// Builds per-asset [`HeldPositionContext`] from active (`WORKING` and `OPEN`) positions,
@@ -1649,9 +1706,17 @@ mod tests {
                     s2_vol_surge_ratio: 1.0,
                     s3_funding_zscore: 0.0,
                     s3_flush_atr_mult: 0.0,
-                    w_s1_carry_mom: target_w,
+                    w_s1_carry_mom: if trigger == Some("CAPITULATION_FLUSH") {
+                        0.0
+                    } else {
+                        target_w
+                    },
                     w_s2_trend_breakout: 0.0,
-                    w_s3_event_reversion: 0.0,
+                    w_s3_event_reversion: if trigger == Some("CAPITULATION_FLUSH") {
+                        target_w
+                    } else {
+                        0.0
+                    },
                     raw_combined_weight: raw_w,
                     target_weight: target_w,
                     current_weight: 0.0,
@@ -7560,5 +7625,655 @@ mod tests {
         assert_eq!(st_with_s5.covariance_heat_blocks, 0);
         assert_eq!(sol_no_s5.requested_quantity, sol_with_s5.requested_quantity);
         assert_eq!(sol_no_s5.portfolio_weight, sol_with_s5.portfolio_weight);
+    }
+
+    #[test]
+    fn test_v320_backtest_causal_chop_profit_lock_parity() {
+        use aegis_core::PortfolioSnapshot;
+
+        let (mut assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let mut btc = assets.remove(0);
+        btc.id = 1;
+        btc.mark_price = 107.0;
+        btc.mid_price = 107.0;
+        btc.oracle_price = 107.0;
+        btc.tick_size = 0.01;
+        btc.lot_step_size = 0.01;
+        btc.funding_rate_hourly = 0.0;
+
+        let t0 = 1_700_000_000_000_i64;
+        let step_4h = 14_400_000_i64;
+        // Build quiet bars (ATR ~ 2.0 on $100 -> canonical 5*ATR = $10; 10% MFE = $10 -> +12% MFE = $12)
+        let mut bars = Vec::with_capacity(20);
+        for i in 0..19_i64 {
+            bars.push(OhlcvBar {
+                id: i + 1,
+                asset_id: btc.id,
+                timeframe: "4h".to_string(),
+                timestamp_ms: t0 + i * step_4h,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 50_000.0,
+                funding_rate: 0.0,
+                created_at_ms: t0 + i * step_4h,
+                updated_at_ms: t0 + i * step_4h,
+            });
+        }
+        // Current bar spikes to 112.0 (+12% MFE), then pulls back to close at 107.0 (+7% -> below 60% lock at 107.20!)
+        bars.push(OhlcvBar {
+            id: 20,
+            asset_id: btc.id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t0 + 19 * step_4h,
+            open: 102.0,
+            high: 112.0,
+            low: 101.0,
+            close: 107.0,
+            volume: 80_000.0,
+            funding_rate: 0.0,
+            created_at_ms: t0 + 19 * step_4h,
+            updated_at_ms: t0 + 19 * step_4h,
+        });
+        let cur_bar = bars.last().unwrap();
+        let mut point_bars = HashMap::new();
+        point_bars.insert(btc.id, bars.as_slice());
+        let mut cur_bars_by_asset = HashMap::new();
+        cur_bars_by_asset.insert(btc.id, cur_bar);
+
+        let mut cfg = BacktestConfig {
+            slippage_bps: 0.0,
+            ..BacktestConfig::default()
+        };
+        cfg.risk_limits.protective_stop_atr_mult = 5.0;
+        cfg.risk_limits.max_protective_stop_pct = 0.25;
+        cfg.risk_limits.take_profit_atr_mult = 15.0;
+        cfg.risk_limits.max_take_profit_pct = 0.50;
+        cfg.risk_limits.breakeven_trigger_r = 1.50;
+        cfg.risk_limits.breakeven_trigger_max_pct = 0.25;
+        cfg.risk_limits.partial_tp_1r_enabled = false;
+        cfg.risk_limits.chop_profit_lock_enabled = true;
+        cfg.risk_limits.chop_profit_lock_mfe_pct = 0.10;
+        cfg.risk_limits.chop_profit_lock_pullback_ratio = 0.40;
+        cfg.risk_limits.chop_profit_lock_min_floor_pct = 0.02;
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        let mk_open_btc = || PositionRecord {
+            id: 1,
+            asset_id: btc.id,
+            client_order_id: "bt-chop-lock".to_string(),
+            side: "LONG".to_string(),
+            status: "OPEN".to_string(),
+            fsm_state: "FILLED_OPEN".to_string(),
+            entry_price: 100.0,
+            current_price: 102.0,
+            exit_price: None,
+            requested_quantity: 10.0,
+            filled_quantity: 10.0,
+            reserved_margin_usdc: 0.0,
+            committed_notional_usdc: 1000.0,
+            portfolio_weight: 0.10,
+            s1_weight_contrib: 0.10,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            protective_stop_px: 90.0,
+            entry_r0: 10.0,
+            protective_stop_oid: None,
+            take_profit_px: 140.0,
+            take_profit_oid: None,
+            highest_price_seen: 102.0,
+            lowest_price_seen: 100.0,
+            chase_count: 0,
+            realized_pnl_usdc: 0.0,
+            unrealized_pnl_usdc: 20.0,
+            fees_paid_usdc: 0.1,
+            funding_accrued_usdc: 0.0,
+            slippage_paid_usdc: 0.0,
+            exchange_order_id: None,
+            created_at_ms: t0 + 18 * step_4h,
+            opened_at_ms: Some(t0 + 18 * step_4h),
+            closed_at_ms: None,
+            updated_at_ms: t0 + 18 * step_4h,
+            exit_reason: None,
+        };
+        let mk_prior_snap = |regime: &str| PortfolioSnapshot {
+            id: 1,
+            total_equity_usdc: 10_000.0,
+            uncapped_equity_usdc: 10_000.0,
+            available_cash_usdc: 9_000.0,
+            reserved_order_cash_usdc: 0.0,
+            committed_notional_usdc: 1_000.0,
+            net_notional_usdc: 1_000.0,
+            gross_leverage_x: 0.1,
+            net_leverage_x: 0.1,
+            market_beta_exposure: 0.1,
+            market_breadth_bull: 0.5,
+            market_regime_label: regime.to_string(),
+            risk_tier: "standard".to_string(),
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.1,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            working_order_count: 0,
+            open_long_count: 1,
+            open_short_count: 0,
+            eligible_coin_count: 10,
+            created_at_ms: t0 + 19 * step_4h,
+            updated_at_ms: t0 + 19 * step_4h,
+        };
+
+        // 1. Prior closed bar was BULL_EXPANSION -> chop profit lock must NOT arm; position stays OPEN
+        let mut st_bull = SimulationState::new(10_000.0);
+        st_bull.equity_curve.push(mk_prior_snap("BULL_EXPANSION"));
+        st_bull.active_positions.insert(btc.id, mk_open_btc());
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&btc),
+            &point_bars,
+            &cur_bars_by_asset,
+            &HashSet::new(),
+            t0 + 20 * step_4h,
+            step_4h,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut st_bull,
+        )
+        .unwrap();
+        assert!(
+            st_bull.active_positions.contains_key(&btc.id),
+            "BULL_EXPANSION prior bar must NOT arm chop profit lock"
+        );
+        assert!(st_bull.closed_positions.is_empty());
+
+        // 2. Prior closed bar was DEFENSIVE_CHOP -> +12% MFE locks 60% (+7.2% = 107.20),
+        //    and pullback to 107.0 triggers PROTECTIVE_STOP_LONG strictly causally!
+        let mut st_chop = SimulationState::new(10_000.0);
+        st_chop.equity_curve.push(mk_prior_snap("DEFENSIVE_CHOP"));
+        st_chop.active_positions.insert(btc.id, mk_open_btc());
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&btc),
+            &point_bars,
+            &cur_bars_by_asset,
+            &HashSet::new(),
+            t0 + 20 * step_4h,
+            step_4h,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut st_chop,
+        )
+        .unwrap();
+        assert!(
+            !st_chop.active_positions.contains_key(&btc.id),
+            "DEFENSIVE_CHOP prior bar must arm chop profit lock at 107.20 and close on pullback to 107.0"
+        );
+        assert_eq!(st_chop.closed_positions.len(), 1);
+        assert_eq!(
+            st_chop.closed_positions[0].exit_reason.as_deref(),
+            Some("PROTECTIVE_STOP_LONG")
+        );
+        assert!(
+            (st_chop.closed_positions[0].exit_price.unwrap() - 107.20).abs() < 0.05,
+            "Expected locked chop stop exit near 107.20, got {:?}",
+            st_chop.closed_positions[0].exit_price
+        );
+
+        // 3. Empty equity_curve (first bar, no prior snapshot) -> strictly causal false, no lookahead
+        let mut st_empty = SimulationState::new(10_000.0);
+        st_empty.active_positions.insert(btc.id, mk_open_btc());
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&btc),
+            &point_bars,
+            &cur_bars_by_asset,
+            &HashSet::new(),
+            t0 + 20 * step_4h,
+            step_4h,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut st_empty,
+        )
+        .unwrap();
+        assert!(st_empty.active_positions.contains_key(&btc.id));
+    }
+
+    #[test]
+    fn test_v320_backtest_signal_first_catastrophe_stop_and_r0_parity() {
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput, SleeveSignalInput};
+
+        let (mut assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        let mut btc = assets.remove(0);
+        btc.id = 1;
+        btc.mark_price = 100.0;
+        btc.mid_price = 100.0;
+        btc.oracle_price = 100.0;
+        btc.tick_size = 0.01;
+        btc.lot_step_size = 0.01;
+        btc.funding_rate_hourly = 0.0;
+
+        let t0 = 1_700_000_000_000_i64;
+        let step_4h = 14_400_000_i64;
+        // 20 bars with ATR = 2.0 on $100 => canonical 5*ATR r0 = $10.0 (10%), catastrophe stop = 30% ($70.0)
+        let mut bars: Vec<OhlcvBar> = (0..20_i64)
+            .map(|i| OhlcvBar {
+                id: i + 1,
+                asset_id: btc.id,
+                timeframe: "4h".to_string(),
+                timestamp_ms: t0 + i * step_4h,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 50_000.0,
+                funding_rate: 0.0,
+                created_at_ms: t0 + i * step_4h,
+                updated_at_ms: t0 + i * step_4h,
+            })
+            .collect();
+        let mut point_bars = HashMap::new();
+        point_bars.insert(btc.id, bars.as_slice());
+
+        let mut cfg = BacktestConfig {
+            slippage_bps: 0.0,
+            enable_queue_partial_fills: false,
+            ..BacktestConfig::default()
+        };
+        cfg.risk_limits.risk_per_trade_equity_pct = 0.0;
+        cfg.risk_limits.protective_stop_atr_mult = 5.0;
+        cfg.risk_limits.max_protective_stop_pct = 0.20;
+        cfg.risk_limits.take_profit_atr_mult = 7.0;
+        cfg.risk_limits.max_take_profit_pct = 0.25;
+        cfg.risk_limits.breakeven_trigger_r = 0.80;
+        cfg.risk_limits.breakeven_trigger_max_pct = 0.15;
+        cfg.risk_limits.signal_first_catastrophe_stop_enabled = true;
+        cfg.risk_limits.catastrophe_stop_pct = 0.30;
+        let risk_engine = RiskEngine::new(cfg.risk_limits.clone());
+
+        let mut state = SimulationState::new(10_000.0);
+        let sig = SleeveSignalInput {
+            asset_id: btc.id,
+            symbol: btc.symbol.clone(),
+            coin: btc.coin.clone(),
+            mark_price: 100.0,
+            day_volume_usdc: btc.day_volume_usdc,
+            funding_rate_hourly: 0.0,
+            annualized_vol: 0.5,
+            market_beta: 1.0,
+            s1_mom_score: 0.4,
+            s1_carry_score: 0.05,
+            s2_trend_alignment: 1,
+            s2_vol_surge_ratio: 1.0,
+            s3_funding_zscore: 0.0,
+            s3_flush_atr_mult: 0.0,
+            w_s1_carry_mom: 0.15,
+            w_s2_trend_breakout: 0.0,
+            w_s3_event_reversion: 0.0,
+            raw_combined_weight: 0.15,
+            target_weight: 0.15,
+            current_weight: 0.0,
+            delta_weight: 0.15,
+            event_trigger: None,
+            rebalance_action: "OPEN_LONG".to_string(),
+        };
+        let cycle = SignalCycleOutput {
+            signals: vec![sig],
+            breadth: MarketBreadthSnapshot {
+                market_regime_label: "BULL_EXPANSION".to_string(),
+                ..Default::default()
+            },
+            risk_tier: aegis_core::RiskTier::Standard,
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.15,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
+            total_gross_weight: 0.15,
+            total_net_weight: 0.15,
+            carry_partner_by_asset: HashMap::new(),
+        };
+        let ledger = risk_engine.evaluate_ledger(10_000.0, &[]);
+        execute_rebalance_actions_with_duration(
+            std::slice::from_ref(&btc),
+            &point_bars,
+            &cycle,
+            &ledger,
+            t0 + 20 * step_4h,
+            step_4h,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+
+        let working = &state.active_positions[&btc.id];
+        assert!(
+            (working.protective_stop_px - 70.0).abs() < 0.05,
+            "WORKING protective_stop_px must sit at 30% catastrophe floor (~70.0), got {}",
+            working.protective_stop_px
+        );
+        assert!(
+            (working.entry_r0 - 10.0).abs() < 0.25,
+            "WORKING entry_r0 must preserve canonical 5*ATR (~10.0), got {}",
+            working.entry_r0
+        );
+        assert!(
+            working.take_profit_px < 120.0,
+            "TP must NOT be inflated by 30% catastrophe stop floor, got {}",
+            working.take_profit_px
+        );
+
+        // Fill on next bar at 100.0
+        let fill_bar = OhlcvBar {
+            id: 21,
+            asset_id: btc.id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t0 + 20 * step_4h,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.0,
+            volume: 50_000.0,
+            funding_rate: 0.0,
+            created_at_ms: t0 + 20 * step_4h,
+            updated_at_ms: t0 + 20 * step_4h,
+        };
+        bars.push(fill_bar);
+        let mut fill_point_bars = HashMap::new();
+        fill_point_bars.insert(btc.id, bars.as_slice());
+        let mut fill_cur = HashMap::new();
+        fill_cur.insert(btc.id, bars.last().unwrap());
+
+        let opened = fill_working_orders_with_config(
+            std::slice::from_ref(&btc),
+            &fill_point_bars,
+            &fill_cur,
+            t0 + 20 * step_4h,
+            step_4h,
+            cfg.effective_maker_fee_bps(),
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(opened.contains(&btc.id));
+        let open_pos = &state.active_positions[&btc.id];
+        assert!(
+            (open_pos.protective_stop_px - 70.0).abs() < 0.05,
+            "Filled OPEN protective_stop_px must stay at 30% catastrophe floor (~70.0), got {}",
+            open_pos.protective_stop_px
+        );
+        assert!(
+            (open_pos.entry_r0 - 10.0).abs() < 0.25,
+            "Filled OPEN entry_r0 must stay canonical 5*ATR (~10.0), got {}",
+            open_pos.entry_r0
+        );
+
+        // Bar 22: Adverse -12% dip (low=88.0, below canonical 90.0 stop) must SURVIVE under 30% catastrophe floor!
+        let dip_bar = OhlcvBar {
+            id: 22,
+            asset_id: btc.id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t0 + 21 * step_4h,
+            open: 98.0,
+            high: 99.0,
+            low: 88.0,
+            close: 94.0,
+            volume: 60_000.0,
+            funding_rate: 0.0,
+            created_at_ms: t0 + 21 * step_4h,
+            updated_at_ms: t0 + 21 * step_4h,
+        };
+        btc.mark_price = 94.0;
+        bars.push(dip_bar);
+        let mut dip_point_bars = HashMap::new();
+        dip_point_bars.insert(btc.id, bars.as_slice());
+        let mut dip_cur = HashMap::new();
+        dip_cur.insert(btc.id, bars.last().unwrap());
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&btc),
+            &dip_point_bars,
+            &dip_cur,
+            &HashSet::new(),
+            t0 + 22 * step_4h,
+            step_4h,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            state.active_positions.contains_key(&btc.id),
+            "Catastrophe floor at 70.0 must allow position to survive -12% dip to 88.0"
+        );
+
+        // Bar 23: Favorable rally to 109.0 (> +0.80 * canonical_r0 = +8.0) must ratchet stop to breakeven (>= 100.0)!
+        let rally_bar = OhlcvBar {
+            id: 23,
+            asset_id: btc.id,
+            timeframe: "4h".to_string(),
+            timestamp_ms: t0 + 22 * step_4h,
+            open: 101.0,
+            high: 109.0,
+            low: 101.0,
+            close: 108.5,
+            volume: 60_000.0,
+            funding_rate: 0.0,
+            created_at_ms: t0 + 22 * step_4h,
+            updated_at_ms: t0 + 22 * step_4h,
+        };
+        btc.mark_price = 108.5;
+        bars.push(rally_bar);
+        let mut rally_point_bars = HashMap::new();
+        rally_point_bars.insert(btc.id, bars.as_slice());
+        let mut rally_cur = HashMap::new();
+        rally_cur.insert(btc.id, bars.last().unwrap());
+        process_intrabar_stops_and_funding(
+            std::slice::from_ref(&btc),
+            &rally_point_bars,
+            &rally_cur,
+            &HashSet::new(),
+            t0 + 23 * step_4h,
+            step_4h,
+            4.0,
+            &cfg,
+            &risk_engine,
+            &mut state,
+        )
+        .unwrap();
+        let ratcheted_pos = &state.active_positions[&btc.id];
+        assert!(
+            ratcheted_pos.protective_stop_px >= 100.0,
+            "Canonical entry_r0=10 must arm 0.80R breakeven ratchet at 109.0 despite 30% initial floor; got stop {}",
+            ratcheted_pos.protective_stop_px
+        );
+    }
+
+    #[test]
+    fn test_v320_backtest_s3_capitulation_gating_and_mainnet_oi_reeval() {
+        use aegis_signals::{MarketBreadthSnapshot, SignalCycleOutput, SleeveSignalInput};
+
+        // 1. Disabled-S3 CAPITULATION_FLUSH (w_s3 == 0.0) gets 0 priority boost and stays MakerOnly
+        let (mut assets, _) = BacktestEngine::generate_canonical_dataset(5, 15);
+        for (i, a) in assets.iter_mut().enumerate().take(2) {
+            a.mark_price = 100.0 + i as f64;
+            a.mid_price = a.mark_price;
+            a.oracle_price = a.mark_price;
+            a.tick_size = 0.01;
+            a.lot_step_size = 0.01;
+        }
+        let a0 = &assets[0];
+        let a1 = &assets[1];
+        let t0 = 1_700_000_000_000_i64;
+        let step_4h = 14_400_000_i64;
+        let mk_bars = |aid: i64, px: f64| {
+            vec![
+                OhlcvBar {
+                    id: 1,
+                    asset_id: aid,
+                    timeframe: "4h".to_string(),
+                    timestamp_ms: t0,
+                    open: px,
+                    high: px * 1.01,
+                    low: px * 0.99,
+                    close: px,
+                    volume: 100_000.0,
+                    funding_rate: 0.0,
+                    created_at_ms: t0,
+                    updated_at_ms: t0,
+                };
+                20
+            ]
+        };
+        let b0 = mk_bars(a0.id, a0.mark_price);
+        let b1 = mk_bars(a1.id, a1.mark_price);
+        let mut point_bars = HashMap::new();
+        point_bars.insert(a0.id, b0.as_slice());
+        point_bars.insert(a1.id, b1.as_slice());
+
+        let mk_sig = |a: &ExchangeAsset, target_w: f64, w_s3: f64, trigger: Option<&str>| {
+            SleeveSignalInput {
+                asset_id: a.id,
+                symbol: a.symbol.clone(),
+                coin: a.coin.clone(),
+                mark_price: a.mark_price,
+                day_volume_usdc: a.day_volume_usdc,
+                funding_rate_hourly: 0.0,
+                annualized_vol: 0.5,
+                market_beta: 1.0,
+                s1_mom_score: 0.25,
+                s1_carry_score: 0.05,
+                s2_trend_alignment: 1,
+                s2_vol_surge_ratio: 1.0,
+                s3_funding_zscore: 0.0,
+                s3_flush_atr_mult: 0.0,
+                w_s1_carry_mom: target_w - w_s3,
+                w_s2_trend_breakout: 0.0,
+                w_s3_event_reversion: w_s3,
+                raw_combined_weight: target_w,
+                target_weight: target_w,
+                current_weight: 0.0,
+                delta_weight: target_w,
+                event_trigger: trigger.map(str::to_string),
+                rebalance_action: "OPEN_LONG".to_string(),
+            }
+        };
+
+        let mut cfg = BacktestConfig {
+            max_open_positions: 2,
+            max_entries_per_bar: 1,
+            maker_first_low_urgency_entries: true,
+            ..BacktestConfig::default()
+        };
+        cfg.risk_limits.risk_per_trade_equity_pct = 0.0;
+        let risk = RiskEngine::new(cfg.risk_limits.clone());
+        let ledger = risk.evaluate_ledger(10_000.0, &[]);
+
+        // a0 has higher weight (0.14), a1 has lower weight (0.11) + CAPITULATION_FLUSH with w_s3=0.0
+        let cycle_disabled_s3 = SignalCycleOutput {
+            signals: vec![
+                mk_sig(a0, 0.14, 0.0, None),
+                mk_sig(a1, 0.11, 0.0, Some("CAPITULATION_FLUSH")),
+            ],
+            breadth: MarketBreadthSnapshot::default(),
+            risk_tier: aegis_core::RiskTier::Standard,
+            leverage_multiplier: 1.0,
+            s1_gross_weight: 0.25,
+            s2_gross_weight: 0.0,
+            s3_gross_weight: 0.0,
+            s4_gross_weight: 0.0,
+            s5_gross_weight: 0.0,
+            total_gross_weight: 0.25,
+            total_net_weight: 0.25,
+            carry_partner_by_asset: HashMap::new(),
+        };
+        let mut st_disabled = SimulationState::new(10_000.0);
+        execute_rebalance_actions_with_duration(
+            &assets[..2],
+            &point_bars,
+            &cycle_disabled_s3,
+            &ledger,
+            t0 + step_4h,
+            step_4h,
+            &cfg,
+            &risk,
+            &mut st_disabled,
+        )
+        .unwrap();
+        assert!(
+            st_disabled.active_positions.contains_key(&a0.id)
+                && !st_disabled.active_positions.contains_key(&a1.id),
+            "Disabled-S3 CAPITULATION_FLUSH must NOT jump priority ahead of higher-weight S1 entry"
+        );
+
+        // Even when alone, disabled-S3 CAPITULATION_FLUSH must remain MakerOnly
+        let cycle_alone_disabled = SignalCycleOutput {
+            signals: vec![mk_sig(a1, 0.11, 0.0, Some("CAPITULATION_FLUSH"))],
+            ..cycle_disabled_s3
+        };
+        let mut st_maker = SimulationState::new(10_000.0);
+        execute_rebalance_actions_with_duration(
+            &assets[..2],
+            &point_bars,
+            &cycle_alone_disabled,
+            &ledger,
+            t0 + step_4h,
+            step_4h,
+            &cfg,
+            &risk,
+            &mut st_maker,
+        )
+        .unwrap();
+        let pid_maker = st_maker.active_positions[&a1.id].id;
+        assert!(
+            st_maker.maker_only_pids.contains(&pid_maker),
+            "Disabled-S3 CAPITULATION_FLUSH must stay MakerOnly"
+        );
+
+        // 2. Cached mainnet dataset crypto OI re-evaluation honors core_min_open_interest_usdc
+        let mut mid_oi = assets[0].clone();
+        mid_oi.coin = "INIT".to_string();
+        mid_oi.symbol = "INIT-USDC".to_string();
+        mid_oi.day_volume_usdc = 25_000_000.0;
+        mid_oi.open_interest_usdc = 1_870_000.0;
+        mid_oi.is_core_eligible = true;
+        mid_oi.is_event_eligible = true;
+
+        let mut high_oi = assets[1].clone();
+        high_oi.coin = "BTC".to_string();
+        high_oi.symbol = "BTC-USDC".to_string();
+        high_oi.day_volume_usdc = 500_000_000.0;
+        high_oi.open_interest_usdc = 200_000_000.0;
+        high_oi.is_core_eligible = true;
+        high_oi.is_event_eligible = true;
+
+        let mut tradfi_xyz = assets[2].clone();
+        tradfi_xyz.coin = "xyz:NVDA".to_string();
+        tradfi_xyz.symbol = "xyz:NVDA-USDC".to_string();
+        tradfi_xyz.day_volume_usdc = 1_000_000.0;
+        tradfi_xyz.open_interest_usdc = 2_000_000.0;
+        tradfi_xyz.is_core_eligible = true;
+        tradfi_xyz.is_event_eligible = true;
+
+        let raw_assets = vec![mid_oi, high_oi, tradfi_xyz];
+
+        let cfg_5m = ConfigMap::from_defaults();
+        let reeval_5m = reevaluate_mainnet_crypto_core_eligibility(&raw_assets, &cfg_5m);
+        assert!(!reeval_5m[0].is_core_eligible);
+        assert!(reeval_5m[0].is_event_eligible);
+        assert!(reeval_5m[1].is_core_eligible);
+        assert!(
+            reeval_5m[2].is_core_eligible,
+            "HIP-3 TradFi asset must NOT be filtered by crypto core_min_open_interest_usdc"
+        );
+
+        let mut cfg_250k = ConfigMap::from_defaults();
+        cfg_250k.insert("core_min_open_interest_usdc", "250000.0");
+        let reeval_250k = reevaluate_mainnet_crypto_core_eligibility(&raw_assets, &cfg_250k);
+        assert!(reeval_250k[0].is_core_eligible);
+        assert!(reeval_250k[1].is_core_eligible);
     }
 }

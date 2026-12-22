@@ -1,6 +1,6 @@
-# Aegis Quant `v3.1.1` — Live Read-Only Mainnet `PAPER` Trial Runbook
+# Aegis Quant `v3.2.0` — Live Read-Only Mainnet `PAPER` Trial Runbook
 
-This runbook configures an isolated `v3.1.1` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
+This runbook configures an isolated `v3.2.0` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
 
 ---
 
@@ -13,7 +13,7 @@ In `PAPER` mode with `paper_market_data_source = 'mainnet'`, Aegis Quant enforce
 - **User WS disabled:** `HyperliquidWsManager` forces an empty wallet in `PAPER` mode, even if `wallet_address` exists in `system_config`.
 - **Local paper accounting:** Fills, stops, take-profits, and hourly funding accrual run locally in MariaDB (`aegis_paper`). Live L2 spread, depth, oracle, and single-shot walk-cost entry gates remain active.
 
-### Build the `v3.1.1` Release Binary
+### Build the `v3.2.0` Release Binary
 
 Run this command from the repository root. Always set `CARGO_TARGET_DIR` so build artifacts do not fill `/tmp`:
 
@@ -21,7 +21,7 @@ Run this command from the repository root. Always set `CARGO_TARGET_DIR` so buil
 CARGO_TARGET_DIR="$PWD/target" cargo build --release --workspace --locked
 ```
 
-Confirm the binary version prints `3.1.1`:
+Confirm the binary version prints `3.2.0`:
 
 ```bash
 ./target/release/aegis-quant --version
@@ -101,7 +101,7 @@ AEGIS_DB_URL="${AEGIS_PAPER_DB_URL}" \
 
 ---
 
-## 4. Configure Mainnet `PAPER` Mode & Apply a `v3.1.1` Profile
+## 4. Configure Mainnet `PAPER` Mode & Apply a `v3.2.0` Profile
 
 ### 4.1 Apply Paper Runtime Settings
 
@@ -147,7 +147,7 @@ AEGIS_DB_URL="${AEGIS_PAPER_DB_URL}" \
   config apply-profile v3-meds1-diversified --apply
 ```
 
-- **Option B — Crypto + HIP-3 `xyz` TradFi (`v3-meds1-with-xyz`):** Extends `v3-meds1-diversified` with Sleeve 5 TradeXYZ TradFi perpetuals (`enable_hip3_xyz_tradfi = true`, `s5_tradfi_budget = 0.20`, `tradfi_max_positions = 4`, `max_open_positions = 10`, `max_single_asset_weight = 0.15`).
+- **Option B — Crypto + HIP-3 `xyz` TradFi (`v3-meds1-with-xyz`, `C62 Opt1`):** Extends `v3-meds1-diversified` with Sleeve 5 TradeXYZ TradFi `trend_carry` perpetuals (`enable_hip3_xyz_tradfi = true`, `s1_carry_mom_budget = 0.88`, `s5_tradfi_budget = 0.12`, `tradfi_max_positions = 3`, `max_open_positions = 6` crypto slots, `max_single_asset_weight = 0.18`).
 
 ```bash
 # Preview changes first (dry-run)
@@ -162,6 +162,8 @@ AEGIS_DB_URL="${AEGIS_PAPER_DB_URL}" \
 ```
 
 > **Note:** `StrategyProfile::parse_strict` also accepts aliases such as `MedS1_pos6_cap75_k2` (`v3-meds1-diversified`) and `v3-xyz` (`v3-meds1-with-xyz`). Profiles `v3-meds1-multi-sleeve` (`S1 0.80` + `S2 0.20` + `S4 0.15` with `carry_min_pair_correlation = 0.65`) and `v2-legacy` are also available through `config apply-profile`.
+>
+> **`v3.2.0` Liquidity & Exit Controls:** Fresh `v3.2.0` databases seed `core_min_open_interest_usdc = 5000000.0` (`$5M` Mainnet crypto OI floor), `breakeven_trigger_max_pct = 0.15` (`15%` breakeven cap), and 6 opt-in zero-DDL keys (`chop_profit_lock_enabled`, `chop_profit_lock_mfe_pct`, `chop_profit_lock_pullback_ratio`, `chop_profit_lock_min_floor_pct`, `signal_first_catastrophe_stop_enabled`, `catastrophe_stop_pct` — all disabled by default and isolated from S4/S5). Existing pre-`v3.2.0` paper databases keep their prior values on `db --init`; update `core_min_open_interest_usdc` / `breakeven_trigger_max_pct` explicitly (or preview `config sync-roadmap --dry-run`) to adopt the new defaults.
 
 ### 4.3 Direct SQL Fallback (Optional)
 
@@ -244,21 +246,23 @@ WHERE config_key IN (
 SQL
 ```
 
-2. Optional overlay to upgrade the SQL above to `v3-meds1-with-xyz`:
+2. Optional overlay to upgrade the SQL above to `v3-meds1-with-xyz` (`C62 Opt1`: `0.88` S1 / `0.12` S5, `6` crypto slots + `3` TradFi slots, `0.18` max weight):
 
 ```bash
 mariadb -u aegis_paper -p"${PAPER_DB_PASS}" -h 127.0.0.1 aegis_paper <<'SQL'
 UPDATE system_config
 SET config_value = CASE config_key
+    WHEN 's1_carry_mom_budget'     THEN '0.88'
     WHEN 'enable_hip3_xyz_tradfi'  THEN 'true'
-    WHEN 's5_tradfi_budget'        THEN '0.20'
-    WHEN 'tradfi_max_positions'    THEN '4'
-    WHEN 'max_open_positions'      THEN '10'
-    WHEN 'max_single_asset_weight' THEN '0.15'
+    WHEN 's5_tradfi_budget'        THEN '0.12'
+    WHEN 'tradfi_max_positions'    THEN '3'
+    WHEN 'max_open_positions'      THEN '6'
+    WHEN 'max_single_asset_weight' THEN '0.18'
     ELSE config_value
   END,
   updated_at_ms = UNIX_TIMESTAMP() * 1000
 WHERE config_key IN (
+  's1_carry_mom_budget',
   'enable_hip3_xyz_tradfi',
   's5_tradfi_budget',
   'tradfi_max_positions',
@@ -326,7 +330,7 @@ curl -sS http://127.0.0.1:8001/api/v1/health | jq '{
 
 Expected values:
 - `status`: `"ok"`
-- `platform_version`: `"3.1.1"`
+- `platform_version`: `"3.2.0"`
 - `database_name`: `"aegis_paper"`
 - `execution_mode`: `"PAPER"`
 - `tables_count`: `11`
@@ -507,6 +511,23 @@ In `v3.1.0`, `v3-meds1-with-xyz` (`s1_carry_mom_budget = 0.88`, `s5_tradfi_budge
 | **`C62 Opt1`** (`v3-meds1-with-xyz`, `$15M` OI default) | **`+46.02%` / `1.75` / `10.56%`** | **`+$825.49`** (`251` / `45.4%`) | `+24.48%` (`+$695.36`) / `+22.03%` (`+$638.97`) | **`+40.71%` / `1.46` / `9.13%`** | **`+$419.45`** (`5/6`, positive in all 6 folds) |
 
 *Note: Existing databases previously seeded with `tradfi_min_open_interest_usdc = 100000.0` should explicitly set `tradfi_min_open_interest_usdc = 15000000.0` (or preview `config sync-roadmap --dry-run`) because `config apply-profile` only updates the 45-key `StrategyProfile` table.*
+
+### 7.4 `v3.2.0` Verified Post-Code Mainnet Validation (`$5M` Crypto OI, `15%` Breakeven Cap, Chop Profit-Lock & Catastrophe Stop)
+
+End-to-end results from the `v3.2.0` release binary on the 365-day Hyperliquid Mainnet `4h` dataset through `2026-12-22` (`$10,000` equity, `--trials 25`, Wood fees, `--cost-stress-suite`, 6-fold WF `60d/45d`, and recent chop slice `--eval-start-ms 1797177600000`):
+
+| Candidate (`v3-meds1-with-xyz` unless noted) | 1x Return / SR / MaxDD | 2x / 3x Return | 6-Fold WF OOS / MeanSR / WorstDD (Wins) | Recent Chop Slice (`--eval-start-ms 1797177600000`) |
+| --- | --- | --- | --- | --- |
+| **Baseline Invariance** (`--core-min-oi 250000 --breakeven-max-pct 0.0`) | `+15.93%` / `0.84` / `10.87%` (PF `1.17`, DSR `0.123`) | `+40.32%` / `+15.91%` | `+24.34%` / `1.25` / `9.02%` (`4/6`) | `-2.09%` (DD `4.87%`, PF `1.54`, `15t`) |
+| **Candidate A (`v3.2.0` default: `$5M` OI + `be_max = 0.15`) — WINNER** | **`+51.62%` / `1.80` / `9.45%` (PF `1.35`, DSR `0.423`)** | **`+42.12%` / `+43.08%`** | **`+43.54%` / `1.90` / `7.77%` (`5/6`)** | `-2.56%` (DD `3.57%`, PF `0.43`, `16t`) |
+| **Candidate B** (`A` + `--chop-profit-lock true`) | `+14.40%` / `0.93` / `11.73%` (PF `1.15`, DSR `0.143`) | `+19.35%` / `+30.08%` | `+25.85%` / `1.34` / `8.07%` (`5/6`) | `-1.94%` (DD `3.13%`, PF `1.11`, `18t`) |
+| **Candidate C** (`A` + `--signal-first-catastrophe-stop true --catastrophe-stop-pct 0.30`) | `+46.43%` / `1.70` / `8.17%` (PF `1.33`, DSR `0.382`) | `+60.25%` / `+52.45%` | `+24.45%` / `1.26` / `9.72%` (`4/6`) | `-2.56%` (DD `3.57%`, PF `0.43`, `16t`) |
+| **Candidate D** (`A` + chop profit-lock + catastrophe stop `0.30`) | `+29.79%` / `1.49` / `12.40%` (PF `1.30`, DSR `0.305`) | `+25.81%` / `+19.58%` | `+23.38%` / `1.22` / `8.24%` (`5/6`) | `-1.94%` (DD `3.13%`, PF `1.11`, `18t`) |
+| **Pure Crypto** (`v3-meds1-diversified`, `$5M` OI + `be_max = 0.15`) | `+57.63%` / `1.85` / `9.88%` (PF `1.39`, DSR `0.442`) | `+53.16%` / `+49.61%` | `+29.67%` / `1.42` / `9.33%` (`6/6`) | `-0.75%` (DD `2.77%`, PF `0.30`, `7t`) |
+
+**Recommended `aegis_paper` Configuration — Candidate A (`v3.2.0` defaults):** Set `core_min_open_interest_usdc = 5000000.0` and `breakeven_trigger_max_pct = 0.15`, while keeping `chop_profit_lock_enabled = false` and `signal_first_catastrophe_stop_enabled = false` as opt-in tools. Candidate A dominated 6-fold OOS walk-forward (`+43.54%`, `MeanSR 1.90`, `WorstDD 7.77%`, `5/6` wins) with a balanced Long (`+$1,895`) / Short (`+$1,737`) book and resilient `3x` cost stress (`+43.08%`).
+
+*Note: Existing databases seeded prior to `v3.2.0` should explicitly update `core_min_open_interest_usdc = 5000000.0` and `breakeven_trigger_max_pct = 0.15` (or preview `config sync-roadmap --dry-run`) to adopt the `v3.2.0` defaults.*
 
 ---
 

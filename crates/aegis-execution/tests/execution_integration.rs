@@ -6781,6 +6781,7 @@ fn test_p0_1_4h_atr_parity_across_live_sites_and_1h_320bar_fetch() {
         check_tp: true,
         held_duration_ms: Some(600_000),
         entry_r0: (held_before.entry_r0 > 0.0).then_some(held_before.entry_r0),
+        is_chop_regime: false,
     });
     let eval_1h = risk.evaluate_1s_position_lifecycle(&StopEvaluationInput {
         atr_opt: Some(1.0),
@@ -6796,6 +6797,7 @@ fn test_p0_1_4h_atr_parity_across_live_sites_and_1h_320bar_fetch() {
         check_tp: true,
         held_duration_ms: Some(600_000),
         entry_r0: (held_before.entry_r0 > 0.0).then_some(held_before.entry_r0),
+        is_chop_regime: false,
     });
     engine.priority_monitor.run_1s_priority_tick().unwrap();
     let held_after = db

@@ -2,11 +2,11 @@
   <img src="web/static/assets/aegis-icon-192.png" alt="Aegis Quant" width="72" height="72" />
 </p>
 
-# Aegis Quant (`v3.1.2`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
+# Aegis Quant (`v3.2.0`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
 
-**Aegis Quant v3.1.2** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1** (native crypto perps and opt-in HIP-3 `xyz` TradFi perps).
+**Aegis Quant v3.2.0** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB 13.0 Rolling / 12.3 LTS InnoDB) for **Hyperliquid L1** (native crypto perps and opt-in HIP-3 `xyz` TradFi perps).
 
-See [CHANGELOG.md](CHANGELOG.md) for `v3.1.2` release notes and [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) for the live read-only Mainnet `PAPER` trial runbook.
+See [CHANGELOG.md](CHANGELOG.md) for `v3.2.0` release notes and [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) for the live read-only Mainnet `PAPER` trial runbook.
 
 ---
 
@@ -20,7 +20,7 @@ Capital allocates dynamically across five modular sleeves, scaled by active `ris
   - `medium`: Horizon-volatility-scaled `7d / 14d / 21d` trend horizons (`42 / 84 / 126` `4h` bars; validated in `v3-meds1-diversified`).
   - `blend`: Intermediate `3d / 7d / 21d` horizons.
 - **Sleeve 2 — Breadth-Confirmed Multi-Speed Trend & Live 3s Breakout (`s2_trend_breakout_budget`)**: Evaluates EMA trend alignment, 20-bar breakout levels, continuous ATR-normalized trend gap scoring (`s2_continuous_scoring_enabled = true`), and 3-second volume surges gated by macro breadth.
-- **Sleeve 3 — Event Reversion & `RotationalChop` Pairs (`s3_event_reversion_budget`)**: Screens perpetuals for extreme funding z-scores (`s3_funding_zscore`), capitulation ATR flushes (`s3_flush_atr_mult`) with green-candle bounce confirmation, and forced-selling 1h open-interest drops (`oi_change_1h_pct <= -0.10` with `flush_atr <= -1.8` and negative funding via `AssetOiHistory`); also manages `CHOP_CARRY_RV_PAIR` relative-value pairs during `RotationalChop`.
+- **Sleeve 3 — Event Reversion & `RotationalChop` Pairs (`s3_event_reversion_budget`)**: Screens perpetuals for extreme funding z-scores (`s3_funding_zscore`), capitulation ATR flushes (`s3_flush_atr_mult`) with green-candle bounce confirmation, and forced-selling 1h open-interest drops (`oi_change_1h_pct <= -0.10` with `flush_atr <= -1.8` and negative funding via `AssetOiHistory`); also manages `CHOP_CARRY_RV_PAIR` relative-value pairs during `RotationalChop`. `CAPITULATION_FLUSH` entry priority boosts and `ChaseToIoc` taker escalation are gated on `|w_s3_event_reversion| > 1e-6`, keeping S1 entries `MakerOnly` when S3 is disabled (`0.00`).
 - **Sleeve 4 — Delta-Neutral Funding Carry Pairs (`s4_carry_budget`, `enable_carry_sleeve`)**: Pairs under-priced or negative-funding longs against rich positive-funding shorts (`CARRY_PAIR`) across Tier-1 liquid perps (`carry_min_oi_usdc = 15000000.0`, `carry_min_day_volume_usdc = 2000000.0`, `max_leverage >= 10.0`).
   - Enforces two-tier pair-spread stops (`carry_pair_sl_pct = 0.030`, `carry_leg_emergency_sl_pct = 0.060`), atomic pair entry/exit, pre-signal unhedged cleanup (`carry_unhedged_max_hold_hours = 2.0`), zero `take_profit_px` preservation, and optional trailing pairwise correlation gating (`carry_min_pair_correlation`, `0.0` default; `0.65` in `v3-meds1-multi-sleeve`) alongside `carry_max_pair_beta_gap = 0.25`.
 - **Sleeve 5 — Opt-In HIP-3 `xyz` TradFi Reversion, Carry & 7d Trend (`enable_hip3_xyz_tradfi = false`)**: Trades TradeXYZ (`hip3_tradfi_dex_name = "xyz"`) TradFi perpetuals (`xyz:NVDA`, `xyz:SP500`, `xyz:BRENTOIL`, `xyz:EUR`, etc.) isolated from crypto sleeves (`event_trigger = 'TRADFI_REV_CARRY'`).
@@ -45,6 +45,10 @@ Capital allocates dynamically across five modular sleeves, scaled by active `ris
 - **30-Day Empirical Covariance Sigma Gate (`max_portfolio_sigma_pct = 0.55`)**: Uses Ledoit-Wolf shrinkage with single-bar price discontinuity filtering (`|ln(r)| > 1.10`) to scale oversized entries, block risk-increasing adds at the ceiling, and allow variance-reducing hedges.
 - **Graduated Drawdown State Machine**: Ratchets gross exposure across Tier 0 (`1.0x`), Tier 1 `-5%` (`0.50x`), Tier 2 `-10%` (`0.25x` + freezes weakest rolling-Sharpe sleeve), and Tier 3 `-15%` (halts new entries), resetting only on new uncapped equity highs.
 - **3x Maintenance-Margin Liquidation Buffer & 1R Partial TP**: Enforces `min_maintenance_margin_buffer_mult = 3.0` (`AUTO_DELEVERAGE_LIQ_BUFFER`) and optional `+1.0R` partial take-profit trims (`partial_tp_1r_enabled`).
+- **Liquidity Floor, Breakeven Cap, Causal Chop Profit-Lock & Signal-First Catastrophe Stop (`v3.2.0`)**:
+  - Mainnet crypto core eligibility defaults to `$5M` open interest (`core_min_open_interest_usdc = 5000000.0`; Testnet remains `50000.0`), and breakeven ratchets cap at `15%` of entry price (`breakeven_trigger_max_pct = 0.15`, bounds `0.0..=0.25`).
+  - **Opt-In Chop-Regime Profit-Lock Ratchet** (`chop_profit_lock_enabled = false`, `chop_profit_lock_mfe_pct = 0.10`, `chop_profit_lock_pullback_ratio = 0.40`, `chop_profit_lock_min_floor_pct = 0.02`): Causally locks crypto gains in `DEFENSIVE_CHOP` / `NEUTRAL_ROTATION` once MFE clears threshold, strictly isolated from S4 carry pairs and S5 TradFi.
+  - **Opt-In Signal-First Catastrophe Stop** (`signal_first_catastrophe_stop_enabled = false`, `catastrophe_stop_pct = 0.30`): Decouples initial exchange-native crypto stop placement to a hard catastrophe floor while preserving canonical ATR `entry_r0` for take-profit, Chandelier trailing, breakeven ratchets, and portfolio heat (isolated from S4/S5).
 
 ### 1.4 Execution, Live Read-Only Mainnet `PAPER` Mode, Multi-DEX Ingestion & Dynamic `4h` Lookback
 - **Two-Tier Runtime Loops**:
@@ -63,7 +67,7 @@ Capital allocates dynamically across five modular sleeves, scaled by active `ris
 
 ## 2. Persistence: MariaDB 13.0 Rolling, 7 First-Class SQL Views & Derived `S4`/`S5` Queries
 
-Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` to `v3.1.2`):
+Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` to `v3.2.0`):
 
 - **11 InnoDB Tables** (`DECIMAL` money/price/qty precision, `CHECK` constraints, and foreign keys):
   1. `system_config` — Runtime config & Fernet (`AES-128-CBC + HMAC-SHA256`) encrypted secrets
@@ -95,16 +99,16 @@ Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table 
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/aegis-core` | Domain models, `RiskTier`/`ExecutionMode`/`PaperMarketDataSource`/`StrategyProfile`/`AlertProvider`, Hyperliquid & HIP-3 symbol normalization (`kPEPE`, `xyz:NVDA`, `hip3_dex_prefix`, `is_hip3_tradfi_coin`), `SleeveS5AssetView`, UTC helpers, indicators, secret redaction, `v3.1.2` config validation bounds, and `IMMUTABLE_SECURITY_CONFIG_KEYS` |
+| `crates/aegis-core` | Domain models, `RiskTier`/`ExecutionMode`/`PaperMarketDataSource`/`StrategyProfile`/`AlertProvider`, Hyperliquid & HIP-3 symbol normalization (`kPEPE`, `xyz:NVDA`, `hip3_dex_prefix`, `is_hip3_tradfi_coin`), `SleeveS5AssetView`, UTC helpers, indicators, secret redaction, `v3.2.0` config validation bounds, and `IMMUTABLE_SECURITY_CONFIG_KEYS` |
 | `crates/aegis-db` | MariaDB connection pool (`AEGIS_DB_URL` required), schema/view migrations, Fernet vault (`0600` keyfile / `LoadCredential`), transactional position FSM, non-zero `funding_rate` preservation, 7 SQL View queries + derived `get_sleeve_s4_view()` and `get_sleeve_s5_view()`, cached multi-horizon PnL, and batched retention pruning |
 | `crates/aegis-signals` | S1 orthogonal carry & multi-horizon momentum (`carry_momentum.rs`: `fast`/`medium`/`blend`), S2 continuous trend-breakout (`trend_breakout.rs`), S3 event-reversion (`event_reversion.rs`), S4 carry pairs with correlation gate (`carry_sleeve.rs`), S5 HIP-3 `xyz` TradFi sleeve (`tradfi_sleeve.rs`), causal 30d pairwise correlation & anti-clustering (`correlation.rs`), predictive funding forecast (`funding_forecast.rs`), `RotationalChop` RV pairs (`chop_carry_rv.rs`), per-asset-class ATR floors (`liquidity.rs`), crypto-isolated breadth & TradFi negative BTC beta (`features.rs`, `breadth.rs`), and five-sleeve allocator (`allocator.rs`, `engine.rs`) |
-| `crates/aegis-risk` | Portfolio ledger evaluation, risk-tier & per-asset leverage caps, risk-parity sizing, ruin halt, two-tier S4 carry pair-spread stop (`for_carry_pair()`), 30d Ledoit-Wolf empirical covariance sigma cap, graduated drawdown state machine (`DrawdownTier`), profit-gated trailing SL/TP + stagnation stop, and 1R partial take-profit |
+| `crates/aegis-risk` | Portfolio ledger evaluation, risk-tier & per-asset leverage caps, risk-parity sizing, ruin halt, two-tier S4 carry pair-spread stop (`for_carry_pair()`), S5 TradFi isolation (`for_tradfi_sleeve()`), 30d Ledoit-Wolf empirical covariance sigma cap, graduated drawdown state machine (`DrawdownTier`), profit-gated trailing SL/TP + stagnation stop, causal chop-regime profit-lock ratchet (`is_chop_profit_lock_regime`), signal-first catastrophe stop decoupling (`compute_initial_protective_stop_and_r0`), and 1R partial take-profit |
 | `crates/aegis-alerts` | HTML Telegram & Markdown Discord formatters (`allowed_mentions` disabled), safe HTML truncation, atomic `FOR UPDATE SKIP LOCKED` queue claiming, per-channel `PARTIAL` retry, and 5-minute dedup |
-| `crates/aegis-execution` | Hyperliquid EIP-712/MsgPack signing with fail-closed `PAPER` `/exchange` rejection (`SecurityViolation`), lease-backed nonces, 2-conn WebSocket manager (Market WS in `PAPER + mainnet`/`testnet`, User WS disabled in `PAPER`, merged per-DEX `allMids`), multi-DEX `perpDexs` HTTP ingestion, dynamic `4h` candle lookback (`required_4h_candle_limits`), 3s scanner + 15m funding backfill, 1s priority monitor & ALO chaser, walk-cost L2 sizing, native TWAP/scale orders, funding-aware gates, 3x maintenance-margin deleverage, and 1:1 exchange reconciler |
-| `crates/aegis-backtest` | Isolated walk-forward five-sleeve simulator (`synthetic`, `--source mainnet`, `--source db`, `--load-dataset`) with depth-impact slippage, latency drift, queue partial fills, live parity gates, Deflated Sharpe Ratio, survivorship warnings, S1–S5 fee/funding attribution (`s5_attribution_usdc`), and multi-mode comparison runners |
+| `crates/aegis-execution` | Hyperliquid EIP-712/MsgPack signing with fail-closed `PAPER` `/exchange` rejection (`SecurityViolation`), lease-backed nonces, 2-conn WebSocket manager (Market WS in `PAPER + mainnet`/`testnet`, User WS disabled in `PAPER`, merged per-DEX `allMids`), multi-DEX `perpDexs` HTTP ingestion, dynamic `4h` candle lookback (`required_4h_candle_limits`), `$5M` Mainnet crypto OI eligibility, S3 `CAPITULATION_FLUSH` priority/IOC gating, 3s scanner + 15m funding backfill, 1s priority monitor (with causal chop-regime profit lock) & ALO chaser (canonical `entry_r0` catastrophe-stop parity), walk-cost L2 sizing, native TWAP/scale orders, funding-aware gates, 3x maintenance-margin deleverage, and 1:1 exchange reconciler |
+| `crates/aegis-backtest` | Isolated walk-forward five-sleeve simulator (`synthetic`, `--source mainnet`, `--source db`, `--load-dataset`) with depth-impact slippage, latency drift, queue partial fills, live parity gates (causal chop profit-lock, catastrophe stop, S3 `CAPITULATION_FLUSH` gate, dynamic OI re-filtering), Deflated Sharpe Ratio, survivorship warnings, S1–S5 fee/funding attribution (`s5_attribution_usdc`), and multi-mode comparison runners |
 | `crates/aegis-telemetry` | Tracing subscriber and dedicated non-blocking OS-thread batch telemetry writer |
 | `crates/aegis-web` | Axum REST API, shared 1.5s `tokio::sync::watch` SSE broadcaster, loopback-by-default bearer/cookie auth, trusted proxy CIDR allowlist, strict CSP, CSRF Origin/Host protection, ETag static assets, and modular Obsidian UI (`web/static/js/`) |
-| `crates/aegis-cli` | `aegis-quant` binary orchestrating daemon lifecycle (`SIGINT`/`SIGTERM` shutdown + hourly retention pruning), DB init/backup/prune/key-migration, cutover, alerts, `config sync-roadmap`, `config apply-profile`, five-sleeve backtest CLI (`--profile`, `--enable-hip3-xyz`, `--s1-horizon-mode`, `--corr-cluster-threshold`, `--corr-cluster-max-same-side`, `--carry-min-pair-corr`, `--enable-corr-cluster-div`, `--cost-stress-suite`, `--capacity-curve`, `--compare-carry`, `--beta-mode`, `--compare-beta-modes`), and status |
+| `crates/aegis-cli` | `aegis-quant` binary orchestrating daemon lifecycle (`SIGINT`/`SIGTERM` shutdown + hourly retention pruning), DB init/backup/prune/key-migration, cutover, alerts, `config sync-roadmap`, `config apply-profile`, five-sleeve backtest CLI (`--profile`, `--enable-hip3-xyz`, `--s1-horizon-mode`, `--corr-cluster-threshold`, `--corr-cluster-max-same-side`, `--carry-min-pair-corr`, `--enable-corr-cluster-div`, `--core-min-oi`, `--breakeven-max-pct`, `--chop-profit-lock`, `--chop-lock-mfe-pct`, `--chop-lock-pullback`, `--signal-first-catastrophe-stop`, `--catastrophe-stop-pct`, `--cost-stress-suite`, `--capacity-curve`, `--compare-carry`, `--beta-mode`, `--compare-beta-modes`), and status |
 | `crates/aegis-test-support` | Shared loopback mock HTTP and WebSocket servers for deterministic integration testing |
 
 ---
@@ -147,7 +151,7 @@ Subcommands:
 ./bin/aegis-quant config sync-roadmap --dry-run
 ./bin/aegis-quant config sync-roadmap --apply
 
-# Preview or apply a canonical v3.1.2 strategy preset profile (defaults to --dry-run)
+# Preview or apply a canonical v3.2.0 strategy preset profile (defaults to --dry-run)
 # Profiles: v3-meds1-diversified | v3-meds1-multi-sleeve | v3-meds1-with-xyz | v2-legacy
 ./bin/aegis-quant config apply-profile v3-meds1-diversified --dry-run
 ./bin/aegis-quant config apply-profile v3-meds1-diversified --apply
@@ -164,6 +168,10 @@ Subcommands:
 # Five-sleeve walk-forward backtests (synthetic, MariaDB, Mainnet API, or saved JSON dataset)
 ./bin/aegis-quant backtest --days 365 --source mainnet --timeframe 4h --profile v3-meds1-diversified --trials 25
 ./bin/aegis-quant backtest --days 365 --source mainnet --timeframe 4h --profile v3-meds1-with-xyz --enable-hip3-xyz --cost-stress-suite
+./bin/aegis-quant backtest --days 365 --source mainnet --timeframe 4h --profile v3-meds1-with-xyz \
+  --core-min-oi 5000000 --breakeven-max-pct 0.15 \
+  --chop-profit-lock true --chop-lock-mfe-pct 0.10 --chop-lock-pullback 0.40 \
+  --signal-first-catastrophe-stop true --catastrophe-stop-pct 0.30
 ./bin/aegis-quant backtest --days 365 --source mainnet --timeframe 4h --max-assets 30 \
   --s1-horizon-mode medium --corr-cluster-threshold 0.75 --corr-cluster-max-same-side 2 \
   --carry-min-pair-corr 0.65 --enable-corr-cluster-div false

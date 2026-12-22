@@ -212,7 +212,7 @@ fn finalize_asset_upsert_inputs(
             cfg.get_f64("core_min_day_volume_usdc", 2_000_000.0)
                 .max(0.0),
             cfg.get_f64("event_min_day_volume_usdc", 500_000.0).max(0.0),
-            cfg.get_f64("core_min_open_interest_usdc", 250_000.0)
+            cfg.get_f64("core_min_open_interest_usdc", 5_000_000.0)
                 .max(0.0),
             cfg.get_f64("event_min_open_interest_usdc", 100_000.0)
                 .max(0.0),
@@ -1973,12 +1973,12 @@ mod tests {
                 500_000_000.0,
                 200_000_000.0,
             ),
-            ("ARB", 1.0, 1.0, 0.00001, 2_000_000.0, 250_000.0),
+            ("ARB", 1.0, 1.0, 0.00001, 2_000_000.0, 5_000_000.0),
             ("INJ", 25.0, 25.0, 0.00001, 1_200_000.0, 150_000.0),
             // High volume, OI below Mainnet $100k Event floor -> rejected
             ("LOWOIMAIN", 5.0, 5.0, 0.00001, 5_000_000.0, 99_000.0),
-            // Core volume, OI in [$100k, $250k) -> Event-only
-            ("MIDMAIN", 5.0, 5.0, 0.00001, 3_000_000.0, 150_000.0),
+            // Core volume, OI in [$100k, $5M) -> Event-only
+            ("MIDMAIN", 5.0, 5.0, 0.00001, 3_000_000.0, 4_000_000.0),
             // Testnet-grade volume/OI must NOT qualify on Mainnet even in a tiny universe
             ("THINMAIN", 2.0, 2.0, 0.00001, 50_000.0, 50_000.0),
         ]);
@@ -2413,7 +2413,7 @@ mod tests {
         assert!(by_coin["kPEPE"].is_core_eligible);
         assert!(by_coin["kPEPE"].is_event_eligible);
 
-        // Part 2: Symmetric Event-only hysteresis on Mainnet ($2M/$250k Core, $500k/$100k Event -> $375k/$75k Event exit)
+        // Part 2: Symmetric Event-only hysteresis on Mainnet ($2M/$5M Core, $500k/$100k Event -> $375k/$75k Event exit)
         let mut mainnet_cfg = ConfigMap::new();
         mainnet_cfg.insert("execution_mode", "LIVE");
         mainnet_cfg.insert("eligibility_exit_hysteresis_mult", "0.75");

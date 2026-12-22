@@ -23,6 +23,8 @@ pub struct StopEvaluationInput {
     pub held_duration_ms: Option<i64>,
     #[serde(default)]
     pub entry_r0: Option<f64>,
+    #[serde(default)]
+    pub is_chop_regime: bool,
 }
 
 /// Result of a 1-second protective stop ratchet & take-profit evaluation on an `OPEN` position.
@@ -178,6 +180,47 @@ pub fn resolve_stop_distance(
     capped_dist.max(min_stop_dist)
 }
 
+/// Returns `true` when the macro regime label is a chop/rotational regime
+/// (`DEFENSIVE_CHOP` or `NEUTRAL_ROTATION`) eligible for the chop-regime profit-lock ratchet.
+pub fn is_chop_profit_lock_regime(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_uppercase().as_str(),
+        "DEFENSIVE_CHOP" | "NEUTRAL_ROTATION"
+    )
+}
+
+/// Computes the effective initial protective stop distance in price units, decoupling to the hard
+/// catastrophe floor (`catastrophe_stop_pct`, clamped to `[0.15, 0.50]`) on directional crypto
+/// sleeves when `signal_first_catastrophe_stop_enabled` is `true`, while always preserving at
+/// least the canonical ATR stop distance `r0`.
+pub fn resolve_catastrophe_stop_distance(
+    reference_price: f64,
+    atr_opt: Option<f64>,
+    tick_size: f64,
+    limits: &RiskLimitsConfig,
+) -> f64 {
+    let r0 = resolve_stop_distance(reference_price, atr_opt, tick_size, limits);
+    if limits.signal_first_catastrophe_stop_enabled
+        && !limits.is_carry_pair_mode
+        && !limits.is_tradfi_sleeve_mode
+        && !limits.allow_sub_1r_tp
+    {
+        let ref_px = if reference_price.is_finite() {
+            reference_price.max(1e-8)
+        } else {
+            1.0
+        };
+        let cat_pct = if limits.catastrophe_stop_pct.is_finite() {
+            limits.catastrophe_stop_pct.clamp(0.15, 0.50)
+        } else {
+            0.30
+        };
+        (ref_px * cat_pct).max(r0)
+    } else {
+        r0
+    }
+}
+
 /// Computes the effective take-profit distance in price units given `reference_price`, optional `atr_value`, and `RiskLimitsConfig`.
 pub fn resolve_take_profit_distance(
     reference_price: f64,
@@ -229,6 +272,33 @@ pub fn resolve_take_profit_distance(
     capped_dist.max(min_tp_dist).max(stop_floor)
 }
 
+/// Computes `(initial_protective_stop_px, canonical_r0)` for a newly placed `WORKING` or newly
+/// filled `OPEN` position.
+///
+/// When `signal_first_catastrophe_stop_enabled` is `true` on directional crypto sleeves,
+/// `initial_protective_stop_px` uses [`resolve_catastrophe_stop_distance`] while `canonical_r0`
+/// preserves the canonical ATR stop distance from [`resolve_stop_distance`] for Chandelier
+/// trailing, breakeven thresholds, and portfolio heat accounting.
+pub fn compute_initial_protective_stop_and_r0(
+    side: OrderSide,
+    entry_price: f64,
+    atr_opt: Option<f64>,
+    tick_size: f64,
+    limits: &RiskLimitsConfig,
+) -> (f64, f64) {
+    if !entry_price.is_finite() || entry_price <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let canonical_r0 = resolve_stop_distance(entry_price, atr_opt, tick_size, limits);
+    let dist = resolve_catastrophe_stop_distance(entry_price, atr_opt, tick_size, limits);
+    let step = tick_step(tick_size);
+    let stop_px = match side {
+        OrderSide::Long => round_to_tick((entry_price - dist).max(step), tick_size, true),
+        OrderSide::Short => round_to_tick(entry_price + dist, tick_size, false),
+    };
+    (stop_px, canonical_r0)
+}
+
 /// Computes the initial protective stop price for a newly placed `WORKING` or newly filled `OPEN` position.
 pub fn compute_initial_protective_stop(
     side: OrderSide,
@@ -237,15 +307,7 @@ pub fn compute_initial_protective_stop(
     tick_size: f64,
     limits: &RiskLimitsConfig,
 ) -> f64 {
-    if !entry_price.is_finite() || entry_price <= 0.0 {
-        return 0.0;
-    }
-    let dist = resolve_stop_distance(entry_price, atr_opt, tick_size, limits);
-    let step = tick_step(tick_size);
-    match side {
-        OrderSide::Long => round_to_tick((entry_price - dist).max(step), tick_size, true),
-        OrderSide::Short => round_to_tick(entry_price + dist, tick_size, false),
-    }
+    compute_initial_protective_stop_and_r0(side, entry_price, atr_opt, tick_size, limits).0
 }
 
 /// Computes the initial take-profit target price for a newly placed `WORKING` or newly filled `OPEN` position.
@@ -337,6 +399,7 @@ pub fn evaluate_1s_protective_stop(
         check_tp: false,
         held_duration_ms: None,
         entry_r0: None,
+        is_chop_regime: false,
     };
     evaluate_1s_position_lifecycle(&input, limits)
 }
@@ -370,6 +433,7 @@ pub fn evaluate_1s_position_tpsl(
         check_tp: true,
         held_duration_ms: None,
         entry_r0: None,
+        is_chop_regime: false,
     };
     evaluate_1s_position_lifecycle(&input, limits)
 }
@@ -651,6 +715,35 @@ pub fn evaluate_1s_position_lifecycle_with_partial(
             .min(limits.profit_lock_tier3_trigger_pct * 0.75);
         pct_lock_floor = pct_lock_floor.max(entry_price * floor_frac);
         pct_trail_cap = pct_trail_cap.min(0.45);
+    }
+    if limits.chop_profit_lock_enabled
+        && input.is_chop_regime
+        && !limits.is_carry_pair_mode
+        && !limits.is_tradfi_sleeve_mode
+        && !limits.allow_sub_1r_tp
+    {
+        let chop_mfe_pct = if limits.chop_profit_lock_mfe_pct.is_finite() {
+            limits.chop_profit_lock_mfe_pct.clamp(0.03, 0.50)
+        } else {
+            0.10
+        };
+        if excursion + entry_price * 1e-12 >= entry_price * chop_mfe_pct {
+            let pullback_ratio = if limits.chop_profit_lock_pullback_ratio.is_finite() {
+                limits.chop_profit_lock_pullback_ratio.clamp(0.15, 0.80)
+            } else {
+                0.40
+            };
+            let min_floor_pct = if limits.chop_profit_lock_min_floor_pct.is_finite() {
+                limits.chop_profit_lock_min_floor_pct.clamp(0.005, 0.20)
+            } else {
+                0.02
+            };
+            let keep_frac = (1.0 - pullback_ratio).max(0.10);
+            let min_floor = entry_price * min_floor_pct;
+            let chop_lock = (excursion * keep_frac).max(min_floor);
+            pct_lock_floor = pct_lock_floor.max(chop_lock);
+            pct_trail_cap = pct_trail_cap.min(0.60);
+        }
     }
 
     let tier_params = if limits.is_carry_pair_mode {
@@ -1458,6 +1551,7 @@ mod tests {
                     check_tp: true,
                     held_duration_ms: Some(1_000_000),
                     entry_r0: None,
+                    is_chop_regime: false,
                 },
                 &limits,
             );
@@ -1482,6 +1576,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_000_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1504,6 +1599,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_000_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1527,6 +1623,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(18_000_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1548,6 +1645,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(43_200_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1574,6 +1672,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(43_200_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1600,6 +1699,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(43_200_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1620,6 +1720,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(43_200_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1644,6 +1745,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(86_400_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &disabled_limits,
         );
@@ -1671,6 +1773,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(43_200_000),
                 entry_r0: Some(4.40),
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1695,6 +1798,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(43_200_000),
                 entry_r0: None,
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1722,6 +1826,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(4.40),
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1743,6 +1848,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(4.40),
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -1821,6 +1927,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_800_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &stag_strict_limits,
         );
@@ -1849,6 +1956,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(43_200_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &stag_strict_limits,
         );
@@ -1878,6 +1986,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(600_000),
                 entry_r0: Some(3.00),
+                is_chop_regime: false,
             },
             &unfloored_limits,
         );
@@ -1898,6 +2007,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(600_000),
                 entry_r0: Some(3.00),
+                is_chop_regime: false,
             },
             &capped_limits,
         );
@@ -1922,6 +2032,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(600_000),
                 entry_r0: Some(1.50),
+                is_chop_regime: false,
             },
             &capped_limits,
         );
@@ -1942,6 +2053,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(600_000),
                 entry_r0: Some(1.50),
+                is_chop_regime: false,
             },
             &capped_limits,
         );
@@ -1964,6 +2076,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(600_000),
                 entry_r0: Some(1.50),
+                is_chop_regime: false,
             },
             &capped_limits,
         );
@@ -2062,6 +2175,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_800_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &tiered_limits,
         );
@@ -2084,6 +2198,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &tiered_limits,
         );
@@ -2105,6 +2220,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &tiered_limits,
         );
@@ -2127,6 +2243,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(5_400_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &tiered_limits,
         );
@@ -2148,6 +2265,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(5_400_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &tiered_limits,
         );
@@ -2172,6 +2290,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(5.50),
+                is_chop_regime: false,
             },
             &tiered_limits,
         );
@@ -2202,6 +2321,7 @@ mod tests {
             check_tp: true,
             held_duration_ms: Some(3_600_000),
             entry_r0: Some(4.40),
+            is_chop_regime: false,
         }
     }
 
@@ -2436,6 +2556,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(120 * 3_600_000),
                 entry_r0: Some(6.00),
+                is_chop_regime: false,
             },
             &carry,
             false,
@@ -2462,6 +2583,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(4 * 3_600_000),
                 entry_r0: Some(6.00),
+                is_chop_regime: false,
             },
             &carry,
             false,
@@ -2489,6 +2611,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(4 * 3_600_000),
                 entry_r0: Some(6.00),
+                is_chop_regime: false,
             },
             &carry,
             false,
@@ -2515,6 +2638,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_800_000),
                 entry_r0: Some(6.00),
+                is_chop_regime: false,
             },
             &carry,
             false,
@@ -2541,6 +2665,7 @@ mod tests {
                 check_tp: false,
                 held_duration_ms: Some(120 * 3_600_000),
                 entry_r0: Some(4.40),
+                is_chop_regime: false,
             },
             &RiskLimitsConfig::default(),
             false,
@@ -2590,6 +2715,7 @@ mod tests {
                     check_tp: true,
                     held_duration_ms: Some(1_800_000),
                     entry_r0: Some(4.40),
+                    is_chop_regime: false,
                 },
                 &limits,
             );
@@ -2616,6 +2742,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_800_000),
                 entry_r0: Some(4.40),
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -2637,6 +2764,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_800_000),
                 entry_r0: Some(4.40),
+                is_chop_regime: false,
             },
             &limits,
         );
@@ -2663,6 +2791,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_800_000),
                 entry_r0: Some(4.40),
+                is_chop_regime: false,
             },
             &nan_be,
         );
@@ -3104,6 +3233,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(48 * 3_600_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &tradfi_wide,
             false,
@@ -3127,6 +3257,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(72 * 3_600_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &tradfi_wide,
         );
@@ -3199,6 +3330,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(r0),
+                is_chop_regime: false,
             },
             &tradfi,
             false,
@@ -3221,6 +3353,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(r0),
+                is_chop_regime: false,
             },
             &tradfi,
             false,
@@ -3250,6 +3383,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &tradfi_capped_be,
             false,
@@ -3278,6 +3412,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(3_600_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &crypto_capped_be,
             false,
@@ -3303,6 +3438,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(24 * 3_600_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &tradfi,
         );
@@ -3323,6 +3459,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(36 * 3_600_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &tradfi,
         );
@@ -3347,6 +3484,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(36 * 3_600_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &tradfi,
         );
@@ -3368,6 +3506,7 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(1_800_000),
                 entry_r0: Some(1.00),
+                is_chop_regime: false,
             },
             &tradfi,
         );
@@ -3415,10 +3554,525 @@ mod tests {
                 check_tp: true,
                 held_duration_ms: Some(600_000),
                 entry_r0: Some(0.80),
+                is_chop_regime: false,
             },
             &crypto,
         );
         assert!(stop_out.triggered);
         assert_eq!(stop_out.cooldown_duration_ms, 1_800_000);
+    }
+
+    #[test]
+    fn test_is_chop_profit_lock_regime_labels() {
+        assert!(crate::is_chop_profit_lock_regime("DEFENSIVE_CHOP"));
+        assert!(crate::is_chop_profit_lock_regime("NEUTRAL_ROTATION"));
+        assert!(is_chop_profit_lock_regime("  defensive_chop "));
+        assert!(is_chop_profit_lock_regime("Neutral_Rotation"));
+        assert!(!is_chop_profit_lock_regime("BULL_EXPANSION"));
+        assert!(!is_chop_profit_lock_regime("BEAR_CONTRACTION"));
+        assert!(!is_chop_profit_lock_regime("ROTATIONAL_CHOP"));
+        assert!(!is_chop_profit_lock_regime(""));
+    }
+
+    #[test]
+    fn test_v320_chop_profit_lock_arms_only_in_chop_regimes_and_isolates_s4_s5() {
+        // v3 MedS1 wide crypto parameters: 5.0*ATR SL (15% on ATR=3.0), 1.50R BE (capped at 15% = $15),
+        // no legacy tier2/tier3 locks; chop profit lock enabled at >=10% MFE with 40% pullback (locks 60% of MFE).
+        let chop_limits = RiskLimitsConfig {
+            protective_stop_atr_mult: 5.0,
+            protective_stop_default_pct: 0.15,
+            max_protective_stop_pct: 0.0,
+            take_profit_atr_mult: 12.0,
+            take_profit_default_pct: 0.50,
+            max_take_profit_pct: 0.0,
+            breakeven_trigger_r: 1.50,
+            breakeven_trigger_max_pct: 0.15,
+            stagnation_time_stop_hours: 0.0,
+            partial_tp_1r_enabled: false,
+            chop_profit_lock_enabled: true,
+            chop_profit_lock_mfe_pct: 0.10,
+            chop_profit_lock_pullback_ratio: 0.40,
+            chop_profit_lock_min_floor_pct: 0.02,
+            ..RiskLimitsConfig::default()
+        };
+
+        // 1. Below 10% MFE (+9.5%) in DEFENSIVE_CHOP -> does NOT arm
+        let below_mfe = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 109.50,
+                quantity: 1.0,
+                current_stop_px: 85.00,
+                current_tp_px: 136.00,
+                highest_price_seen: 109.50,
+                lowest_price_seen: 99.50,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(15.00),
+                is_chop_regime: is_chop_profit_lock_regime("DEFENSIVE_CHOP"),
+            },
+            &chop_limits,
+        );
+        assert!(!below_mfe.triggered);
+        assert!(!below_mfe.stop_ratcheted);
+        assert_eq!(below_mfe.new_protective_stop_px, 85.00);
+
+        // 2. At >= 10% MFE (+10.0%) in DEFENSIVE_CHOP and NEUTRAL_ROTATION -> locks 60% of MFE = +6.0% (106.00 LONG / 94.00 SHORT)
+        for regime in ["DEFENSIVE_CHOP", "NEUTRAL_ROTATION"] {
+            let is_chop = is_chop_profit_lock_regime(regime);
+            assert!(is_chop);
+            let long_lock = evaluate_1s_position_lifecycle(
+                &StopEvaluationInput {
+                    side: OrderSide::Long,
+                    entry_price: 100.0,
+                    mark_price: 110.00,
+                    quantity: 1.0,
+                    current_stop_px: 85.00,
+                    current_tp_px: 136.00,
+                    highest_price_seen: 110.00,
+                    lowest_price_seen: 99.50,
+                    atr_opt: Some(3.0),
+                    tick_size: 0.01,
+                    check_tp: true,
+                    held_duration_ms: Some(14_400_000),
+                    entry_r0: Some(15.00),
+                    is_chop_regime: is_chop,
+                },
+                &chop_limits,
+            );
+            assert!(!long_lock.triggered);
+            assert!(long_lock.stop_ratcheted, "should arm in {regime}");
+            assert!(
+                (long_lock.new_protective_stop_px - 106.00).abs() < 1e-9,
+                "expected 106.00 lock in {regime}, got {}",
+                long_lock.new_protective_stop_px
+            );
+
+            let short_lock = evaluate_1s_position_lifecycle(
+                &StopEvaluationInput {
+                    side: OrderSide::Short,
+                    entry_price: 100.0,
+                    mark_price: 90.00,
+                    quantity: 1.0,
+                    current_stop_px: 115.00,
+                    current_tp_px: 64.00,
+                    highest_price_seen: 100.50,
+                    lowest_price_seen: 90.00,
+                    atr_opt: Some(3.0),
+                    tick_size: 0.01,
+                    check_tp: true,
+                    held_duration_ms: Some(14_400_000),
+                    entry_r0: Some(15.00),
+                    is_chop_regime: is_chop,
+                },
+                &chop_limits,
+            );
+            assert!(!short_lock.triggered);
+            assert!(short_lock.stop_ratcheted, "should arm SHORT in {regime}");
+            assert!(
+                (short_lock.new_protective_stop_px - 94.00).abs() < 1e-9,
+                "expected 94.00 SHORT lock in {regime}, got {}",
+                short_lock.new_protective_stop_px
+            );
+        }
+
+        // 3. Pullback to 105.95 after lock triggers PROTECTIVE_STOP_LONG in profit
+        let pullback_hit = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 105.95,
+                quantity: 1.0,
+                current_stop_px: 106.00,
+                current_tp_px: 136.00,
+                highest_price_seen: 110.00,
+                lowest_price_seen: 99.50,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(28_800_000),
+                entry_r0: Some(15.00),
+                is_chop_regime: true,
+            },
+            &chop_limits,
+        );
+        assert!(pullback_hit.triggered);
+        assert_eq!(
+            pullback_hit.exit_reason.as_deref(),
+            Some("PROTECTIVE_STOP_LONG")
+        );
+
+        // 4. Min floor dominance: MFE=10%, pullback_ratio=0.80 (keep=20% -> 2.0%), min_floor_pct=0.05 -> locks +5.0%
+        let floor_limits = RiskLimitsConfig {
+            chop_profit_lock_pullback_ratio: 0.80,
+            chop_profit_lock_min_floor_pct: 0.05,
+            ..chop_limits.clone()
+        };
+        let floor_eval = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 110.00,
+                quantity: 1.0,
+                current_stop_px: 85.00,
+                current_tp_px: 136.00,
+                highest_price_seen: 110.00,
+                lowest_price_seen: 99.50,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(15.00),
+                is_chop_regime: true,
+            },
+            &floor_limits,
+        );
+        assert!(floor_eval.stop_ratcheted);
+        assert!((floor_eval.new_protective_stop_px - 105.00).abs() < 1e-9);
+
+        // 5. Does NOT arm in BULL_EXPANSION / BEAR_CONTRACTION
+        for trend_regime in ["BULL_EXPANSION", "BEAR_CONTRACTION"] {
+            let trend_eval = evaluate_1s_position_lifecycle(
+                &StopEvaluationInput {
+                    side: OrderSide::Long,
+                    entry_price: 100.0,
+                    mark_price: 110.00,
+                    quantity: 1.0,
+                    current_stop_px: 85.00,
+                    current_tp_px: 136.00,
+                    highest_price_seen: 110.00,
+                    lowest_price_seen: 99.50,
+                    atr_opt: Some(3.0),
+                    tick_size: 0.01,
+                    check_tp: true,
+                    held_duration_ms: Some(14_400_000),
+                    entry_r0: Some(15.00),
+                    is_chop_regime: is_chop_profit_lock_regime(trend_regime),
+                },
+                &chop_limits,
+            );
+            assert!(
+                !trend_eval.stop_ratcheted,
+                "chop profit lock must NOT arm in {trend_regime}"
+            );
+            assert_eq!(trend_eval.new_protective_stop_px, 85.00);
+        }
+
+        // 6. Does NOT arm when chop_profit_lock_enabled == false
+        let disabled = RiskLimitsConfig {
+            chop_profit_lock_enabled: false,
+            ..chop_limits.clone()
+        };
+        let disabled_eval = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 110.00,
+                quantity: 1.0,
+                current_stop_px: 85.00,
+                current_tp_px: 136.00,
+                highest_price_seen: 110.00,
+                lowest_price_seen: 99.50,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(15.00),
+                is_chop_regime: true,
+            },
+            &disabled,
+        );
+        assert!(!disabled_eval.stop_ratcheted);
+        assert_eq!(disabled_eval.new_protective_stop_px, 85.00);
+
+        // 7. S4 (carry pair) and S5 (TradFi) isolation — even if chop_profit_lock_enabled is forced true
+        let mut s4_forced = chop_limits.for_carry_pair();
+        assert!(!s4_forced.chop_profit_lock_enabled);
+        s4_forced.chop_profit_lock_enabled = true;
+        let s4_eval = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 112.00,
+                quantity: 1.0,
+                current_stop_px: 94.00,
+                current_tp_px: 0.0,
+                highest_price_seen: 112.00,
+                lowest_price_seen: 99.50,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(6.00),
+                is_chop_regime: true,
+            },
+            &s4_forced,
+        );
+        assert!(!s4_eval.stop_ratcheted);
+        assert_eq!(s4_eval.new_protective_stop_px, 94.00);
+
+        let mut s5_forced = chop_limits.for_tradfi_sleeve();
+        assert!(!s5_forced.chop_profit_lock_enabled);
+        s5_forced.chop_profit_lock_enabled = true;
+        let s5_eval = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 110.00,
+                quantity: 1.0,
+                current_stop_px: 85.00,
+                current_tp_px: 136.00,
+                highest_price_seen: 110.00,
+                lowest_price_seen: 99.50,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(15.00),
+                is_chop_regime: true,
+            },
+            &s5_forced,
+        );
+        assert!(!s5_eval.stop_ratcheted);
+        assert_eq!(s5_eval.new_protective_stop_px, 85.00);
+
+        // 8. StopEvaluationInput serde backward compatibility (is_chop_regime defaults to false)
+        let sample = StopEvaluationInput {
+            side: OrderSide::Long,
+            entry_price: 100.0,
+            mark_price: 110.0,
+            quantity: 1.0,
+            current_stop_px: 85.0,
+            current_tp_px: 136.0,
+            highest_price_seen: 110.0,
+            lowest_price_seen: 99.5,
+            atr_opt: Some(3.0),
+            tick_size: 0.01,
+            check_tp: true,
+            held_duration_ms: Some(1_000),
+            entry_r0: Some(15.0),
+            is_chop_regime: true,
+        };
+        let mut json = serde_json::to_value(sample).unwrap();
+        assert!(json
+            .as_object_mut()
+            .unwrap()
+            .remove("is_chop_regime")
+            .is_some());
+        let parsed: StopEvaluationInput = serde_json::from_value(json).unwrap();
+        assert!(!parsed.is_chop_regime);
+    }
+
+    #[test]
+    fn test_v320_signal_first_catastrophe_stop_preserves_r0_tp_and_ratchets() {
+        let cat_limits = RiskLimitsConfig {
+            protective_stop_atr_mult: 5.0,
+            protective_stop_default_pct: 0.15,
+            max_protective_stop_pct: 0.0,
+            take_profit_atr_mult: 12.0,
+            take_profit_default_pct: 0.50,
+            max_take_profit_pct: 0.0,
+            breakeven_trigger_r: 1.50,
+            breakeven_trigger_max_pct: 0.15,
+            stagnation_time_stop_hours: 0.0,
+            partial_tp_1r_enabled: false,
+            chop_profit_lock_enabled: true,
+            chop_profit_lock_mfe_pct: 0.10,
+            chop_profit_lock_pullback_ratio: 0.40,
+            chop_profit_lock_min_floor_pct: 0.02,
+            signal_first_catastrophe_stop_enabled: true,
+            catastrophe_stop_pct: 0.30,
+            ..RiskLimitsConfig::default()
+        };
+
+        // 1. Entry=100, ATR=3.0 => canonical r0 = 5.0 * 3.0 = 15.0; catastrophe dist = 30.0 (30%)
+        let r0 = resolve_stop_distance(100.0, Some(3.0), 0.01, &cat_limits);
+        let cat_dist =
+            crate::resolve_catastrophe_stop_distance(100.0, Some(3.0), 0.01, &cat_limits);
+        assert!((r0 - 15.0).abs() < 1e-9);
+        assert!((cat_dist - 30.0).abs() < 1e-9);
+
+        let (long_sl, long_r0) = crate::compute_initial_protective_stop_and_r0(
+            OrderSide::Long,
+            100.0,
+            Some(3.0),
+            0.01,
+            &cat_limits,
+        );
+        let (short_sl, short_r0) = compute_initial_protective_stop_and_r0(
+            OrderSide::Short,
+            100.0,
+            Some(3.0),
+            0.01,
+            &cat_limits,
+        );
+        assert!((long_sl - 70.00).abs() < 1e-9);
+        assert!((long_r0 - 15.00).abs() < 1e-9);
+        assert!((short_sl - 130.00).abs() < 1e-9);
+        assert!((short_r0 - 15.00).abs() < 1e-9);
+        assert_eq!(
+            compute_initial_protective_stop(OrderSide::Long, 100.0, Some(3.0), 0.01, &cat_limits),
+            long_sl
+        );
+
+        // 2. TP is NOT inflated by catastrophe_stop_pct (12.0 * 3.0 = 36.0, not 1.25 * 30.0 = 37.5!)
+        let tp_dist = resolve_take_profit_distance(100.0, Some(3.0), 0.01, &cat_limits);
+        assert!(
+            (tp_dist - 36.0).abs() < 1e-9,
+            "TP must stay 36.0, got {tp_dist}"
+        );
+        let tp_px =
+            compute_initial_take_profit(OrderSide::Long, 100.0, Some(3.0), 0.01, &cat_limits);
+        assert!((tp_px - 136.00).abs() < 1e-9);
+
+        // 3. Extreme volatility where canonical r0 (40.0) > catastrophe_stop_pct (30.0) uses max(cat, r0) = 40.0
+        let (wide_sl, wide_r0) = compute_initial_protective_stop_and_r0(
+            OrderSide::Long,
+            100.0,
+            Some(8.0),
+            0.01,
+            &cat_limits,
+        );
+        assert!((wide_r0 - 40.0).abs() < 1e-9);
+        assert!((wide_sl - 60.0).abs() < 1e-9);
+
+        // 4. Disabled, S4 carry, S5 TradFi, and chop-RV all stay on canonical r0
+        let disabled = RiskLimitsConfig {
+            signal_first_catastrophe_stop_enabled: false,
+            ..cat_limits.clone()
+        };
+        assert!(
+            (resolve_catastrophe_stop_distance(100.0, Some(3.0), 0.01, &disabled) - 15.0).abs()
+                < 1e-9
+        );
+
+        let mut s4_forced = cat_limits.for_carry_pair();
+        assert!(!s4_forced.signal_first_catastrophe_stop_enabled);
+        s4_forced.signal_first_catastrophe_stop_enabled = true;
+        assert!(
+            (resolve_catastrophe_stop_distance(100.0, Some(3.0), 0.01, &s4_forced) - 6.0).abs()
+                < 1e-9
+        );
+
+        let mut s5_forced = cat_limits.for_tradfi_sleeve();
+        assert!(!s5_forced.signal_first_catastrophe_stop_enabled);
+        s5_forced.signal_first_catastrophe_stop_enabled = true;
+        assert!(
+            (resolve_catastrophe_stop_distance(100.0, Some(3.0), 0.01, &s5_forced) - 15.0).abs()
+                < 1e-9
+        );
+
+        let mut chop_rv_forced = cat_limits.for_chop_carry_rv();
+        assert!(!chop_rv_forced.signal_first_catastrophe_stop_enabled);
+        chop_rv_forced.signal_first_catastrophe_stop_enabled = true;
+        assert!(
+            (resolve_catastrophe_stop_distance(100.0, Some(3.0), 0.01, &chop_rv_forced) - 2.6)
+                .abs()
+                < 1e-9
+        );
+
+        // 5. Underwater dip to -20% (80.0) survives the -30% catastrophe floor (70.0), while -30.5% breaches it
+        let dip_survives = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 80.00,
+                quantity: 1.0,
+                current_stop_px: long_sl,
+                current_tp_px: tp_px,
+                highest_price_seen: 100.00,
+                lowest_price_seen: 80.00,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(long_r0),
+                is_chop_regime: false,
+            },
+            &cat_limits,
+        );
+        assert!(!dip_survives.triggered);
+        assert_eq!(dip_survives.new_protective_stop_px, 70.00);
+
+        let cat_breach = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 69.50,
+                quantity: 1.0,
+                current_stop_px: long_sl,
+                current_tp_px: tp_px,
+                highest_price_seen: 100.00,
+                lowest_price_seen: 69.50,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(long_r0),
+                is_chop_regime: false,
+            },
+            &cat_limits,
+        );
+        assert!(cat_breach.triggered);
+        assert_eq!(
+            cat_breach.exit_reason.as_deref(),
+            Some("PROTECTIVE_STOP_LONG")
+        );
+
+        // 6. From initial catastrophe floor (70.0), breakeven/Chandelier ratchet at +15% (1.0*r0) in BULL_EXPANSION
+        //    ratchets cleanly above entry using canonical r0 (15.0 -> 0.45*r0 = +6.75 -> 106.75)!
+        let be_ratchet = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 115.00,
+                quantity: 1.0,
+                current_stop_px: long_sl,
+                current_tp_px: tp_px,
+                highest_price_seen: 115.00,
+                lowest_price_seen: 98.00,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(long_r0),
+                is_chop_regime: false,
+            },
+            &cat_limits,
+        );
+        assert!(!be_ratchet.triggered);
+        assert!(be_ratchet.stop_ratcheted);
+        assert!(
+            (be_ratchet.new_protective_stop_px - 106.75).abs() < 1e-9,
+            "expected Chandelier 1.0R lock at 106.75 from catastrophe floor, got {}",
+            be_ratchet.new_protective_stop_px
+        );
+
+        // 7. From initial catastrophe floor (70.0), chop profit lock at +10% MFE in DEFENSIVE_CHOP ratchets to 106.00!
+        let chop_ratchet = evaluate_1s_position_lifecycle(
+            &StopEvaluationInput {
+                side: OrderSide::Long,
+                entry_price: 100.0,
+                mark_price: 110.00,
+                quantity: 1.0,
+                current_stop_px: long_sl,
+                current_tp_px: tp_px,
+                highest_price_seen: 110.00,
+                lowest_price_seen: 98.00,
+                atr_opt: Some(3.0),
+                tick_size: 0.01,
+                check_tp: true,
+                held_duration_ms: Some(14_400_000),
+                entry_r0: Some(long_r0),
+                is_chop_regime: true,
+            },
+            &cat_limits,
+        );
+        assert!(!chop_ratchet.triggered);
+        assert!(chop_ratchet.stop_ratcheted);
+        assert!((chop_ratchet.new_protective_stop_px - 106.00).abs() < 1e-9);
     }
 }
