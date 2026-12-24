@@ -605,7 +605,7 @@ pub fn evaluate_carry_sleeve_legs_with_corr(
             .iter()
             .filter(|(id, _)| *id != asset_id)
             .fold((0.0, 0usize), |(s, c), (_, f)| (s + f, c + 1));
-        (count > 0).then(|| sum / count as f64)
+        (count > 0).then_some(sum / count as f64)
     };
 
     let leftovers: Vec<(HeldLeg, bool)> = held_longs
