@@ -82,6 +82,9 @@ jobs:
         run: |
           bash -n deploy/bootstrap_vm.sh
           bash -n deploy/upgrade_vm.sh
+          bash -n deploy/install_oci.sh
+          bash -n deploy/upgrade_oci.sh
+          bash -n deploy/migrate_oci.sh
       - name: Provision MariaDB CI User & Test Database Grants
         run: |
           sudo apt-get update -qq

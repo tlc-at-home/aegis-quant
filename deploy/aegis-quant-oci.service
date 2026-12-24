@@ -1,0 +1,50 @@
+[Unit]
+Description=Aegis Quant Autonomous Web3 DEX Quantitative Trading Platform (OCI)
+After=network-online.target mariadb.service time-sync.target
+Wants=network-online.target mariadb.service time-sync.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=aegis
+Group=aegis
+WorkingDirectory=/var/lib/aegis-quant
+Environment="AEGIS_ROOT=/var/lib/aegis-quant"
+Environment="RUST_LOG=info"
+# /etc/aegis-quant/aegis-quant.env MUST have 0600 root:root permissions and hold AEGIS_DB_URL=...
+EnvironmentFile=/etc/aegis-quant/aegis-quant.env
+LoadCredential=aegis_master_key:/var/lib/aegis-quant/data/.aegis_master_key
+ExecStart=/opt/aegis-quant/bin/aegis-quant --db /var/lib/aegis-quant/data/aegis_quant.db --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+LimitNOFILE=65535
+
+# Systemd Service Hardening
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aegis-quant/data -/var/log/aegis-quant -/var/lib/mysql/mysql.sock -/run/mysqld/mysqld.sock
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
