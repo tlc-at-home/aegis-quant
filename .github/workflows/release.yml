@@ -84,8 +84,7 @@ jobs:
 
           output = subprocess.check_output(
               ["readelf", "--version-info", "target/release/aegis-quant"],
-              text=True,
-          )
+          ).decode("utf-8", "replace")
           versions = sorted(
               {
                   (int(m.group(1)), int(m.group(2)))
@@ -96,11 +95,15 @@ jobs:
               raise SystemExit(
                   "ERROR: No GLIBC_X.Y symbol versions detected in target/release/aegis-quant"
               )
-          print("Detected GLIBC symbol versions:", [f"{maj}.{min_}" for maj, min_ in versions])
+          print(
+              "Detected GLIBC symbol versions:",
+              ["{}.{}".format(maj, min_) for maj, min_ in versions],
+          )
           incompatible = [v for v in versions if v > (2, 28)]
           if incompatible:
+              bad = ["{}.{}".format(maj, min_) for maj, min_ in incompatible]
               print(
-                  f"ERROR: Found GLIBC symbol version(s) > 2.28: {[f'{maj}.{min_}' for maj, min_ in incompatible]}",
+                  "ERROR: Found GLIBC symbol version(s) > 2.28: {}".format(bad),
                   file=sys.stderr,
               )
               sys.exit(1)
