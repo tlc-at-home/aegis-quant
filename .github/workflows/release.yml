@@ -35,6 +35,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container:
       image: almalinux:8
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_TERM_COLOR: always
       TAG: ${{ inputs.tag || github.ref_name }}
@@ -68,7 +71,7 @@ jobs:
           fi
 
       - name: Build release binary
-        run: cargo build --release --bin aegis-quant --locked
+        run: CARGO_TARGET_DIR="$PWD/target" cargo build --release --bin aegis-quant --locked
 
       - name: Verify binary execution and GLIBC <= 2.28 compatibility
         run: |
@@ -161,6 +164,9 @@ jobs:
     name: Publish GitHub Release Assets
     needs: build
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
