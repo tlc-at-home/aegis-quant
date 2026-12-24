@@ -30,7 +30,7 @@ MARIADB_RPM_GPG_PATH="/etc/pki/rpm-gpg/MariaDB-Server-GPG-KEY"
 MARIADB_APT_KEYRING="/usr/share/keyrings/mariadb-keyring.gpg"
 MARIADB_GPG_FPR="177F4010FE56CA3336300305F1656F24C74CD1D8"
 
-VERSION="${VERSION:-latest}"
+AEGIS_VERSION="${AEGIS_VERSION:-latest}"
 VERSION_EXPLICIT=0
 TARBALL_PATH=""
 SHA256_FILE=""
@@ -67,7 +67,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
             require_arg_value "$1" "${2:-}"
-            VERSION="$2"
+            AEGIS_VERSION="$2"
             VERSION_EXPLICIT=1
             shift 2
             ;;
@@ -115,8 +115,8 @@ if ! [[ "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     echo "ERROR: Invalid --repo '${REPO}' (expected owner/repo)" >&2
     exit 2
 fi
-if ! [[ "${VERSION}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "ERROR: Invalid --version '${VERSION}'" >&2
+if ! [[ "${AEGIS_VERSION}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "ERROR: Invalid --version '${AEGIS_VERSION}'" >&2
     exit 2
 fi
 if ! [[ "${MARIADB_VERSION}" =~ ^[0-9]+\.[0-9]+$ ]]; then
@@ -150,7 +150,11 @@ fi
 
 TMP_WORK_DIR="$(mktemp -d)"
 chmod 0700 "${TMP_WORK_DIR}"
+MARIADB_VALIDATE_DIR=""
 cleanup() {
+    if [ -n "${MARIADB_VALIDATE_DIR:-}" ] && [ -d "${MARIADB_VALIDATE_DIR}" ]; then
+        ${SUDO} rm -rf "${MARIADB_VALIDATE_DIR}" || true
+    fi
     if [ -n "${TMP_WORK_DIR:-}" ] && [ -d "${TMP_WORK_DIR}" ]; then
         rm -rf "${TMP_WORK_DIR}"
     fi
@@ -167,12 +171,13 @@ if [ ! -r /etc/os-release ]; then
     exit 1
 fi
 # shellcheck disable=SC1091
-source /etc/os-release
-
-OS_ID="${ID:-unknown}"
-OS_ID_LIKE="${ID_LIKE:-}"
-OS_VERSION_ID="${VERSION_ID:-}"
-OS_CODENAME="${VERSION_CODENAME:-}"
+OS_ID="$( (set +u; source /etc/os-release; printf '%s' "${ID:-unknown}") )"
+# shellcheck disable=SC1091
+OS_ID_LIKE="$( (set +u; source /etc/os-release; printf '%s' "${ID_LIKE:-}") )"
+# shellcheck disable=SC1091
+OS_VERSION_ID="$( (set +u; source /etc/os-release; printf '%s' "${VERSION_ID:-}") )"
+# shellcheck disable=SC1091
+OS_CODENAME="$( (set +u; source /etc/os-release; printf '%s' "${VERSION_CODENAME:-}") )"
 OS_FAMILY=""
 EL_MAJOR=""
 
@@ -428,11 +433,20 @@ if [ -z "${mariadbd_bin}" ]; then
     exit 1
 fi
 
-if ${SUDO} "${mariadbd_bin}" --help --verbose 2>/dev/null | grep -q -- '--validate-config'; then
-    ${SUDO} "${mariadbd_bin}" --defaults-file="${MARIADB_CNF_PATH}" --validate-config
-else
-    ${SUDO} "${mariadbd_bin}" --defaults-file="${MARIADB_CNF_PATH}" --verbose --help >/dev/null
+MARIADB_VALIDATE_DIR="$(${SUDO} mktemp -d /tmp/aegis-mariadb-validate.XXXXXX)"
+${SUDO} chmod 0700 "${MARIADB_VALIDATE_DIR}"
+MARIADB_VALIDATE_USER_ARGS=()
+if id -u mysql >/dev/null 2>&1; then
+    MARIADB_VALIDATE_USER_ARGS=(--user=mysql)
+    ${SUDO} chown mysql:mysql "${MARIADB_VALIDATE_DIR}"
 fi
+if ${SUDO} "${mariadbd_bin}" --help --verbose 2>/dev/null | grep -q -- '--validate-config'; then
+    ${SUDO} "${mariadbd_bin}" --defaults-file="${MARIADB_CNF_PATH}" "${MARIADB_VALIDATE_USER_ARGS[@]}" --datadir="${MARIADB_VALIDATE_DIR}" --validate-config
+else
+    ${SUDO} "${mariadbd_bin}" --defaults-file="${MARIADB_CNF_PATH}" "${MARIADB_VALIDATE_USER_ARGS[@]}" --datadir="${MARIADB_VALIDATE_DIR}" --verbose --help >/dev/null
+fi
+${SUDO} rm -rf "${MARIADB_VALIDATE_DIR}"
+MARIADB_VALIDATE_DIR=""
 
 ${SUDO} mkdir -p "${SYSTEMD_DIR}/mariadb.service.d"
 ${SUDO} tee "${SYSTEMD_DIR}/mariadb.service.d/limits.conf" >/dev/null <<'EOF'
@@ -669,10 +683,10 @@ elif [ "${VERSION_EXPLICIT}" -eq 0 ] \
     echo "Installing from extracted release directory: ${BUNDLE_ROOT}"
     STAGE_DIR="${BUNDLE_ROOT}"
 else
-    if [ "${VERSION}" = "latest" ]; then
+    if [ "${AEGIS_VERSION}" = "latest" ]; then
         TAG="$(resolve_latest_tag "${REPO}")"
     else
-        TAG="${VERSION}"
+        TAG="${AEGIS_VERSION}"
     fi
     if ! [[ "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
         echo "ERROR: Resolved release tag '${TAG}' contains unsafe characters." >&2
