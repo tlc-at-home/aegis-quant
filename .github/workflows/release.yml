@@ -1,0 +1,220 @@
+name: Aegis Quant Release Pipeline
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach assets to (e.g. v3.2.0)'
+        required: true
+        type: string
+      ref:
+        description: 'Optional checkout ref override (branch, tag, or commit SHA)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux Release (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu
+            arch: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: almalinux:8
+    env:
+      CARGO_TERM_COLOR: always
+      TAG: ${{ inputs.tag || github.ref_name }}
+      ARCH: ${{ matrix.arch }}
+      TARGET_TRIPLE: ${{ matrix.target }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
+
+      - name: Install AlmaLinux 8 build tools and Rust stable
+        run: |
+          set -euo pipefail
+          dnf install -y --allowerasing \
+            gcc gcc-c++ make pkgconfig binutils curl tar gzip python3 perl-core findutils
+          dnf clean all
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify host toolchain matches target architecture
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          HOST_TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"
+          if [[ "${HOST_TARGET}" != "${TARGET_TRIPLE}" ]]; then
+            echo "ERROR: Expected host target ${TARGET_TRIPLE}, found ${HOST_TARGET}" >&2
+            exit 1
+          fi
+
+      - name: Build release binary
+        run: cargo build --release --bin aegis-quant --locked
+
+      - name: Verify binary execution and GLIBC <= 2.28 compatibility
+        run: |
+          set -euo pipefail
+          ./target/release/aegis-quant --version
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          output = subprocess.check_output(
+              ["readelf", "--version-info", "target/release/aegis-quant"],
+              text=True,
+          )
+          versions = sorted(
+              {
+                  (int(m.group(1)), int(m.group(2)))
+                  for m in re.finditer(r"GLIBC_(\d+)\.(\d+)", output)
+              }
+          )
+          if not versions:
+              raise SystemExit(
+                  "ERROR: No GLIBC_X.Y symbol versions detected in target/release/aegis-quant"
+              )
+          print("Detected GLIBC symbol versions:", [f"{maj}.{min_}" for maj, min_ in versions])
+          incompatible = [v for v in versions if v > (2, 28)]
+          if incompatible:
+              print(
+                  f"ERROR: Found GLIBC symbol version(s) > 2.28: {[f'{maj}.{min_}' for maj, min_ in incompatible]}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print("GLIBC compatibility check passed (max <= 2.28).")
+          PY
+
+      - name: Stage and package release tarball
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAG}" || "${TAG}" == */* ]]; then
+            echo "ERROR: Invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+
+          required_exec=(
+            "target/release/aegis-quant"
+            "deploy/install_oci.sh"
+            "deploy/upgrade_oci.sh"
+            "deploy/migrate_oci.sh"
+          )
+          required_data=(
+            "deploy/aegis-quant-oci.service"
+            "deploy/99-aegis-mariadb.cnf"
+            "sql/schema_v2_mariadb.sql"
+            "README.md"
+          )
+
+          for f in "${required_exec[@]}" "${required_data[@]}"; do
+            if [[ ! -f "${f}" ]]; then
+              echo "ERROR: Required release file is missing: ${f}" >&2
+              exit 1
+            fi
+          done
+
+          STAGE_NAME="aegis-quant-${TAG}-linux-${ARCH}"
+          TARBALL="${STAGE_NAME}.tar.gz"
+          rm -rf "dist" "${TARBALL}"
+          STAGE_DIR="dist/${STAGE_NAME}"
+
+          install -D -m 0755 "target/release/aegis-quant" "${STAGE_DIR}/bin/aegis-quant"
+          install -D -m 0755 "deploy/install_oci.sh" "${STAGE_DIR}/deploy/install_oci.sh"
+          install -D -m 0755 "deploy/upgrade_oci.sh" "${STAGE_DIR}/deploy/upgrade_oci.sh"
+          install -D -m 0755 "deploy/migrate_oci.sh" "${STAGE_DIR}/deploy/migrate_oci.sh"
+
+          install -D -m 0644 "deploy/aegis-quant-oci.service" "${STAGE_DIR}/deploy/aegis-quant-oci.service"
+          install -D -m 0644 "deploy/99-aegis-mariadb.cnf" "${STAGE_DIR}/deploy/99-aegis-mariadb.cnf"
+          install -D -m 0644 "sql/schema_v2_mariadb.sql" "${STAGE_DIR}/sql/schema_v2_mariadb.sql"
+          install -D -m 0644 "README.md" "${STAGE_DIR}/README.md"
+
+          tar -C dist -czf "${TARBALL}" "${STAGE_NAME}"
+          tar -tzf "${TARBALL}"
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-quant-linux-${{ matrix.arch }}
+          path: aegis-quant-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release Assets
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download release tarball artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Extract standalone install_oci.sh and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAG}" || "${TAG}" == */* ]]; then
+            echo "ERROR: Invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+
+          cd release-assets
+          ARM_TAR="aegis-quant-${TAG}-linux-aarch64.tar.gz"
+          X64_TAR="aegis-quant-${TAG}-linux-x86_64.tar.gz"
+
+          for f in "${ARM_TAR}" "${X64_TAR}"; do
+            if [[ ! -f "${f}" ]]; then
+              echo "ERROR: Missing downloaded tarball: ${f}" >&2
+              exit 1
+            fi
+          done
+
+          tar -xOzf "${ARM_TAR}" "aegis-quant-${TAG}-linux-aarch64/deploy/install_oci.sh" > install_oci.sh
+          chmod 0755 install_oci.sh
+          if [[ ! -s install_oci.sh ]]; then
+            echo "ERROR: Extracted install_oci.sh is empty" >&2
+            exit 1
+          fi
+
+          sha256sum "${ARM_TAR}" "${X64_TAR}" install_oci.sh > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Ensure GitHub Release exists and upload assets
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ARM_TAR="aegis-quant-${TAG}-linux-aarch64.tar.gz"
+          X64_TAR="aegis-quant-${TAG}-linux-x86_64.tar.gz"
+
+          gh release view "${TAG}" >/dev/null 2>&1 || \
+            gh release create "${TAG}" --title "${TAG}" --generate-notes
+
+          gh release upload "${TAG}" \
+            "${ARM_TAR}" \
+            "${X64_TAR}" \
+            install_oci.sh \
+            SHA256SUMS.txt \
+            --clobber

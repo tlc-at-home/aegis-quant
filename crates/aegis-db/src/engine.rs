@@ -39,6 +39,17 @@ pub const CANONICAL_TABLES: [&str; 11] = [
 
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+const LOCAL_MARIADB_SOCKET_CANDIDATES: [&str; 2] =
+    ["/var/lib/mysql/mysql.sock", "/run/mysqld/mysqld.sock"];
+
+fn select_existing_socket<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    candidates.iter().copied().find(|p| Path::new(p).exists())
+}
+
+fn detect_local_mariadb_socket() -> Option<&'static str> {
+    select_existing_socket(&LOCAL_MARIADB_SOCKET_CANDIDATES)
+}
+
 /// Authorization token required by [`DatabaseManager::reset_schema_destructive`] (`R14-H6`).
 #[derive(Debug, Clone)]
 pub struct DestructiveResetToken {
@@ -317,14 +328,13 @@ impl DatabaseManager {
             .pool_opts(pool_opts)
             .db_name(db_name.map(str::to_string));
 
-        let socket_path = Path::new("/var/lib/mysql/mysql.sock");
-        if socket_path.exists()
-            && matches!(
-                base_opts.get_ip_or_hostname().as_ref(),
-                "127.0.0.1" | "localhost"
-            )
-        {
-            builder = builder.socket(Some("/var/lib/mysql/mysql.sock"));
+        if matches!(
+            base_opts.get_ip_or_hostname().as_ref(),
+            "127.0.0.1" | "localhost"
+        ) {
+            if let Some(socket_path) = detect_local_mariadb_socket() {
+                builder = builder.socket(Some(socket_path));
+            }
         }
 
         Pool::new(builder)
@@ -1345,5 +1355,44 @@ mod tests {
             isolated_test_db_name(&root_opts, 12, 34, 5),
             "aegis_quant_test_12_34_5"
         );
+    }
+
+    #[test]
+    fn test_select_existing_socket_prefers_first_and_falls_back() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        assert_eq!(
+            LOCAL_MARIADB_SOCKET_CANDIDATES,
+            ["/var/lib/mysql/mysql.sock", "/run/mysqld/mysqld.sock"]
+        );
+
+        let seq = TEST_DB_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "aegis_socket_test_{}_{}_{}",
+            std::process::id(),
+            now_ms(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let first = dir.join("mysql.sock");
+        let second = dir.join("mysqld.sock");
+        let first_str = first.to_str().unwrap();
+        let second_str = second.to_str().unwrap();
+        let candidates = [first_str, second_str];
+
+        assert_eq!(select_existing_socket(&candidates), None);
+
+        fs::write(&second, b"").unwrap();
+        assert_eq!(select_existing_socket(&candidates), Some(second_str));
+
+        fs::write(&first, b"").unwrap();
+        assert_eq!(select_existing_socket(&candidates), Some(first_str));
     }
 }
