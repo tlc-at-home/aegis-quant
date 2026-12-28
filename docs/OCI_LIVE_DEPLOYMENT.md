@@ -1,6 +1,9 @@
 # Aegis Quant — OCI Live Deployment & Zero-Split-Brain Migration Runbook
 
-This runbook deploys **Aegis Quant** onto **Oracle Linux 10** (`aarch64` / `VM.Standard.A1.Flex`, or `x86_64`) using prebuilt `almalinux:8` release tarballs (`GLIBC <= 2.28`) and migrates state from an existing Fedora VM with zero split-brain risk.
+This runbook deploys **Aegis Quant** (binary version `3.2.0`; latest GitHub Release tag [`v3.2.3`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.3)) onto **Oracle Linux 10** (`aarch64` / `VM.Standard.A1.Flex`, or `x86_64`) using prebuilt `almalinux:8` release tarballs (`GLIBC <= 2.28`) and migrates state from an existing Fedora VM with zero split-brain risk.
+
+> [!NOTE]
+> `Cargo.toml` and `PLATFORM_VERSION` remain `3.2.0` because `v3.2.1`–`v3.2.3` were OCI packaging and CI pipeline releases. On `main` (post-`v3.2.3`), PR #19 fixed Oracle Linux 10.2 `os-release` sourcing, MariaDB `13.2` config validation, and SELinux `ReadWritePaths`; use `deploy/install_oci.sh` and `deploy/aegis-quant-oci.service` from `main` (or the next release after `v3.2.3`) on Oracle Linux 10.2.
 
 ---
 
@@ -17,8 +20,8 @@ The OCI host runs the compiled `aegis-quant` binary directly without installing 
 | Logs directory | `/var/log/aegis-quant` | `0750 aegis:aegis` | Service also logs to `journald` |
 | Environment file | `/etc/aegis-quant/aegis-quant.env` | `0600 root:root` | Stores `RUST_LOG=info`, `AEGIS_ROOT=/var/lib/aegis-quant`, and `AEGIS_DB_URL` |
 | MariaDB backups | `/var/backups/aegis-mariadb` | `0700 root:root` | Compressed daily `mariadb-dump` archives (`0600`, 14-day retention) |
-| MariaDB server | `13.2` default (`--mariadb-version` / `--use-distro-mariadb`) | `127.0.0.1:3306` | GPG-verified official MariaDB repo; auto-detected local Unix socket (`/var/lib/mysql/mysql.sock` or `/run/mysqld/mysqld.sock`); auto-tuned `innodb_buffer_pool_size` (`>= 10240 MiB` -> `2G`, `>= 5120` -> `1G`, `>= 2560` -> `512M`, else `256M`) |
-| Systemd unit | `/etc/systemd/system/aegis-quant.service` | `0644 root:root` | Installed from `/opt/aegis-quant/deploy/aegis-quant-oci.service`; `LoadCredential=aegis_master_key:...`, `UMask=0077`, `ProtectSystem=strict`, `ProtectHome=true`, `MemoryDenyWriteExecute=true`, `SystemCallFilter=@system-service` |
+| MariaDB server | `13.2` default (`--mariadb-version` / `--use-distro-mariadb`) | `127.0.0.1:3306` | GPG-verified official MariaDB repo; auto-detected local Unix socket (`/var/lib/mysql/mysql.sock` or `/run/mysqld/mysqld.sock`); auto-tuned `innodb_buffer_pool_size` (`>= 10240 MiB` -> `2G`, `>= 5120` -> `1G`, `>= 2560` -> `512M`, else `256M`); `install_oci.sh` validates config via `--user=mysql` and a temp `--datadir` (PR #19) |
+| Systemd unit | `/etc/systemd/system/aegis-quant.service` | `0644 root:root` | Installed from `/opt/aegis-quant/deploy/aegis-quant-oci.service`; `LoadCredential=aegis_master_key:...`, `UMask=0077`, `ProtectSystem=strict`, `ProtectHome=true`, `ReadWritePaths=/var/lib/aegis-quant/data -/var/log/aegis-quant` (omits MariaDB socket files to avoid SELinux `226/NAMESPACE` `mounton` denials on `mysqld_db_t:sock_file`), `MemoryDenyWriteExecute=true`, `SystemCallFilter=@system-service` |
 | WebUI listener | `http://127.0.0.1:8000` | Loopback only | Requires `web_api_token` login (`HttpOnly; SameSite=Strict` cookie); never exposed publicly |
 | SELinux | `Enforcing` | `bin_t` fcontext | Persistent `semanage fcontext` + `restorecon` applied by `install_oci.sh` and `upgrade_oci.sh` |
 
@@ -57,6 +60,9 @@ Run `install_oci.sh` with `--mariadb-version 13.2 --skip-start` so MariaDB, the 
 
 ### Option A — Download & Verify Standalone `install_oci.sh` from GitHub Releases
 
+> [!IMPORTANT]
+> The published `v3.2.3` release asset `install_oci.sh` predates PR #19 (OL 10.2 `os-release` sourcing, `AEGIS_VERSION`, `--user=mysql` + temp `--datadir` MariaDB `13.2` validation, and SELinux `ReadWritePaths`). Until a release after `v3.2.3` is published, use `deploy/install_oci.sh` and `deploy/aegis-quant-oci.service` from `main` on Oracle Linux 10.2.
+
 ```bash
 curl -fsSL https://github.com/tlc-at-home/aegis-quant/releases/latest/download/install_oci.sh -o install_oci.sh
 curl -fsSL https://github.com/tlc-at-home/aegis-quant/releases/latest/download/SHA256SUMS.txt -o SHA256SUMS.txt
@@ -76,7 +82,7 @@ sudo bash deploy/install_oci.sh \
 ```
 
 Useful installer flags:
-- `--version <vX.Y.Z|latest>` (default `latest`): GitHub Release tag to install.
+- `--version <vX.Y.Z|latest>` (default `latest`, currently `v3.2.3`; stored as `AEGIS_VERSION` so `/etc/os-release` cannot clobber it): GitHub Release tag to install. Note that `aegis-quant --version` prints `3.2.0` for `v3.2.1`–`v3.2.3`.
 - `--mariadb-version <ver>` (default `13.2`): Official GPG-verified MariaDB Server major.minor series.
 - `--use-distro-mariadb`: Install the OS distribution MariaDB package instead of the upstream MariaDB repository.
 - `--skip-start`: Install and enable `aegis-quant.service` without starting the trading daemon (recommended before Stage 1 migration).
@@ -241,11 +247,11 @@ Confirm:
 `upgrade_oci.sh` verifies SHA-256 release checksums, takes a pre-upgrade compressed `mariadb-dump` into `/var/backups/aegis-mariadb/`, backs up `/opt/aegis-quant/bin/aegis-quant` to `aegis-quant.prev` and a timestamped archive, installs updated binaries/scripts/SQL with SELinux `bin_t` labels, restarts `aegis-quant.service`, and checks `/api/v1/health` + `views_healthy_count == 7`:
 
 ```bash
-# Upgrade to the latest GitHub Release
+# Upgrade to the latest GitHub Release (currently v3.2.3)
 sudo /opt/aegis-quant/deploy/upgrade_oci.sh latest
 
 # Upgrade to a pinned release tag and sync non-secret strategy defaults
-sudo /opt/aegis-quant/deploy/upgrade_oci.sh vX.Y.Z --sync-config
+sudo /opt/aegis-quant/deploy/upgrade_oci.sh v3.2.3 --sync-config
 ```
 
 ### 7.2 Daily MariaDB Backup Verification

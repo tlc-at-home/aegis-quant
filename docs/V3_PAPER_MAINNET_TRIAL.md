@@ -1,6 +1,9 @@
-# Aegis Quant `v3.2.0` — Live Read-Only Mainnet `PAPER` Trial Runbook
+# Aegis Quant `v3.2.0` (Release `v3.2.3`) — Live Read-Only Mainnet `PAPER` Trial Runbook
 
 This runbook configures an isolated `v3.2.0` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
+
+> [!NOTE]
+> `Cargo.toml` and `PLATFORM_VERSION` remain `3.2.0` (so `--version` and `/api/v1/health` report `3.2.0`), while the latest GitHub Release tag is [`v3.2.3`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.3) (OCI packaging and CI releases). For prebuilt `aarch64`/`x86_64` Oracle Linux 10 deployments with MariaDB `13.2` and `aegis-ctl`, see [OCI_LIVE_DEPLOYMENT.md](OCI_LIVE_DEPLOYMENT.md).
 
 ---
 
@@ -453,6 +456,18 @@ ORDER BY p.id DESC;
 "
 ```
 
+### Check 6: WebUI `S5 TradFi` Visibility & Manual Portfolio Digest (Optional)
+
+- In the WebUI (`http://127.0.0.1:8001`), confirm the AQ Shield icons load, `Market Scanner` shows partitioned crypto and TradFi counts, the open-holdings cap badge separates crypto (`crypto_open_count`/`crypto_max_positions`) from TradFi (`tradfi_open_count`/`tradfi_max_positions`), and the `S5 TradFi` tab renders when `enable_hip3_xyz_tradfi = true`.
+- To verify the `v3.1.2` alert/digest pipeline manually when Telegram or Discord credentials are configured:
+
+```bash
+AEGIS_DB_URL="${AEGIS_PAPER_DB_URL}" \
+  ./target/release/aegis-quant --db ./data/paper/aegis_paper.anchor alert --digest
+```
+
+*(Local MariaDB connections auto-detect `/var/lib/mysql/mysql.sock` and `/run/mysqld/mysqld.sock` since `v3.2.1`.)*
+
 ---
 
 ## 7. Empirical Reference Benchmarks & HIP-3 `xyz` (`S5`) Validation
@@ -470,7 +485,7 @@ Reference 365-day Hyperliquid Mainnet backtest results (`aegis-backtest`, `$10,0
 
 ### 7.2 Historical `v3.0.0` HIP-3 `xyz` (`S5`) Empirical Backtest Validation
 
-All historical S5 results below ran in the earlier `v3.0.0` `aegis-quant` binary (pre-`trend_carry` / `$15M` OI default) (`aegis-backtest`, 45-key `StrategyProfile`, `--trials 25`) on 365-day Hyperliquid Mainnet `4h` datasets (`XYZ-22` and `Combined-62`, `$10,000` starting equity, real hourly funding, depth-based slippage, Wood fees):
+All historical S5 results below ran in the earlier `v3.0.0` `aegis-quant` binary (pre-`trend_carry` / `$15M` OI default, `aegis-backtest`, 45-key `StrategyProfile`, `--trials 25`) on 365-day Hyperliquid Mainnet `4h` datasets (`XYZ-22` and `Combined-62`, `$10,000` starting equity, real hourly funding, depth-based slippage, Wood fees):
 
 #### Full 365-Day + `1x / 2x / 3x` Cost Stress (`--cost-stress-suite`)
 
