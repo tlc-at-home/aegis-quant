@@ -1,9 +1,9 @@
-# Aegis Quant `v3.2.0` (Release `v3.2.3`) — Live Read-Only Mainnet `PAPER` Trial Runbook
+# Aegis Quant `v3.2.0` (Release `v3.2.4`) — Live Read-Only Mainnet `PAPER` Trial Runbook
 
 This runbook configures an isolated `v3.2.0` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
 
 > [!NOTE]
-> `Cargo.toml` and `PLATFORM_VERSION` remain `3.2.0` (so `--version` and `/api/v1/health` report `3.2.0`), while the latest GitHub Release tag is [`v3.2.3`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.3) (OCI packaging and CI releases). For prebuilt `aarch64`/`x86_64` Oracle Linux 10 deployments with MariaDB `13.2` and `aegis-ctl`, see [OCI_LIVE_DEPLOYMENT.md](OCI_LIVE_DEPLOYMENT.md).
+> `Cargo.toml` and `PLATFORM_VERSION` remain `3.2.0` (so `--version` and `/api/v1/health` report `3.2.0`), while the latest GitHub Release tag is [`v3.2.4`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.4) (OCI packaging, CI, docs, and deploy-script updates). For prebuilt `aarch64`/`x86_64` Oracle Linux 10 deployments with MariaDB `13.2` and `aegis-ctl`, see [OCI_LIVE_DEPLOYMENT.md](OCI_LIVE_DEPLOYMENT.md).
 
 ---
 
