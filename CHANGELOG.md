@@ -6,6 +6,54 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+OCI Oracle Linux 10.2 and SELinux deployment fixes merged to `main` after tag `v3.2.3` (no binary or database schema changes; `Cargo.toml` / `PLATFORM_VERSION` remains `3.2.0`).
+
+### Fixes
+- **OL 10.2 `os-release`, MariaDB `13.2` Config Validation & SELinux `ReadWritePaths` (PR #19)**:
+  - Renamed `VERSION` to `AEGIS_VERSION` and read `/etc/os-release` inside subshells in `deploy/install_oci.sh` so Oracle Linux 10.2 `VERSION="10.2"` does not overwrite `--version`.
+  - Passed `--user=mysql` and a temporary `mysql`-owned `--datadir` (`MARIADB_VALIDATE_DIR`, cleaned up immediately and via `EXIT` trap) to `mariadbd --validate-config` (and fallback) so idempotent re-runs do not contend on `/var/lib/mysql/aria_log_control`.
+  - Removed `-/var/lib/mysql/mysql.sock` and `-/run/mysqld/mysqld.sock` from `ReadWritePaths` in `deploy/aegis-quant-oci.service` to fix SELinux `226/NAMESPACE` `mounton` denials on `mysqld_db_t:sock_file`.
+
+---
+
+## [3.2.3] - 2026-12-24
+
+Latest GitHub Release tag delivering multi-arch `almalinux:8` release tarballs (`aarch64`, `x86_64`), standalone `install_oci.sh`, and `SHA256SUMS.txt` (`Cargo.toml` / `PLATFORM_VERSION` remains `3.2.0`).
+
+### Fixes
+- **Python 3.6 `readelf` Compatibility in Release Workflow (PR #18)**:
+  - Replaced `subprocess.check_output(..., text=True)` with `.decode("utf-8", "replace")` and replaced nested f-strings with `.format(...)` in `.github/workflows/release.yml` so the `GLIBC <= 2.28` compatibility check runs on AlmaLinux 8's Python 3.6.
+
+---
+
+## [3.2.2] - 2026-12-24
+
+Release workflow fix ensuring multi-arch `almalinux:8` release binaries build into the workspace target directory (`Cargo.toml` / `PLATFORM_VERSION` remains `3.2.0`).
+
+### Fixes
+- **Release Workflow `CARGO_TARGET_DIR` Override (PR #17)**:
+  - Forced `CARGO_TARGET_DIR="$PWD/target"` and `defaults.run.shell: bash` in `.github/workflows/release.yml` so release builds land at `target/release/aegis-quant` instead of `.cargo/config.toml`'s `/tmp/aegis-cargo-target`.
+
+---
+
+## [3.2.1] - 2026-12-24
+
+OCI packaging, AlmaLinux 8 multi-arch release pipeline, MariaDB `13.2` deployment/migration tooling, and portable local MariaDB Unix socket detection (`Cargo.toml` / `PLATFORM_VERSION` remains `3.2.0`; zero DDL changes).
+
+### Added & Fixed (PR #16)
+- **AlmaLinux 8 Release Pipeline (`.github/workflows/release.yml`)**:
+  - Builds `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` release tarballs inside `almalinux:8` (`GLIBC <= 2.28`) on `v*` tags, attaches standalone `install_oci.sh`, and publishes `SHA256SUMS.txt`.
+- **OCI FHS Deployment & Zero-Split-Brain Migration Tooling**:
+  - Added hardened `aegis` FHS systemd unit (`deploy/aegis-quant-oci.service`), MariaDB `13.2` installer (`deploy/install_oci.sh`), SHA-256 verified upgrader (`deploy/upgrade_oci.sh`), encrypted Fedora-to-OCI migration tool with Stage 1 Triple Lock (`PAPER + offline + STANDBY`) (`deploy/migrate_oci.sh`), and placeholder-only runbook ([docs/OCI_LIVE_DEPLOYMENT.md](docs/OCI_LIVE_DEPLOYMENT.md)).
+  - Added `bash -n` syntax validation for `install_oci.sh`, `upgrade_oci.sh`, and `migrate_oci.sh` in `.github/workflows/ci.yml`.
+- **Portable MariaDB Unix Socket Detection & Clippy Fix**:
+  - Added local Unix socket auto-detection (`/var/lib/mysql/mysql.sock` and `/run/mysqld/mysqld.sock`) with unit tests in `crates/aegis-db/src/engine.rs`.
+  - Replaced `then(|| ...)` with `then_some(...)` in `crates/aegis-signals/src/carry_sleeve.rs` to satisfy `rustc 1.101.0` `clippy::unnecessary_lazy_evaluations`.
+
+---
+
 ## [3.2.0] - 2026-12-22
 
 Minor release tightening Mainnet crypto liquidity and breakeven defaults (`$5M` OI floor, `15%` breakeven trigger cap), introducing 6 opt-in zero-DDL chop-regime profit-lock and signal-first catastrophe-stop controls with 1:1 live/paper/backtest parity, gating S3 `CAPITULATION_FLUSH` execution escalation on active S3 weight, and adding `v3.2.0` backtest CLI flags (zero MariaDB DDL changes; 45-key `StrategyProfile` schema preserved).
@@ -36,6 +84,8 @@ Minor release tightening Mainnet crypto liquidity and breakeven defaults (`$5M` 
 - **WebUI System Config Vault & Version Bump**:
   - Added `core_min_open_interest_usdc`, `breakeven_trigger_max_pct`, `chop_profit_lock_*`, `signal_first_catastrophe_stop_enabled`, and `catastrophe_stop_pct` to `PRIORITY_CONFIG_KEYS` and category routing in `web/static/js/config.js` (`Risk & Leverage` for exit/stop keys, avoiding `sleeves` misclassification for `chop_profit_lock_*`; dual `Execution & Chaser` / `Risk & Leverage` visibility for `core_min_open_interest_usdc`).
   - Bumped workspace version, `PLATFORM_VERSION`, WebUI cache-busting query strings and fallback, integration assertions, `deploy/upgrade_vm.sh`, and documentation to `3.2.0`.
+- **Firefox Pinned-Tab Favicon Cache Fix (PR #14)**:
+  - Busted Firefox pinned-tab favicon cache query strings and removed `sizes="any"` on `favicon.ico` in `web/static/index.html`.
 
 ### Verified Post-Code Mainnet Benchmarks (`365d` `4h` through `2026-12-22`, `$10,000` Equity, `--trials 25`, Wood Fees)
 
@@ -65,10 +115,10 @@ Patch release delivering the Telegram & Discord alert engine revision, scheduled
 ### Fixes & Improvements
 - **Telegram & Discord Alert Engine Revision (`aegis-core`, `aegis-alerts`, `aegis-web`)**:
   - Added 15 zero-DDL `system_config` controls for instance labeling (`alert_instance_label`), local timezone offset formatting without UTC clutter (`alert_timezone_offset`), silent info delivery (`alert_silent_info`), granular event toggles (`alert_on_working_order`, `alert_on_open_fill`, `alert_on_partial_tp`, `alert_on_position_close`, `alert_on_risk_events`), scheduled digests (`alert_digest_enabled`, `alert_digest_hours_local`), Telegram forum topic routing (`telegram_thread_id`, `telegram_thread_trades`, `telegram_thread_risk`, `telegram_thread_digest`), and Discord webhook avatars (`discord_avatar_url`).
-  - Standardized mobile-friendly `<= 34`-character `<pre>` cards with `🛡️`, `🟢`, `🎯`, `🔴`, `🟠`, `📊`, and `🟡` headers, accurate 5-sleeve TradFi weight resolution, and one-click `Send Portfolio Digest` dispatch via `POST /api/v1/alerts/digest` (`#btn-telegram-digest`).
+  - Standardized mobile-friendly `<= 34`-character `<pre>` cards with `🛡️`, `🟢`, `🎯`, `🔴`, `🟠`, `📊`, and `🟡` headers, accurate 5-sleeve TradFi weight resolution, scheduled CLI digest runner (`has_recent_digest_slot`), `aegis-quant alert --digest`, and one-click `Send Portfolio Digest` dispatch via `POST /api/v1/alerts/digest` (`#btn-telegram-digest`).
 - **AQ Shield Brand Icons & WebUI Integration**:
   - Generated antialiased circular AQ shield PNG/ICO assets (`aegis-icon-512.png`, `aegis-icon-192.png`, `favicon-32x32.png`, multi-size `favicon.ico`, opaque `apple-touch-icon.png`) and `site.webmanifest`.
-  - Embedded all brand assets with SHA-256 ETag support in `aegis-web::assets` (`resolve_brand_asset`), wired `<head>` icon/manifest metadata, and updated the navbar `.brand-emblem`, `#auth-login-modal` header, and `README.md` badge cleanly under strict CSP (`style-src-attr 'none'`).
+  - Embedded all brand assets with SHA-256 ETag support in `aegis-web::assets` (`resolve_brand_asset`), exposed `/favicon.ico`, `/favicon-32x32.png`, `/apple-touch-icon.png`, `/site.webmanifest`, and `/assets/:filename`, wired `<head>` icon/manifest metadata, and updated the navbar `.brand-emblem`, `#auth-login-modal` header, and `README.md` badge cleanly under strict CSP (`style-src-attr 'none'`).
 
 ### Upgrade Guide (`v3.1.1` -> `v3.1.2`)
 1. Build or deploy the `v3.1.2` `aegis-quant` release binary.
@@ -114,6 +164,8 @@ Validated HIP-3 `xyz` TradFi Sleeve 5 (`trend_carry`) upgrade with cross-sleeve 
 - **Cross-Sleeve Isolation & 7d/5% S5 Drawdown Brake (Round 4 Live/Paper/Backtest Parity)**:
   - Isolated Sleeve 5 from crypto `dd_gross_mult` Tier 1/2 scaling (keeping Tier 3, 24h DD halt, and `RUIN_HALT` strictly active), exempted S5 from Tier 2 `frozen_weakest_sleeve`, isolated 30-day covariance sigma checks to crypto positions, partitioned portfolio heat across crypto vs TradFi, and exempted S5 from crypto funding hold-cost gating.
   - Added the per-sleeve 7-day / `5%` S5 drawdown circuit breaker (`tradfi_sleeve_max_drawdown_pct = 0.05`) in both backtest and live/paper execution.
+- **Paper Funding Deadlock Prevention (PR #10)**:
+  - Sorted `paper` funding updates by `position_id` and added InnoDB `1213` deadlock retries in `crates/aegis-db/src/positions_repo.rs` (with integration test coverage).
 - **Version Bump**:
   - Updated workspace crates, `PLATFORM_VERSION`, `system_config` seed/description, WebUI fallback, CLI help, and deployment scripts to `3.1.0`.
 

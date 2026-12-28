@@ -1,5 +1,12 @@
 # Aegis Quant v2.0 — Ground-Up Redesign Implementation Plan (Rev 3.1 — Final Approved Spec)
 
+> [!IMPORTANT]
+> **Historical Architecture Record:** This document records the completed `v2.0`–`v2.2` design and implementation plan. It is superseded by the current platform documentation (`Cargo.toml` / `PLATFORM_VERSION` **`3.2.0`**, latest GitHub Release **[`v3.2.3`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.3)**):
+> - [README.md](README.md) — Current five-sleeve (`S1–S5`) architecture, CLI, WebUI, and security overview
+> - [CHANGELOG.md](CHANGELOG.md) — Release notes through `v3.2.3` and post-`v3.2.3` `main`
+> - [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) — Live read-only Mainnet `PAPER` trial runbook
+> - [docs/OCI_LIVE_DEPLOYMENT.md](docs/OCI_LIVE_DEPLOYMENT.md) — Oracle Linux 10 OCI deployment and zero-split-brain migration runbook
+
 ## Goal Description
 
 Replace the legacy **Aegis Quant `v0.3.0-rc1` PP-50 Two-Book (`Pit` + `Pond` + `Settle`)** system with **Aegis Quant `v2.0`**: a ground-up, unified, real-time event-driven quantitative trading platform for **Hyperliquid L1** written in modular, idiomatic Rust, backed by a performance-tuned **MariaDB 12.3 LTS / 13.0 Rolling (Latest Official Release, `InnoDB`)** relational database with strict foreign keys, composite indexes, and SQL views, and paired with a **flagship commercial-grade animated Web UI** and **rich HTML-formatted Telegram alerts**.
