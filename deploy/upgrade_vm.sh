@@ -69,7 +69,7 @@ fi
 git config --global --add safe.directory "${AEGIS_ROOT}" 2>/dev/null || true
 if [[ -z "${REF}" ]]; then
   REF="$(git -C "${AEGIS_ROOT}" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
-  REF="${REF:-v2.2}"
+  REF="${REF:-main}"
 fi
 
 echo "[1/6] Fetching ${REF}"

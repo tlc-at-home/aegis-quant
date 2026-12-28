@@ -2,12 +2,12 @@
   <img src="web/static/assets/aegis-icon-192.png" alt="Aegis Quant" width="72" height="72" />
 </p>
 
-# Aegis Quant (`v3.2.0` / Release `v3.2.3`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
+# Aegis Quant (`v3.2.0` / Release `v3.2.4`) — Hyperliquid L1 Five-Sleeve Quantitative Trading Platform
 
 **Aegis Quant** is an autonomous, self-custodial quantitative perpetuals trading platform written in Rust (`2021` edition, Tokio async runtime, Axum REST/SSE web server, and MariaDB `13.2` OCI / `13.0` Rolling / `12.3` LTS InnoDB) for **Hyperliquid L1** (native crypto perps and opt-in HIP-3 `xyz` TradFi perps).
 
 - **Platform binary version (`Cargo.toml` / `PLATFORM_VERSION`):** `3.2.0`
-- **Latest GitHub Release tag:** [`v3.2.3`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.3) (prebuilt `almalinux:8` `aarch64`/`x86_64` tarballs with `GLIBC <= 2.28`; `v3.2.1`–`v3.2.3` were OCI packaging and CI pipeline releases without bumping `Cargo.toml`)
+- **Latest GitHub Release tag:** [`v3.2.4`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.4) (prebuilt `almalinux:8` `aarch64`/`x86_64` tarballs with `GLIBC <= 2.28`; `v3.2.1`–`v3.2.4` were OCI packaging, CI pipeline, docs, and deploy-script releases without bumping `Cargo.toml`)
 - **Documentation:** [CHANGELOG.md](CHANGELOG.md) · [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) · [docs/OCI_LIVE_DEPLOYMENT.md](docs/OCI_LIVE_DEPLOYMENT.md) · [PLAN_V2.md](PLAN_V2.md) (historical `v2.0`–`v2.2` spec)
 
 ---
@@ -70,7 +70,7 @@ Capital allocates dynamically across five modular sleeves, scaled by active `ris
 
 ## 2. Persistence: MariaDB (`13.2` OCI / `13.0` Rolling / `12.3` LTS), 7 First-Class SQL Views & Derived `S4`/`S5` Queries
 
-Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` through `v3.2.0` / release `v3.2.3`; `crates/aegis-db` auto-detects `/var/lib/mysql/mysql.sock` and `/run/mysqld/mysqld.sock` for local connections and sorts paper funding updates by `position_id` with InnoDB `1213` deadlock retries):
+Defined in [`sql/schema_v2_mariadb.sql`](sql/schema_v2_mariadb.sql) (zero table DDL changes from `v2.1`/`v2.2` through `v3.2.0` / release `v3.2.4`; `crates/aegis-db` auto-detects `/var/lib/mysql/mysql.sock` and `/run/mysqld/mysqld.sock` for local connections and sorts paper funding updates by `position_id` with InnoDB `1213` deadlock retries):
 
 - **11 InnoDB Tables** (`DECIMAL` money/price/qty precision, `CHECK` constraints, and foreign keys):
   1. `system_config` — Runtime config & Fernet (`AES-128-CBC + HMAC-SHA256`) encrypted secrets
@@ -212,7 +212,7 @@ Subcommands:
 - [`deploy/upgrade_vm.sh`](deploy/upgrade_vm.sh): Automates safe in-place upgrades (`sudo deploy/upgrade_vm.sh [branch-or-ref] [--sync-config]`), building a locked release binary on build hosts (with SELinux `bin_t` labeling), creating timestamped backups, optionally syncing non-secret strategy defaults via `--sync-config` (`db --init`, `config sync-roadmap --dry-run`, `config sync-roadmap --apply`), restarting `aegis-quant.service`, and verifying `/api/v1/health` plus `status --json` (`views_healthy_count == 7`).
 - **OCI Live Deployment & Migration ([`docs/OCI_LIVE_DEPLOYMENT.md`](docs/OCI_LIVE_DEPLOYMENT.md))**: Prebuilt `aarch64`/`x86_64` Oracle Linux 10 deployment ([`deploy/install_oci.sh`](deploy/install_oci.sh), [`deploy/upgrade_oci.sh`](deploy/upgrade_oci.sh), [`deploy/aegis-quant-oci.service`](deploy/aegis-quant-oci.service)) defaulting to MariaDB `13.2`, FHS layout (`/opt/aegis-quant`, `/var/lib/aegis-quant`, `/etc/aegis-quant/aegis-quant.env`), portable local Unix socket detection (`/var/lib/mysql/mysql.sock` or `/run/mysqld/mysqld.sock`), OL 10.2 `os-release` subshell sourcing (`AEGIS_VERSION`), MariaDB `13.2` `--user=mysql` + temp `--datadir` config validation, SELinux `Enforcing` `bin_t` labeling with `ReadWritePaths` excluding socket files (PR #19), and zero-split-brain Stage 1 `--standby` rehearsal + Stage 2 `--activate` cutover via [`deploy/migrate_oci.sh`](deploy/migrate_oci.sh).
 - **Releases & CI/CD**:
-  - [`.github/workflows/release.yml`](.github/workflows/release.yml): Builds `almalinux:8` `aarch64` and `x86_64` release tarballs (`GLIBC <= 2.28`, Python 3.6-compatible `readelf` check, `CARGO_TARGET_DIR="$PWD/target"`), standalone `install_oci.sh`, and `SHA256SUMS.txt` on `v*` tags (latest published release: [`v3.2.3`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.3)).
+  - [`.github/workflows/release.yml`](.github/workflows/release.yml): Builds `almalinux:8` `aarch64` and `x86_64` release tarballs (`GLIBC <= 2.28`, Python 3.6-compatible `readelf` check, `CARGO_TARGET_DIR="$PWD/target"`), standalone `install_oci.sh`, and `SHA256SUMS.txt` on `v*` tags (latest published release: [`v3.2.4`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.4)).
   - [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Runs secret hygiene checks, JS syntax checks, `bash -n` on all 5 deployment scripts, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `>= 340` MariaDB-backed workspace tests, and a locked release build.
 - **Branch Protection (`~DEFAULT_BRANCH`)**: Protect `~DEFAULT_BRANCH` using a GitHub repository ruleset requiring pull requests and the `rust-test-and-build` CI check from [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 

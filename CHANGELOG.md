@@ -6,15 +6,20 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [3.2.4] - 2026-12-28
 
-OCI Oracle Linux 10.2 and SELinux deployment fixes merged to `main` after tag `v3.2.3` (no binary or database schema changes; `Cargo.toml` / `PLATFORM_VERSION` remains `3.2.0`).
+Latest GitHub Release tag publishing PR #19's Oracle Linux 10.2 / SELinux OCI fixes, PR #20's documentation sync, and Fedora deploy-script version label cleanup (no binary logic or database schema changes; `Cargo.toml` / `PLATFORM_VERSION` remains `3.2.0`).
 
-### Fixes
+### Fixes & Maintenance
 - **OL 10.2 `os-release`, MariaDB `13.2` Config Validation & SELinux `ReadWritePaths` (PR #19)**:
   - Renamed `VERSION` to `AEGIS_VERSION` and read `/etc/os-release` inside subshells in `deploy/install_oci.sh` so Oracle Linux 10.2 `VERSION="10.2"` does not overwrite `--version`.
   - Passed `--user=mysql` and a temporary `mysql`-owned `--datadir` (`MARIADB_VALIDATE_DIR`, cleaned up immediately and via `EXIT` trap) to `mariadbd --validate-config` (and fallback) so idempotent re-runs do not contend on `/var/lib/mysql/aria_log_control`.
   - Removed `-/var/lib/mysql/mysql.sock` and `-/run/mysqld/mysqld.sock` from `ReadWritePaths` in `deploy/aegis-quant-oci.service` to fix SELinux `226/NAMESPACE` `mounton` denials on `mysqld_db_t:sock_file`.
+- **Documentation Sync (PR #20)**:
+  - Updated `README.md`, `CHANGELOG.md`, `docs/OCI_LIVE_DEPLOYMENT.md`, `docs/V3_PAPER_MAINNET_TRIAL.md`, and `PLAN_V2.md` to match `v3.2.0`, `v3.2.1`–`v3.2.3`, and recent features.
+- **Deploy Script Label & Default Branch Cleanup**:
+  - Removed stale `v2.2` labels from `deploy/aegis-quant.service` and `deploy/bootstrap_vm.sh`.
+  - Changed the `deploy/upgrade_vm.sh` default branch fallback from `v2.2` to `main`.
 
 ---
 
