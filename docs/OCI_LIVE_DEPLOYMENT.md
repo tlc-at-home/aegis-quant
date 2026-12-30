@@ -1,9 +1,9 @@
 # Aegis Quant — OCI Live Deployment & Zero-Split-Brain Migration Runbook
 
-This runbook deploys **Aegis Quant** (binary version `3.2.0`; latest GitHub Release tag [`v3.2.4`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.4)) onto **Oracle Linux 10** (`aarch64` / `VM.Standard.A1.Flex`, or `x86_64`) using prebuilt `almalinux:8` release tarballs (`GLIBC <= 2.28`) and migrates state from an existing Fedora VM with zero split-brain risk.
+This runbook deploys **Aegis Quant** (binary version `3.2.5`; latest GitHub Release tag [`v3.2.5`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.5)) onto **Oracle Linux 10** (`aarch64` / `VM.Standard.A1.Flex`, or `x86_64`) using prebuilt `almalinux:8` release tarballs (`GLIBC <= 2.28`) and migrates state from an existing Fedora VM with zero split-brain risk.
 
 > [!NOTE]
-> `Cargo.toml` and `PLATFORM_VERSION` remain `3.2.0` because `v3.2.1`–`v3.2.4` were OCI packaging, CI pipeline, docs, and deploy-script releases. Release `v3.2.4` includes PR #19's Oracle Linux 10.2 `os-release` sourcing, MariaDB `13.2` config validation, and SELinux `ReadWritePaths` fixes.
+> `Cargo.toml` and `PLATFORM_VERSION` are **`3.2.5`** starting with [`v3.2.5`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.5) (prior releases `v3.2.1`–`v3.2.4` were OCI packaging, CI pipeline, docs, and deploy-script releases on binary `3.2.0`). Release `v3.2.4` introduced PR #19's Oracle Linux 10.2 `os-release` sourcing, MariaDB `13.2` config validation, and SELinux `ReadWritePaths` fixes.
 
 ---
 
@@ -79,7 +79,7 @@ sudo bash deploy/install_oci.sh \
 ```
 
 Useful installer flags:
-- `--version <vX.Y.Z|latest>` (default `latest`, currently `v3.2.4`; stored as `AEGIS_VERSION` so `/etc/os-release` cannot clobber it): GitHub Release tag to install. Note that `aegis-quant --version` prints `3.2.0` for `v3.2.1`–`v3.2.4`.
+- `--version <vX.Y.Z|latest>` (default `latest`, currently `v3.2.5`; stored as `AEGIS_VERSION` so `/etc/os-release` cannot clobber it): GitHub Release tag to install. Note that `aegis-quant --version` prints `3.2.5` for `v3.2.5` (and `3.2.0` for `v3.2.1`–`v3.2.4`).
 - `--mariadb-version <ver>` (default `13.2`): Official GPG-verified MariaDB Server major.minor series.
 - `--use-distro-mariadb`: Install the OS distribution MariaDB package instead of the upstream MariaDB repository.
 - `--skip-start`: Install and enable `aegis-quant.service` without starting the trading daemon (recommended before Stage 1 migration).
@@ -244,11 +244,11 @@ Confirm:
 `upgrade_oci.sh` verifies SHA-256 release checksums, takes a pre-upgrade compressed `mariadb-dump` into `/var/backups/aegis-mariadb/`, backs up `/opt/aegis-quant/bin/aegis-quant` to `aegis-quant.prev` and a timestamped archive, installs updated binaries/scripts/SQL with SELinux `bin_t` labels, restarts `aegis-quant.service`, and checks `/api/v1/health` + `views_healthy_count == 7`:
 
 ```bash
-# Upgrade to the latest GitHub Release (currently v3.2.4)
+# Upgrade to the latest GitHub Release (currently v3.2.5)
 sudo /opt/aegis-quant/deploy/upgrade_oci.sh latest
 
 # Upgrade to a pinned release tag and sync non-secret strategy defaults
-sudo /opt/aegis-quant/deploy/upgrade_oci.sh v3.2.4 --sync-config
+sudo /opt/aegis-quant/deploy/upgrade_oci.sh v3.2.5 --sync-config
 ```
 
 ### 7.2 Daily MariaDB Backup Verification

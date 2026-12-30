@@ -1,9 +1,9 @@
 # Aegis Quant v2.0 — Ground-Up Redesign Implementation Plan (Rev 3.1 — Final Approved Spec)
 
 > [!IMPORTANT]
-> **Historical Architecture Record:** This document records the completed `v2.0`–`v2.2` design and implementation plan. It is superseded by the current platform documentation (`Cargo.toml` / `PLATFORM_VERSION` **`3.2.0`**, latest GitHub Release **[`v3.2.4`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.4)**):
+> **Historical Architecture Record:** This document records the completed `v2.0`–`v2.2` design and implementation plan. It is superseded by the current platform documentation (`Cargo.toml` / `PLATFORM_VERSION` **`3.2.5`**, latest GitHub Release **[`v3.2.5`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.5)**):
 > - [README.md](README.md) — Current five-sleeve (`S1–S5`) architecture, CLI, WebUI, and security overview
-> - [CHANGELOG.md](CHANGELOG.md) — Release notes through `v3.2.4`
+> - [CHANGELOG.md](CHANGELOG.md) — Release notes through `v3.2.5`
 > - [docs/V3_PAPER_MAINNET_TRIAL.md](docs/V3_PAPER_MAINNET_TRIAL.md) — Live read-only Mainnet `PAPER` trial runbook
 > - [docs/OCI_LIVE_DEPLOYMENT.md](docs/OCI_LIVE_DEPLOYMENT.md) — Oracle Linux 10 OCI deployment and zero-split-brain migration runbook
 

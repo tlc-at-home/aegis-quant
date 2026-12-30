@@ -6486,7 +6486,9 @@ fn test_partial_close_multi_horizon_boundary_attribution_and_no_double_count() {
 
     // Raw open_fees_funding passed by callers includes partial fees (2.00 - 3.85 = -1.85);
     // compute_pnl_summary_uncached MUST ignore it when !open_positions.is_empty().
-    let summary = db.compute_pnl_summary_uncached(0.0, -1.85, 10_000.0).unwrap();
+    let summary = db
+        .compute_pnl_summary_uncached(0.0, -1.85, 10_000.0)
+        .unwrap();
 
     // Daily (24h): A(1h: +23.70) + B(+9.75) + E(+3.80) = +37.25; C(3d) and D(no audit) excluded
     assert!(
@@ -6542,7 +6544,9 @@ fn test_partial_close_multi_horizon_boundary_attribution_and_no_double_count() {
         None,
     )
     .unwrap();
-    let hl_summary = db.compute_pnl_summary_uncached(10.0, -1.85, 10_000.0).unwrap();
+    let hl_summary = db
+        .compute_pnl_summary_uncached(10.0, -1.85, 10_000.0)
+        .unwrap();
     assert_eq!(hl_summary.daily.pnl_source, "HL_PORTFOLIO");
     assert!(
         (hl_summary.daily.realized_pnl_usdc - 37.25).abs() < 1e-6,

@@ -3201,10 +3201,8 @@ impl ExecutionEngine {
         } else {
             let seed_eq = cfg.get_f64("initial_paper_equity_usdc", 10_000.0);
             let closed_realized_pnl: f64 = self.db.sum_realized_pnl_usdc().unwrap_or(0.0);
-            let open_unbooked_ff: f64 = self
-                .db
-                .sum_open_unbooked_fees_funding_usdc()
-                .unwrap_or(0.0);
+            let open_unbooked_ff: f64 =
+                self.db.sum_open_unbooked_fees_funding_usdc().unwrap_or(0.0);
             let total_upnl: f64 = held
                 .iter()
                 .map(|h| {
@@ -6268,10 +6266,8 @@ impl ExecutionEngine {
             (l, uncapped)
         } else {
             let closed_realized_pnl: f64 = self.db.sum_realized_pnl_usdc().unwrap_or(0.0);
-            let open_unbooked_ff: f64 = self
-                .db
-                .sum_open_unbooked_fees_funding_usdc()
-                .unwrap_or(0.0);
+            let open_unbooked_ff: f64 =
+                self.db.sum_open_unbooked_fees_funding_usdc().unwrap_or(0.0);
             let seed_equity = base_equity_override
                 .filter(|&v| v > 0.0)
                 .unwrap_or_else(|| cfg.get_f64("initial_paper_equity_usdc", 10_000.0));

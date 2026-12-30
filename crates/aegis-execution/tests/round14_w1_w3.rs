@@ -1111,7 +1111,9 @@ fn test_paper_equity_and_pnl_summary_parity_across_lifecycle() {
 
     // Unbooked open fees/funding remains 2.40 - 1.25 = 1.15 (partial fee 0.42 NOT double-counted)
     assert!((db.sum_open_unbooked_fees_funding_usdc().unwrap() - 1.15).abs() < 1e-6);
-    assert!((engine.resolve_effective_base_equity_usdc(&cfg) - (10_000.0 + 19.58 + 1.15)).abs() < 1e-4);
+    assert!(
+        (engine.resolve_effective_base_equity_usdc(&cfg) - (10_000.0 + 19.58 + 1.15)).abs() < 1e-4
+    );
     let snap_partial = engine.record_portfolio_snapshot(None, None).unwrap();
     let expected_partial_delta = 19.58 + 1.15 + 30.0; // 50.73
     assert!((snap_partial.total_equity_usdc - (initial_eq + expected_partial_delta)).abs() < 1e-4);
