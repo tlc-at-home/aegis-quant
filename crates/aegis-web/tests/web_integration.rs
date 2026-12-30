@@ -5901,3 +5901,161 @@ async fn test_web_brand_assets_pre_login_and_alerts_digest_route() {
     assert!(digest_json.get("html_message").is_some());
     assert!(digest_json.get("channels").is_some());
 }
+
+fn css_has_hidden_display_none(css: &str, selector: &str) -> bool {
+    let mut rest = css;
+    while let Some(idx) = rest.find(selector) {
+        rest = &rest[idx + selector.len()..];
+        let after = rest.trim_start();
+        if let Some(after_brace) = after.strip_prefix('{') {
+            if let Some(end) = after_brace.find('}') {
+                let body = &after_brace[..end];
+                let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact.contains("display:none") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn test_web_static_css_honors_hidden_and_uncapped_legend_sync() {
+    use aegis_web::{ASSET_INDEX_HTML, ASSET_JS_CHARTS, ASSET_STYLES_CSS};
+    use axum::{response::IntoResponse, routing::get, Router};
+
+    // Exercises the exact embedded include_bytes! assets served by routes::build_router
+    // without requiring a live MariaDB instance (so it runs cleanly in DB-free CI/sandboxes).
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, ASSET_INDEX_HTML.content_type)],
+                    ASSET_INDEX_HTML.bytes,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/styles.css",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, ASSET_STYLES_CSS.content_type)],
+                    ASSET_STYLES_CSS.bytes,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/js/charts.js",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, ASSET_JS_CHARTS.content_type)],
+                    ASSET_JS_CHARTS.bytes,
+                )
+                    .into_response()
+            }),
+        );
+
+    let res_css = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/styles.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_css.status(), StatusCode::OK);
+    let css_bytes = axum::body::to_bytes(res_css.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let css = std::str::from_utf8(&css_bytes).unwrap();
+    let static_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/static");
+    assert_eq!(
+        css_bytes.as_ref(),
+        std::fs::read(static_dir.join("styles.css"))
+            .unwrap()
+            .as_slice(),
+        "embedded styles.css must match web/static/styles.css"
+    );
+
+    for selector in [
+        ".legend-item[hidden]",
+        "[popover].pnl-breakdown-popover[hidden]",
+        ".pnl-clamp-tag[hidden]",
+        ".pnl-source-tag[hidden]",
+        ".kpi-sync-row[hidden]",
+        ".ruin-halt-pill[hidden]",
+        ".vault-config-badge[hidden]",
+        ".watch-split-note[hidden]",
+        ".close-all-btn[hidden]",
+        ".alert-banner[hidden]",
+        ".tab-pane[hidden]",
+        ".cfg-cat-btn[hidden]",
+        ".vault-form-status[hidden]",
+        ".auth-login-error[hidden]",
+        ".chart-tooltip[hidden]",
+    ] {
+        assert!(
+            css_has_hidden_display_none(css, selector),
+            "expected served /styles.css to contain `{selector} {{ display: none; }}`"
+        );
+    }
+    assert!(
+        css.contains(".kpi-wallet-strip[hidden],") && css.contains(".kpi-sync-row[hidden]"),
+        "expected grouped .kpi-wallet-strip[hidden] rule in served /styles.css"
+    );
+    assert!(
+        css.contains(".dd-halt-pill[hidden],") && css.contains(".ruin-halt-pill[hidden]"),
+        "expected grouped .dd-halt-pill[hidden] rule in served /styles.css"
+    );
+
+    let res_idx = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res_idx.status(), StatusCode::OK);
+    let idx_bytes = axum::body::to_bytes(res_idx.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let idx = std::str::from_utf8(&idx_bytes).unwrap();
+    assert!(
+        idx.contains(r#"<span class="legend-item" id="legend-uncapped-item" hidden>"#),
+        "expected #legend-uncapped-item to start hidden in served index.html"
+    );
+
+    let res_charts = app
+        .oneshot(
+            Request::builder()
+                .uri("/js/charts.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_charts.status(), StatusCode::OK);
+    let charts_bytes = axum::body::to_bytes(res_charts.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let charts = std::str::from_utf8(&charts_bytes).unwrap();
+    assert!(
+        charts.contains("uncappedLegendItem.hidden = !showUncappedSeries;"),
+        "expected charts.js to toggle #legend-uncapped-item visibility via hidden"
+    );
+    assert!(
+        charts.contains("setLegend('legend-uncapped-val', liveUncappedVal);"),
+        "expected charts.js to keep #legend-uncapped-val synced"
+    );
+    assert!(
+        !charts.contains("if (showUncappedSeries) {\n    setLegend('legend-uncapped-val'"),
+        "expected charts.js not to gate #legend-uncapped-val updates on showUncappedSeries"
+    );
+}

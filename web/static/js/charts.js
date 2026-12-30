@@ -97,10 +97,14 @@ export function drawEquityCurveCanvas(dash, force = false) {
     toFiniteNumber(dash?.snapshot?.total_equity_usdc) ??
     toFiniteNumber(latestSrc?.total_equity_usdc) ??
     0;
+  const liveUncappedPerp = toFiniteNumber(dash?.equity_basis?.perp_wallet_equity_usdc);
+  const liveUncappedPt = toFiniteNumber(latestSrc?.uncapped_equity_usdc);
   const liveUncappedVal =
-    toFiniteNumber(dash?.equity_basis?.perp_wallet_equity_usdc) ??
-    toFiniteNumber(latestSrc?.uncapped_equity_usdc) ??
-    liveEqVal;
+    liveUncappedPerp !== null && liveUncappedPerp > 0
+      ? liveUncappedPerp
+      : liveUncappedPt !== null && liveUncappedPt > 0
+        ? liveUncappedPt
+        : liveEqVal;
   const liveCommVal =
     toFiniteNumber(dash?.snapshot?.committed_notional_usdc) ??
     toFiniteNumber(latestSrc?.committed_notional_usdc) ??
@@ -130,9 +134,7 @@ export function drawEquityCurveCanvas(dash, force = false) {
   if (uncappedLegendItem) {
     uncappedLegendItem.hidden = !showUncappedSeries;
   }
-  if (showUncappedSeries) {
-    setLegend('legend-uncapped-val', liveUncappedVal);
-  }
+  setLegend('legend-uncapped-val', liveUncappedVal);
 
   const padL = 64;
   const padR = 18;
