@@ -1044,6 +1044,10 @@ progress.kpi-meter-bar.amber::-moz-progress-bar {
   color: var(--text-secondary);
 }
 
+.legend-item[hidden] {
+  display: none;
+}
+
 .legend-swatch {
   width: 10px;
   height: 10px;
@@ -3700,6 +3704,10 @@ dialog.aegis-native-dialog.run-mode-modal {
 [popover].pnl-breakdown-popover:is(:popover-open, .\:popover-open, .is-fallback-open) {
   display: block;
   opacity: 1;
+}
+
+[popover].pnl-breakdown-popover[hidden] {
+  display: none;
 }
 
 @supports (position-area: block-start) {

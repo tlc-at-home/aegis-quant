@@ -369,7 +369,8 @@ pub(crate) fn resolve_effective_base_equity_usdc_for_db(
     }
     let seed_eq = cfg.get_f64("initial_paper_equity_usdc", 10_000.0);
     let closed_realized_pnl: f64 = db.sum_realized_pnl_usdc().unwrap_or(0.0);
-    (seed_eq + closed_realized_pnl).max(100.0)
+    let open_unbooked_ff: f64 = db.sum_open_unbooked_fees_funding_usdc().unwrap_or(0.0);
+    (seed_eq + closed_realized_pnl + open_unbooked_ff).max(100.0)
 }
 
 pub const MAX_L2_DEPTH_CHECKS_PER_REBALANCE: usize = 6;
@@ -3200,6 +3201,8 @@ impl ExecutionEngine {
         } else {
             let seed_eq = cfg.get_f64("initial_paper_equity_usdc", 10_000.0);
             let closed_realized_pnl: f64 = self.db.sum_realized_pnl_usdc().unwrap_or(0.0);
+            let open_unbooked_ff: f64 =
+                self.db.sum_open_unbooked_fees_funding_usdc().unwrap_or(0.0);
             let total_upnl: f64 = held
                 .iter()
                 .map(|h| {
@@ -3210,7 +3213,7 @@ impl ExecutionEngine {
                     }
                 })
                 .sum();
-            Some(seed_eq + closed_realized_pnl + total_upnl)
+            Some(seed_eq + closed_realized_pnl + open_unbooked_ff + total_upnl)
         }
     }
 
@@ -6263,10 +6266,13 @@ impl ExecutionEngine {
             (l, uncapped)
         } else {
             let closed_realized_pnl: f64 = self.db.sum_realized_pnl_usdc().unwrap_or(0.0);
+            let open_unbooked_ff: f64 =
+                self.db.sum_open_unbooked_fees_funding_usdc().unwrap_or(0.0);
             let seed_equity = base_equity_override
                 .filter(|&v| v > 0.0)
                 .unwrap_or_else(|| cfg.get_f64("initial_paper_equity_usdc", 10_000.0));
-            let base_cash_equity = (seed_equity + closed_realized_pnl).max(100.0);
+            let base_cash_equity =
+                (seed_equity + closed_realized_pnl + open_unbooked_ff).max(100.0);
             let l = risk.evaluate_ledger_from_views(base_cash_equity, &held, &ordered);
             let uncapped = l.total_equity_usdc;
             (l, uncapped)
@@ -10508,5 +10514,82 @@ mod tests {
             resolve_rebalance_entry_urgency(&s1_only_flush, true, false, false, false),
             EntryUrgency::ChaseToIoc
         );
+    }
+
+    #[test]
+    fn test_compute_ruin_halt_uncapped_equity_includes_open_unbooked_fees_funding() {
+        let db = DatabaseManager::new_isolated_test(None).unwrap();
+        db.init_schema().unwrap();
+        db.set_config_value("execution_mode", "PAPER", None)
+            .unwrap();
+        db.set_config_value("initial_paper_equity_usdc", "10000.0", None)
+            .unwrap();
+        let sol_id = db
+            .upsert_exchange_asset(&aegis_db::AssetUpsertInput {
+                raw_symbol_or_coin: "SOL".to_string(),
+                asset_index: 5,
+                sz_decimals: 2,
+                tick_size: 0.01,
+                lot_step_size: 0.01,
+                max_leverage: 10.0,
+                mark_price: 105.0,
+                mid_price: 105.0,
+                oracle_price: 105.0,
+                funding_rate_hourly: 0.0,
+                day_volume_usdc: 50_000_000.0,
+                open_interest_usdc: 10_000_000.0,
+                prev_day_price: 100.0,
+                is_core_eligible: true,
+                is_event_eligible: true,
+                is_priority_watched: false,
+            })
+            .unwrap();
+        let pid = db
+            .create_working_order(&aegis_db::WorkingOrderInput {
+                asset_id: sol_id,
+                client_order_id: "ruin-halt-parity-sol".to_string(),
+                side: OrderSide::Long,
+                limit_price: 100.0,
+                requested_quantity: 10.0,
+                reserved_margin_usdc: 1_000.0,
+                portfolio_weight: 0.1,
+                s1_weight_contrib: 0.1,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: 90.0,
+                take_profit_px: None,
+                exchange_order_id: None,
+                reason: "PARITY".to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open(pid, 100.0, 10.0, 1.25, 90.0, None, None, "FILLED")
+            .unwrap();
+        db.accrue_paper_funding_events(&[(
+            pid,
+            aegis_db::FundingEventUpsertInput {
+                asset_id: sol_id,
+                coin: "SOL".to_string(),
+                event_time_ms: now_ms(),
+                usdc: 2.40,
+                remaining_usdc: 2.40,
+                position_szi: 10.0,
+                funding_rate: 0.0024,
+                dedup_key: "ruin-halt-parity-funding".to_string(),
+            },
+        )])
+        .unwrap();
+        db.record_partial_position_exit(pid, 4.0, 6.0, 105.0, 0.42, "PARTIAL")
+            .unwrap();
+        db.update_open_position_mark_and_stop(pid, 105.0, 90.0)
+            .unwrap();
+
+        let engine = ExecutionEngine::new(db.clone());
+        let cfg = db.load_config_or_default();
+        let held = db.get_assets_held().unwrap();
+        let uncapped = engine
+            .compute_ruin_halt_uncapped_equity(&cfg, &held)
+            .unwrap();
+        // 10000 + partial_rpnl(19.58) + unbooked_ff(2.40 - 1.25 = 1.15) + upnl(30.0) = 10050.73
+        assert!((uncapped - 10_050.73).abs() < 1e-4, "uncapped={uncapped}");
     }
 }

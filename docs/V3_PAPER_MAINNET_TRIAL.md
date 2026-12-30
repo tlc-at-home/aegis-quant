@@ -1,9 +1,9 @@
-# Aegis Quant `v3.2.0` (Release `v3.2.4`) — Live Read-Only Mainnet `PAPER` Trial Runbook
+# Aegis Quant `v3.2.5` — Live Read-Only Mainnet `PAPER` Trial Runbook
 
-This runbook configures an isolated `v3.2.0` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
+This runbook configures an isolated `v3.2.5` paper-trading instance (`aegis_paper`) on port `8001`. It streams live Hyperliquid Mainnet market data while keeping your production `aegis_quant` database and port `8000` untouched.
 
 > [!NOTE]
-> `Cargo.toml` and `PLATFORM_VERSION` remain `3.2.0` (so `--version` and `/api/v1/health` report `3.2.0`), while the latest GitHub Release tag is [`v3.2.4`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.4) (OCI packaging, CI, docs, and deploy-script updates). For prebuilt `aarch64`/`x86_64` Oracle Linux 10 deployments with MariaDB `13.2` and `aegis-ctl`, see [OCI_LIVE_DEPLOYMENT.md](OCI_LIVE_DEPLOYMENT.md).
+> `Cargo.toml`, `PLATFORM_VERSION`, and the latest GitHub Release tag are [`v3.2.5`](https://github.com/tlc-at-home/aegis-quant/releases/tag/v3.2.5) (so `--version` and `/api/v1/health` report `3.2.5`; prior releases `v3.2.1`–`v3.2.4` kept binary version `3.2.0`). For prebuilt `aarch64`/`x86_64` Oracle Linux 10 deployments with MariaDB `13.2` and `aegis-ctl`, see [OCI_LIVE_DEPLOYMENT.md](OCI_LIVE_DEPLOYMENT.md).
 
 ---
 
@@ -16,7 +16,7 @@ In `PAPER` mode with `paper_market_data_source = 'mainnet'`, Aegis Quant enforce
 - **User WS disabled:** `HyperliquidWsManager` forces an empty wallet in `PAPER` mode, even if `wallet_address` exists in `system_config`.
 - **Local paper accounting:** Fills, stops, take-profits, and hourly funding accrual run locally in MariaDB (`aegis_paper`). Live L2 spread, depth, oracle, and single-shot walk-cost entry gates remain active.
 
-### Build the `v3.2.0` Release Binary
+### Build the `v3.2.5` Release Binary
 
 Run this command from the repository root. Always set `CARGO_TARGET_DIR` so build artifacts do not fill `/tmp`:
 
@@ -24,7 +24,7 @@ Run this command from the repository root. Always set `CARGO_TARGET_DIR` so buil
 CARGO_TARGET_DIR="$PWD/target" cargo build --release --workspace --locked
 ```
 
-Confirm the binary version prints `3.2.0`:
+Confirm the binary version prints `3.2.5`:
 
 ```bash
 ./target/release/aegis-quant --version
@@ -333,7 +333,7 @@ curl -sS http://127.0.0.1:8001/api/v1/health | jq '{
 
 Expected values:
 - `status`: `"ok"`
-- `platform_version`: `"3.2.0"`
+- `platform_version`: `"3.2.5"`
 - `database_name`: `"aegis_paper"`
 - `execution_mode`: `"PAPER"`
 - `tables_count`: `11`

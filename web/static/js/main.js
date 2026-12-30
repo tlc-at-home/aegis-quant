@@ -97,7 +97,7 @@ function renderHealthAndTopBar(health, dash) {
   const platformVer =
     (health && health.platform_version) ||
     (activeDash && activeDash.platform_version) ||
-    '3.2.0';
+    '3.2.5';
   const verPill = getEl('platform-version-pill');
   if (verPill) verPill.textContent = `v${platformVer}`;
   const expectedTitle = `AEGIS QUANT v${platformVer} // Hyperliquid L1 Multi-Sleeve Real-Time Quantitative Terminal`;

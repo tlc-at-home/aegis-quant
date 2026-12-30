@@ -6,6 +6,25 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [3.2.5] - 2026-12-31
+
+Patches PAPER-mode equity vs. multi-horizon PnL card parity and fixes the WebUI `[hidden]` CSS override on the `Uncapped Wallet` legend item, bumping `Cargo.toml` and `PLATFORM_VERSION` from `3.2.0` to `3.2.5` (PR #23; zero database schema DDL changes).
+
+### Fixed
+- **Paper Equity & Multi-Horizon PnL Card Parity (`aegis-db`, `aegis-execution`)**:
+  - Added `sum_open_unbooked_fees_funding_usdc()` in `crates/aegis-db/src/positions_repo.rs` using a `LEFT JOIN` over `order_audit WHERE to_state = 'PARTIAL_CLOSE'` so partial-close fees already subtracted from `realized_pnl_usdc` are never double-counted (`funding_accrued_usdc - GREATEST(fees_paid_usdc - partial_fees, 0)`).
+  - Updated all three PAPER-mode equity calculations in `crates/aegis-execution/src/engine.rs` (`resolve_effective_base_equity_usdc_for_db`, `compute_ruin_halt_uncapped_equity`, and `record_portfolio_snapshot`) to include `open_unbooked_ff`.
+  - Updated `compute_pnl_summary_uncached()` in `crates/aegis-db/src/portfolio_repo.rs` to include `OPEN`-position partial-close `realized_pnl_usdc` per window using `PARTIAL_CLOSE` `order_audit` timestamps across horizon boundaries (keeping `trade_count` and `win_count` counting `CLOSED` rows only), and to use unallocated open fees/funding in both `LOCAL_LEDGER` and `HL_PORTFOLIO` when `!open_positions.is_empty()`.
+- **WebUI `[hidden]` CSS & Uncapped Wallet Legend (`web/static`, `aegis-web`)**:
+  - Added `.legend-item[hidden] { display: none; }` right after `.legend-item` and defensive `[popover].pnl-breakdown-popover[hidden] { display: none; }` in `web/static/styles.css`.
+  - Updated `web/static/js/charts.js` to guard `liveUncappedVal > 0` before fallback and sync `#legend-uncapped-val` unconditionally so it never displays stale `$0.00`.
+  - Added DB-free served-asset integration test `test_web_static_css_honors_hidden_and_uncapped_legend_sync` in `crates/aegis-web/tests/web_integration.rs`.
+- **Version Bump & Backup Compatibility**:
+  - Bumped workspace `Cargo.toml`, `Cargo.lock`, `PLATFORM_VERSION`, `platform_version` seed, and WebUI version labels/cache-busters to `3.2.5`.
+  - Added `"3.2.0"` to the legacy version allow-list in `crates/aegis-db/src/backup.rs` so existing `3.2.0` JSON backups pass structural verification.
+
+---
+
 ## [3.2.4] - 2026-12-28
 
 Latest GitHub Release tag publishing PR #19's Oracle Linux 10.2 / SELinux OCI fixes, PR #20's documentation sync, and Fedora deploy-script version label cleanup (no binary logic or database schema changes; `Cargo.toml` / `PLATFORM_VERSION` remains `3.2.0`).
