@@ -1082,7 +1082,7 @@ impl DatabaseManager {
         Ok(summary)
     }
 
-    /// Uncached multi-horizon PnL calculation executed over at most 5 indexed MariaDB queries
+    /// Uncached multi-horizon PnL calculation executed over at most 6 indexed MariaDB queries
     /// with zero `ORDER BY CASE` filesorts (`R14-M25`).
     pub fn compute_pnl_summary_uncached(
         &self,
@@ -1277,6 +1277,7 @@ impl DatabaseManager {
 
         // Query 3: Open positions
         struct OpenPosPnl {
+            id: i64,
             asset_id: i64,
             side: OrderSide,
             entry_price: f64,
@@ -1285,12 +1286,13 @@ impl DatabaseManager {
             open_ts: i64,
             funding: f64,
             fees: f64,
+            realized_pnl: f64,
         }
         let open_rows: Vec<mysql::Row> = conn
             .query(
-                r#"SELECT asset_id, side, entry_price, filled_quantity, unrealized_pnl_usdc,
+                r#"SELECT id, asset_id, side, entry_price, filled_quantity, unrealized_pnl_usdc,
                           COALESCE(opened_at_ms, created_at_ms),
-                          funding_accrued_usdc, fees_paid_usdc
+                          funding_accrued_usdc, fees_paid_usdc, realized_pnl_usdc
                    FROM positions
                    WHERE status = 'OPEN'"#,
             )
@@ -1302,18 +1304,84 @@ impl DatabaseManager {
 
         let mut open_positions = Vec::with_capacity(open_rows.len());
         for r in &open_rows {
-            let side_str = row_get_string(r, 1, "");
+            let side_str = row_get_string(r, 2, "");
             open_positions.push(OpenPosPnl {
-                asset_id: row_get_i64(r, 0, 0),
+                id: row_get_i64(r, 0, 0),
+                asset_id: row_get_i64(r, 1, 0),
                 side: OrderSide::parse(&side_str)?,
-                entry_price: row_get_f64(r, 2, 0.0),
-                qty: row_get_f64(r, 3, 0.0),
-                cur_upnl: row_get_f64(r, 4, 0.0),
-                open_ts: row_get_i64(r, 5, 0),
-                funding: row_get_f64(r, 6, 0.0),
-                fees: row_get_f64(r, 7, 0.0),
+                entry_price: row_get_f64(r, 3, 0.0),
+                qty: row_get_f64(r, 4, 0.0),
+                cur_upnl: row_get_f64(r, 5, 0.0),
+                open_ts: row_get_i64(r, 6, 0),
+                funding: row_get_f64(r, 7, 0.0),
+                fees: row_get_f64(r, 8, 0.0),
+                realized_pnl: row_get_f64(r, 9, 0.0),
             });
         }
+
+        // Query 3b: Batched PARTIAL_CLOSE order_audit rows for open positions so partial-close
+        // fees already deducted in realized_pnl_usdc are never double-counted and boundary-crossing
+        // partial closes are attributed to the exact horizon window.
+        struct PartialCloseAudit {
+            filled_qty: f64,
+            avg_fill_price: f64,
+            fees_usdc: f64,
+            created_at_ms: i64,
+        }
+        let mut partial_fees_in_rpnl: HashMap<i64, f64> = HashMap::new();
+        let mut partial_audits_by_pos: HashMap<i64, Vec<PartialCloseAudit>> = HashMap::new();
+        if !open_positions.is_empty() {
+            let mut ph = Vec::with_capacity(open_positions.len());
+            let mut bind_params: Vec<(String, Value)> = Vec::with_capacity(open_positions.len());
+            for (idx, pos) in open_positions.iter().enumerate() {
+                let name = format!("p{idx}");
+                ph.push(format!(":{name}"));
+                bind_params.push((name, Value::from(pos.id)));
+            }
+            let sql = format!(
+                r#"SELECT position_id, filled_qty, avg_fill_price, fees_usdc, created_at_ms
+                   FROM order_audit
+                   WHERE position_id IN ({}) AND to_state = 'PARTIAL_CLOSE'
+                   ORDER BY id ASC"#,
+                ph.join(", ")
+            );
+            let pa_rows: Vec<mysql::Row> = conn
+                .exec(sql, mysql::Params::from(bind_params))
+                .map_err(|e| {
+                    AegisError::Database(format!(
+                        "compute_pnl_summary partial_close audit query failed: {e}"
+                    ))
+                })?;
+            for r in &pa_rows {
+                let pid = row_get_i64(r, 0, 0);
+                let filled_qty = row_get_f64(r, 1, 0.0);
+                let avg_fill_price = row_get_f64(r, 2, 0.0);
+                let fees_usdc = row_get_f64(r, 3, 0.0);
+                let created_at_ms = row_get_i64(r, 4, 0);
+                *partial_fees_in_rpnl.entry(pid).or_insert(0.0) += fees_usdc;
+                partial_audits_by_pos
+                    .entry(pid)
+                    .or_default()
+                    .push(PartialCloseAudit {
+                        filled_qty,
+                        avg_fill_price,
+                        fees_usdc,
+                        created_at_ms,
+                    });
+            }
+        }
+        let unallocated_open_fees_for = |pos: &OpenPosPnl| -> f64 {
+            let partial_fees = partial_fees_in_rpnl
+                .get(&pos.id)
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0);
+            (pos.fees - partial_fees).max(0.0)
+        };
+        let total_open_unbooked_ff: f64 = open_positions
+            .iter()
+            .map(|pos| pos.funding - unallocated_open_fees_for(pos))
+            .sum();
 
         // Collect unique (asset_id, eff_start_ms) pairs needed ONLY for LOCAL_LEDGER horizons
         let mut needed_pairs: Vec<(i64, i64)> = Vec::new();
@@ -1416,7 +1484,33 @@ impl DatabaseManager {
                 2,
             );
 
-            let realized_pnl_usdc = round_dp(closed_rpnl[i], 2);
+            let mut open_partial_rpnl = 0.0_f64;
+            for pos in &open_positions {
+                if pos.realized_pnl.abs() <= 1e-12 {
+                    continue;
+                }
+                if pos.open_ts >= eff_start_ms {
+                    open_partial_rpnl += pos.realized_pnl;
+                } else if let Some(audits) = partial_audits_by_pos.get(&pos.id) {
+                    if !audits.is_empty() {
+                        let all_in_window = audits.iter().all(|a| a.created_at_ms >= eff_start_ms);
+                        let none_in_window = audits.iter().all(|a| a.created_at_ms < eff_start_ms);
+                        if all_in_window {
+                            open_partial_rpnl += pos.realized_pnl;
+                        } else if !none_in_window {
+                            for a in audits {
+                                if a.created_at_ms >= eff_start_ms {
+                                    open_partial_rpnl += (a.avg_fill_price - pos.entry_price)
+                                        * a.filled_qty
+                                        * pos.side.sign()
+                                        - a.fees_usdc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let realized_pnl_usdc = round_dp(closed_rpnl[i] + open_partial_rpnl, 2);
             let mut start_upnl = 0.0_f64;
             let mut horizon_open_fees_funding = 0.0_f64;
 
@@ -1426,7 +1520,8 @@ impl DatabaseManager {
                 } else {
                     for pos in &open_positions {
                         if pos.open_ts >= eff_start_ms {
-                            horizon_open_fees_funding += pos.funding - pos.fees;
+                            horizon_open_fees_funding +=
+                                pos.funding - unallocated_open_fees_for(pos);
                             continue;
                         }
                         if let Some(&(bar_close, bar_vol)) =
@@ -1518,8 +1613,7 @@ impl DatabaseManager {
                         0.0
                     } else {
                         round_dp(
-                            finite_or_zero(current_unrealized_pnl)
-                                + finite_or_zero(open_fees_funding),
+                            finite_or_zero(current_unrealized_pnl) + total_open_unbooked_ff,
                             2,
                         )
                     };
@@ -1536,7 +1630,10 @@ impl DatabaseManager {
             } else {
                 let unrl = round_dp(horizon_upnl_delta + horizon_open_fees_funding, 2);
                 let net = round_dp(
-                    closed_rpnl[i] + horizon_upnl_delta + horizon_open_fees_funding,
+                    closed_rpnl[i]
+                        + open_partial_rpnl
+                        + horizon_upnl_delta
+                        + horizon_open_fees_funding,
                     2,
                 );
                 (

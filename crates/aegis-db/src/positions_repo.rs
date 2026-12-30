@@ -2800,6 +2800,28 @@ impl DatabaseManager {
         Ok(row.map(|r| row_get_f64(&r, 0, 0.0)).unwrap_or(0.0))
     }
 
+    /// Sums unbooked open fees and funding across all `OPEN` rows, excluding partial-close fees
+    /// already subtracted inside `positions.realized_pnl_usdc` via `order_audit` (`to_state = 'PARTIAL_CLOSE'`).
+    pub fn sum_open_unbooked_fees_funding_usdc(&self) -> Result<f64> {
+        let mut conn = self.get_conn()?;
+        let row: Option<mysql::Row> = conn
+            .query_first(
+                r#"SELECT COALESCE(SUM(p.funding_accrued_usdc - GREATEST(p.fees_paid_usdc - COALESCE(pf.partial_fees, 0), 0)), 0)
+                   FROM positions p
+                   LEFT JOIN (
+                       SELECT position_id, COALESCE(SUM(fees_usdc), 0) AS partial_fees
+                       FROM order_audit
+                       WHERE to_state = 'PARTIAL_CLOSE'
+                       GROUP BY position_id
+                   ) pf ON pf.position_id = p.id
+                   WHERE p.status = 'OPEN'"#,
+            )
+            .map_err(|e| {
+                AegisError::Database(format!("sum_open_unbooked_fees_funding_usdc failed: {e}"))
+            })?;
+        Ok(row.map(|r| row_get_f64(&r, 0, 0.0)).unwrap_or(0.0))
+    }
+
     /// Returns all active (`WORKING` or `OPEN`) rows for `asset_id` ordered by `id ASC`.
     pub fn list_active_positions_for_asset(&self, asset_id: i64) -> Result<Vec<PositionRecord>> {
         let mut conn = self.get_conn()?;

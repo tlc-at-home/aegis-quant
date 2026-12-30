@@ -887,8 +887,12 @@ fn test_r14_w3_sol_multi_partial_reduce_single_booking_and_full_close_parity() {
 
     let pnl_while_open = db.compute_pnl_summary(4.47, -0.1220, 2500.0).unwrap();
     assert!(
-        (pnl_while_open.daily.realized_pnl_usdc - 0.0).abs() < 1e-6,
-        "Closed ledger PnL must be $0.00 while SOL remains OPEN"
+        (pnl_while_open.daily.realized_pnl_usdc - aegis_core::round_dp(expected_partial_rpnl, 2))
+            .abs()
+            < 1e-6,
+        "Daily realized PnL must include open partial-close realized PnL ({:.2}) while SOL remains OPEN, got {}",
+        aegis_core::round_dp(expected_partial_rpnl, 2),
+        pnl_while_open.daily.realized_pnl_usdc
     );
 
     // 2. Close final 1.49 SOL @ $104.20 on Hyperliquid and run reconciler 3 times
@@ -1011,4 +1015,144 @@ fn test_r14_w3_prior_closed_epoch_preserved_while_reopened_epoch_trims_stay_on_o
     assert_eq!(held[0].opened_at_ms, Some(t_e2_open));
     assert!((held[0].realized_pnl_usdc - 0.99).abs() < 1e-4);
     assert!((held[0].fees_paid_usdc - 0.05).abs() < 1e-4);
+}
+
+/// Verifies PAPER-mode equity and `compute_pnl_summary_uncached` (`YTD`) parity to `< 0.02`
+/// across: (a) open position with entry fee + accrued funding, (b) partial close with zero
+/// double-counting of `partial_fees_in_rpnl`, and (c) full close at `exit_price == mark_price`
+/// with `close_fee = 0` and zero equity jump (`< 1e-4`).
+#[test]
+fn test_paper_equity_and_pnl_summary_parity_across_lifecycle() {
+    let db = fresh_isolated_db();
+    db.set_config_value("execution_mode", "PAPER", None)
+        .unwrap();
+    let initial_eq = 10_000.0;
+    db.set_config_value("initial_paper_equity_usdc", "10000.0", None)
+        .unwrap();
+    let engine = ExecutionEngine::new(db.clone());
+    let sol = seed_asset(&db, "SOL", 5, 2, 0.01, 0.01, 100.0);
+
+    // Seed baseline snapshot at initial equity
+    let snap0 = engine.record_portfolio_snapshot(None, None).unwrap();
+    assert!((snap0.total_equity_usdc - initial_eq).abs() < 1e-4);
+
+    // (a) Open 10 SOL @ 100.0 with entry fee 1.25, accrue +2.40 funding, mark moves to 105.0 (uPnL = +50.0)
+    let pid = db
+        .create_working_order(&WorkingOrderInput {
+            asset_id: sol.id,
+            client_order_id: "paper-parity-sol".to_string(),
+            side: OrderSide::Long,
+            limit_price: 100.0,
+            requested_quantity: 10.0,
+            reserved_margin_usdc: 1_000.0,
+            portfolio_weight: 0.1,
+            s1_weight_contrib: 0.1,
+            s2_weight_contrib: 0.0,
+            s3_weight_contrib: 0.0,
+            protective_stop_px: 90.0,
+            take_profit_px: None,
+            exchange_order_id: None,
+            reason: "PARITY_TEST".to_string(),
+        })
+        .unwrap();
+    db.promote_working_to_open(pid, 100.0, 10.0, 1.25, 90.0, None, None, "FILLED")
+        .unwrap();
+    db.accrue_paper_funding_events(&[(
+        pid,
+        aegis_db::FundingEventUpsertInput {
+            asset_id: sol.id,
+            coin: "SOL".to_string(),
+            event_time_ms: now_ms(),
+            usdc: 2.40,
+            remaining_usdc: 2.40,
+            position_szi: 10.0,
+            funding_rate: 0.0024,
+            dedup_key: "paper-parity-funding-1".to_string(),
+        },
+    )])
+    .unwrap();
+    db.update_open_position_mark_and_stop(pid, 105.0, 90.0)
+        .unwrap();
+
+    let cfg = db.load_config_or_default();
+    assert!(
+        (db.sum_open_unbooked_fees_funding_usdc().unwrap() - 1.15).abs() < 1e-6,
+        "Expected unbooked open ff = 2.40 - 1.25 = 1.15"
+    );
+    assert!(
+        (engine.resolve_effective_base_equity_usdc(&cfg) - 10_001.15).abs() < 1e-4,
+        "resolve_effective_base_equity_usdc must include open_unbooked_ff"
+    );
+    let snap_open = engine.record_portfolio_snapshot(None, None).unwrap();
+    let expected_open_delta = 50.0 + 2.40 - 1.25; // 51.15
+    assert!((snap_open.total_equity_usdc - (initial_eq + expected_open_delta)).abs() < 1e-4);
+    assert!((snap_open.uncapped_equity_usdc - snap_open.total_equity_usdc).abs() < 1e-4);
+
+    let pnl_open = db
+        .compute_pnl_summary_uncached(50.0, 2.40 - 1.25, snap_open.total_equity_usdc)
+        .unwrap();
+    assert!(
+        (snap_open.total_equity_usdc - initial_eq - pnl_open.ytd.net_pnl_usdc).abs() < 0.02,
+        "OPEN parity mismatch: eq_delta={} ytd_net={}",
+        snap_open.total_equity_usdc - initial_eq,
+        pnl_open.ytd.net_pnl_usdc
+    );
+    assert!((pnl_open.ytd.realized_pnl_usdc - 0.0).abs() < 1e-6);
+    assert!((pnl_open.ytd.unrealized_pnl_usdc - 51.15).abs() < 1e-4);
+    assert!((pnl_open.ytd.fees_funding_usdc - 1.15).abs() < 1e-4);
+
+    // (b) Partial close 4 SOL @ 105.0 (partial fee 0.42 -> partial rpnl = 20.0 - 0.42 = 19.58)
+    let partial_rpnl = db
+        .record_partial_position_exit(pid, 4.0, 6.0, 105.0, 0.42, "PARTIAL_EXIT")
+        .unwrap();
+    assert!((partial_rpnl - 19.58).abs() < 1e-4);
+    db.update_open_position_mark_and_stop(pid, 105.0, 90.0)
+        .unwrap();
+
+    // Unbooked open fees/funding remains 2.40 - 1.25 = 1.15 (partial fee 0.42 NOT double-counted)
+    assert!((db.sum_open_unbooked_fees_funding_usdc().unwrap() - 1.15).abs() < 1e-6);
+    assert!((engine.resolve_effective_base_equity_usdc(&cfg) - (10_000.0 + 19.58 + 1.15)).abs() < 1e-4);
+    let snap_partial = engine.record_portfolio_snapshot(None, None).unwrap();
+    let expected_partial_delta = 19.58 + 1.15 + 30.0; // 50.73
+    assert!((snap_partial.total_equity_usdc - (initial_eq + expected_partial_delta)).abs() < 1e-4);
+
+    // Pass raw funding - total_fees (2.40 - 1.67 = 0.73) as web/alerts do; summary must NOT double-count 0.42
+    let pnl_partial = db
+        .compute_pnl_summary_uncached(30.0, 2.40 - 1.67, snap_partial.total_equity_usdc)
+        .unwrap();
+    assert!(
+        (snap_partial.total_equity_usdc - initial_eq - pnl_partial.ytd.net_pnl_usdc).abs() < 0.02,
+        "PARTIAL parity mismatch: eq_delta={} ytd_net={}",
+        snap_partial.total_equity_usdc - initial_eq,
+        pnl_partial.ytd.net_pnl_usdc
+    );
+    assert!((pnl_partial.ytd.realized_pnl_usdc - 19.58).abs() < 1e-4);
+    assert!((pnl_partial.ytd.unrealized_pnl_usdc - 31.15).abs() < 1e-4);
+    assert!((pnl_partial.ytd.fees_funding_usdc - 1.15).abs() < 1e-4);
+    assert_eq!(pnl_partial.ytd.trade_count, 0);
+    assert_eq!(pnl_partial.ytd.win_count, 0);
+
+    // (c) Full close remaining 6 SOL @ mark_price 105.0 with close_fee = 0.0 -> zero equity jump (< 1e-4)
+    let final_rpnl = db.close_position(pid, 105.0, 0.0, "FULL_CLOSE").unwrap();
+    assert!((final_rpnl - 50.73).abs() < 1e-4);
+
+    let snap_closed = engine.record_portfolio_snapshot(None, None).unwrap();
+    assert!(
+        (snap_closed.total_equity_usdc - snap_partial.total_equity_usdc).abs() < 1e-4,
+        "Equity jumped across close: before={} after={}",
+        snap_partial.total_equity_usdc,
+        snap_closed.total_equity_usdc
+    );
+    let pnl_closed = db
+        .compute_pnl_summary_uncached(0.0, 0.0, snap_closed.total_equity_usdc)
+        .unwrap();
+    assert!(
+        (snap_closed.total_equity_usdc - initial_eq - pnl_closed.ytd.net_pnl_usdc).abs() < 0.02,
+        "CLOSED parity mismatch: eq_delta={} ytd_net={}",
+        snap_closed.total_equity_usdc - initial_eq,
+        pnl_closed.ytd.net_pnl_usdc
+    );
+    assert!((pnl_closed.ytd.realized_pnl_usdc - 50.73).abs() < 1e-4);
+    assert_eq!(pnl_closed.ytd.trade_count, 1);
+    assert_eq!(pnl_closed.ytd.win_count, 1);
 }

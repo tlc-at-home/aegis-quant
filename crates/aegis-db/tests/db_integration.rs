@@ -4627,7 +4627,14 @@ fn test_r14_w3_partial_reduce_single_booking_scale_in_zero_and_close_parity() {
     let pnl_while_open = db
         .compute_pnl_summary_uncached(0.0, -0.1220, 10_000.0)
         .unwrap();
-    assert!((pnl_while_open.daily.realized_pnl_usdc - 0.0).abs() < 1e-6);
+    assert!(
+        (pnl_while_open.daily.realized_pnl_usdc - aegis_core::round_dp(expected_partial_rpnl, 2))
+            .abs()
+            < 1e-6,
+        "daily realized_pnl_usdc={} expected={}",
+        pnl_while_open.daily.realized_pnl_usdc,
+        aegis_core::round_dp(expected_partial_rpnl, 2)
+    );
 
     // 4. Close final 1.49 SOL @ $104.20 (fee $0.0543) -> full lifecycle net PnL == +$11.0624 to < 1e-4
     let expected_full_net =
@@ -6346,4 +6353,213 @@ fn test_carry_pair_disables_synthetic_take_profit_across_all_write_paths() {
     assert!(ordered
         .iter()
         .any(|o| o.position_id == doge_cp_prefix_pid && o.take_profit_px == 0.0));
+}
+
+#[test]
+fn test_partial_close_multi_horizon_boundary_attribution_and_no_double_count() {
+    let db = DatabaseManager::new_isolated_test(None).expect("isolated test DB");
+    db.set_config_value("execution_mode", "PAPER", None)
+        .unwrap();
+    db.set_config_value("initial_paper_equity_usdc", "10000.0", None)
+        .unwrap();
+
+    let now = now_ms();
+    let day_ms = 86_400_000i64;
+    let five_days_ago = now - 5 * day_ms;
+    let three_days_ago = now - 3 * day_ms;
+    let one_hour_ago = now - 3_600_000;
+
+    let btc_id = seed_test_asset(&db, "BTC", 1, 100.0);
+    let eth_id = seed_test_asset(&db, "ETH", 2, 200.0);
+    let sol_id = seed_test_asset(&db, "SOL", 3, 50.0);
+    let avax_id = seed_test_asset(&db, "AVAX", 4, 25.0);
+
+    let open_pos = |asset_id: i64, coid: &str, entry_px: f64, qty: f64, entry_fee: f64| -> i64 {
+        let pid = db
+            .create_working_order(&WorkingOrderInput {
+                asset_id,
+                client_order_id: coid.to_string(),
+                side: OrderSide::Long,
+                limit_price: entry_px,
+                requested_quantity: qty,
+                reserved_margin_usdc: entry_px * qty,
+                portfolio_weight: 0.1,
+                s1_weight_contrib: 0.1,
+                s2_weight_contrib: 0.0,
+                s3_weight_contrib: 0.0,
+                protective_stop_px: entry_px * 0.9,
+                take_profit_px: None,
+                exchange_order_id: None,
+                reason: "boundary test".to_string(),
+            })
+            .unwrap();
+        db.promote_working_to_open(
+            pid,
+            entry_px,
+            qty,
+            entry_fee,
+            entry_px * 0.9,
+            None,
+            None,
+            "FILLED",
+        )
+        .unwrap();
+        pid
+    };
+
+    // Position A (BTC): opened 5d ago, mixed partial closes (3d ago: +9.80, 1h ago: +23.70)
+    let pid_a = open_pos(btc_id, "pa-btc-mixed", 100.0, 10.0, 1.0);
+    db.record_partial_position_exit(pid_a, 2.0, 8.0, 105.0, 0.20, "PARTIAL_3D")
+        .unwrap();
+    db.record_partial_position_exit(pid_a, 3.0, 5.0, 108.0, 0.30, "PARTIAL_1H")
+        .unwrap();
+
+    // Position B (ETH): opened 5d ago, all partial closes inside 24h (1h ago: +9.75)
+    let pid_b = open_pos(eth_id, "pb-eth-all-in", 200.0, 5.0, 0.50);
+    db.record_partial_position_exit(pid_b, 1.0, 4.0, 210.0, 0.25, "PARTIAL_1H")
+        .unwrap();
+
+    // Position C (SOL): opened 5d ago, all partial closes outside 24h (3d ago: +9.90)
+    let pid_c = open_pos(sol_id, "pc-sol-all-out", 50.0, 10.0, 0.40);
+    db.record_partial_position_exit(pid_c, 2.0, 8.0, 55.0, 0.10, "PARTIAL_3D")
+        .unwrap();
+
+    // Position D (AVAX): opened before YTD with nonzero realized_pnl_usdc and NO PARTIAL_CLOSE audit rows
+    let pid_d = open_pos(avax_id, "pd-avax-no-audit", 25.0, 4.0, 0.10);
+
+    // Position E (BTC? Use distinct asset LINK): opened 1h ago with entry fee 0.80, funding +2.00, partial close fee 0.20
+    let link_id = seed_test_asset(&db, "LINK", 5, 20.0);
+    let pid_e = open_pos(link_id, "pe-link-recent", 20.0, 10.0, 0.80);
+    db.record_partial_position_exit(pid_e, 2.0, 8.0, 22.0, 0.20, "PARTIAL_RECENT_1H")
+        .unwrap(); // (22 - 20) * 2 - 0.20 = +3.80
+
+    // Backdate opened_at_ms / created_at_ms and PARTIAL_CLOSE audit timestamps, plus seed funding on E
+    let before_ytd = ytd_start_ms() - 5 * day_ms;
+    {
+        let mut conn = db.get_conn().unwrap();
+        for pid in [pid_a, pid_b, pid_c] {
+            conn.exec_drop(
+                "UPDATE positions SET created_at_ms = :ts, opened_at_ms = :ts WHERE id = :pid",
+                params! { "ts" => five_days_ago, "pid" => pid },
+            )
+            .unwrap();
+        }
+        conn.exec_drop(
+            "UPDATE positions SET created_at_ms = :ts, opened_at_ms = :ts, realized_pnl_usdc = 4.0000 WHERE id = :pid",
+            params! { "ts" => before_ytd, "pid" => pid_d },
+        )
+        .unwrap();
+        conn.exec_drop(
+            "UPDATE positions SET created_at_ms = :ts, opened_at_ms = :ts, funding_accrued_usdc = 2.0000 WHERE id = :pid",
+            params! { "ts" => one_hour_ago, "pid" => pid_e },
+        )
+        .unwrap();
+        conn.exec_drop(
+            "UPDATE order_audit SET created_at_ms = :ts WHERE position_id = :pid AND to_state = 'PARTIAL_CLOSE' AND reason = 'PARTIAL_3D'",
+            params! { "ts" => three_days_ago, "pid" => pid_a },
+        )
+        .unwrap();
+        conn.exec_drop(
+            "UPDATE order_audit SET created_at_ms = :ts WHERE position_id = :pid AND to_state = 'PARTIAL_CLOSE' AND reason = 'PARTIAL_1H'",
+            params! { "ts" => one_hour_ago, "pid" => pid_a },
+        )
+        .unwrap();
+        conn.exec_drop(
+            "UPDATE order_audit SET created_at_ms = :ts WHERE position_id = :pid AND to_state = 'PARTIAL_CLOSE'",
+            params! { "ts" => one_hour_ago, "pid" => pid_b },
+        )
+        .unwrap();
+        conn.exec_drop(
+            "UPDATE order_audit SET created_at_ms = :ts WHERE position_id = :pid AND to_state = 'PARTIAL_CLOSE'",
+            params! { "ts" => three_days_ago, "pid" => pid_c },
+        )
+        .unwrap();
+    }
+
+    // Verify sum_open_unbooked_fees_funding_usdc excludes ALL partial-close fees (0.20 + 0.30 + 0.25 + 0.10 + 0.20 = 1.05)
+    // Entry fees = 1.00 + 0.50 + 0.40 + 0.10 + 0.80 = 2.80; funding = 2.00 => 2.00 - 2.80 = -0.80
+    let unbooked_ff = db.sum_open_unbooked_fees_funding_usdc().unwrap();
+    assert!(
+        (unbooked_ff - (-0.80)).abs() < 1e-6,
+        "Expected unbooked open fees/funding -0.80, got {unbooked_ff}"
+    );
+
+    // Raw open_fees_funding passed by callers includes partial fees (2.00 - 3.85 = -1.85);
+    // compute_pnl_summary_uncached MUST ignore it when !open_positions.is_empty().
+    let summary = db.compute_pnl_summary_uncached(0.0, -1.85, 10_000.0).unwrap();
+
+    // Daily (24h): A(1h: +23.70) + B(+9.75) + E(+3.80) = +37.25; C(3d) and D(no audit) excluded
+    assert!(
+        (summary.daily.realized_pnl_usdc - 37.25).abs() < 1e-6,
+        "daily realized={} expected=37.25",
+        summary.daily.realized_pnl_usdc
+    );
+    // Weekly (7d): A(+33.50) + B(+9.75) + C(+9.90) + E(+3.80) = +56.95; D(no audit) excluded
+    assert!(
+        (summary.weekly.realized_pnl_usdc - 56.95).abs() < 1e-6,
+        "weekly realized={} expected=56.95",
+        summary.weekly.realized_pnl_usdc
+    );
+    assert!((summary.monthly.realized_pnl_usdc - 56.95).abs() < 1e-6);
+    assert!((summary.ytd.realized_pnl_usdc - 56.95).abs() < 1e-6);
+
+    // Position E opened inside 24h contributes funding 2.00 - unallocated entry fee 0.80 = +1.20 (NOT +1.00!)
+    assert!(
+        (summary.daily.fees_funding_usdc - 1.20).abs() < 1e-6,
+        "daily fees_funding={} expected=1.20 (no partial fee double-count)",
+        summary.daily.fees_funding_usdc
+    );
+    // Weekly (7d): A(-1.00) + B(-0.50) + C(-0.40) + E(2.00 - 0.80) = -0.70 (partial fees 1.05 NOT double-counted!)
+    assert!(
+        (summary.weekly.fees_funding_usdc - (-0.70)).abs() < 1e-6,
+        "weekly fees_funding={} expected=-0.70 (no partial fee double-count)",
+        summary.weekly.fees_funding_usdc
+    );
+
+    // trade_count / win_count count CLOSED positions only (0)
+    assert_eq!(summary.daily.trade_count, 0);
+    assert_eq!(summary.daily.win_count, 0);
+    assert_eq!(summary.weekly.trade_count, 0);
+    assert_eq!(summary.monthly.trade_count, 0);
+    assert_eq!(summary.ytd.trade_count, 0);
+
+    // Verify HL_PORTFOLIO branch also uses unallocated open fees (-0.80) instead of raw open_fees_funding (-1.85)
+    db.set_config_value("execution_mode", "TESTNET", None)
+        .unwrap();
+    db.set_config_value("live_exchange_equity_usdc", "10000.0", None)
+        .unwrap();
+    let hl_cache = aegis_core::CachedHlPortfolioPnl {
+        synced_at_ms: now - 5_000,
+        perp_day: aegis_core::HlPortfolioWindowCache {
+            pnl_history: vec![(now - day_ms, 0.0), (now, 50.0)],
+            vlm: 1_000.0,
+        },
+        ..Default::default()
+    };
+    db.set_config_value(
+        "live_exchange_portfolio_pnl_json",
+        &serde_json::to_string(&hl_cache).unwrap(),
+        None,
+    )
+    .unwrap();
+    let hl_summary = db.compute_pnl_summary_uncached(10.0, -1.85, 10_000.0).unwrap();
+    assert_eq!(hl_summary.daily.pnl_source, "HL_PORTFOLIO");
+    assert!(
+        (hl_summary.daily.realized_pnl_usdc - 37.25).abs() < 1e-6,
+        "hl daily realized={} expected=37.25",
+        hl_summary.daily.realized_pnl_usdc
+    );
+    assert!(
+        (hl_summary.daily.unrealized_pnl_usdc - 9.20).abs() < 1e-6,
+        "hl daily unrl={} expected=9.20 (10.0 + (-0.80), not 8.15)",
+        hl_summary.daily.unrealized_pnl_usdc
+    );
+    assert!(
+        (hl_summary.daily.realized_pnl_usdc
+            + hl_summary.daily.unrealized_pnl_usdc
+            + hl_summary.daily.m2m_carry_usdc
+            - hl_summary.daily.net_pnl_usdc)
+            .abs()
+            < 1e-6
+    );
 }
